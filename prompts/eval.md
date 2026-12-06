@@ -14,7 +14,7 @@ Everything you produce lives in `.gpu-eval/` in the project folder; add `/<path 
 
 - `gpu status`: the model is loaded or can load, and no other agents are running. The measurement runs one local agent at a time; if other agents are busy, tell the user and stop.
 - `gpu eval`: shows what is already measured here and with which model. If the `AGENTS.md` section is current for this model and the user did not ask to measure again, show it and stop. If it is stale (another model now) and tasks exist in `.gpu-eval/tasks/`, reuse them: go to step 3. If the project changed a lot since the tasks were picked, start from step 1.
-- Tell the user roughly how long it will take (each local run takes 10 to 60 minutes; twelve tasks with retries is an afternoon) and that the work can be interrupted and resumed.
+- Budget: at most 12 local runs and about 3 hours in all, retries included. Tell the user this up front and that the work can be interrupted and resumed. When the budget is spent, stop and go to step 5 with what you have; never extend it on your own.
 
 ## 1. Understand the project
 
@@ -29,7 +29,7 @@ Read `AGENTS.md` or `CLAUDE.md`, `README`, build and test files, the folder layo
 
 ## 2. Pick the tasks
 
-Pick about 8 tasks to start that together look like the project's real work: its areas and kinds in about the shares you found, at their usual size. After the first results, add tasks where they tell you most (up to about 16 in all): where something passed, try a harder or looser variant of that kind of work; where something failed, try a smaller or more fully specified one, until you see where the boundary lies for the kinds of work that matter most. Leave out kinds of work you cannot score or judge.
+Pick about 6 tasks to start that together look like the project's real work: its areas and kinds in about the shares you found, at their usual size. After the first results, add tasks where they tell you most (at most 4 more): where something passed, try a harder or looser variant of that kind of work; where something failed, try a smaller or more fully specified one. If everything passes, one or two of the largest, loosest tasks the project really has are enough; then the boundary is simply beyond what you measured, and the rules say so. Leave out kinds of work you cannot score or judge.
 
 Prefer replaying past changes, because their checks judge objectively:
 
@@ -70,7 +70,7 @@ For each task create `.gpu-eval/tasks/<id>/` with:
 For each task, one at a time: `gpu eval task <id>`. It starts a local agent from `base`, waits for it (up to `timeout`), puts the hidden checks in place, scores, saves the patch to `.gpu-eval/runs/<agent>.patch` and appends a line to `.gpu-eval/results.jsonl` (outcome, minutes, tokens, flags, report path). It blocks for the whole run: run it in the background if your environment allows and wait for it to finish; do not poll in a tight loop.
 
 - After a run that did not cleanly pass, judge it (step 4), then run it once more with `--reasoning xhigh`: that is how failures are handled in daily use.
-- If most tasks pass on the first try, run three or four of them with `--reasoning low` to see whether the cheaper setting is enough.
+- If most tasks pass on the first try, run one or two of them with `--reasoning low` to see whether the cheaper setting is enough.
 - Between runs, go back to step 2 when the results show where the boundary probably is and a task there would settle it.
 - `gpu eval` shows the progress at any time; after an interruption continue with the tasks that have no run yet.
 
