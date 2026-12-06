@@ -43,22 +43,18 @@ class AgentResultTests(TestCase):
 
     def test_web_tools_come_from_the_owner_mcp_as_direct_tools(self):
         from opencode_agent import web_server
-        web = web_server({"servers": {"exa": {"type": "remote", "url": "https://mcp.exa.ai/mcp", "enabled": False}, "browse": {"type": "local"}}}, "exa", ["web_search_exa", "web_fetch_exa"])
+        web = web_server({"servers": {"searxng": {"type": "remote", "url": "http://127.0.0.1:3000/mcp", "enabled": False}, "browse": {"type": "local"}}}, "searxng", ["searxng_web_search", "web_url_read"], ())
         cfg = agent_config("http://localhost/lease", "qwen", 8192, 4096, False, (), web=web)
-        self.assertEqual(cfg["mcp"], {"exa": {"type": "remote", "url": "https://mcp.exa.ai/mcp", "enabled": True, "codemode": False}})
-        self.assertEqual(cfg["permission"]["exa_*"], "allow")
-        self.assertEqual(cfg["permission"]["exa_agent_*"], "deny")
-        self.assertEqual(cfg["agent"]["broker-worker"]["permission"]["exa_*"], "allow")
-        self.assertIsNone(web_server({}, "exa", ["web_search_exa"]))
-
-    def test_fallback_web_server_is_added_next_to_the_primary(self):
-        from opencode_agent import web_server
-        mcp = {"servers": {"exa": {"type": "remote", "url": "https://mcp.exa.ai/mcp"}, "searxng": {"type": "remote", "url": "http://127.0.0.1:3000/mcp"}}}
-        web = [web_server(mcp, "exa", ["web_search_exa"]), web_server(mcp, "searxng", ["searxng_web_search", "web_url_read"], ())]
-        cfg = agent_config("http://localhost/lease", "qwen", 8192, 4096, False, (), web=web)
-        self.assertEqual(set(cfg["mcp"]), {"exa", "searxng"})
+        self.assertEqual(cfg["mcp"], {"searxng": {"type": "remote", "url": "http://127.0.0.1:3000/mcp", "enabled": True, "codemode": False}})
         self.assertEqual(cfg["permission"]["searxng_*"], "allow")
-        self.assertEqual(cfg["permission"]["exa_agent_*"], "deny")
+        self.assertEqual(cfg["agent"]["broker-worker"]["permission"]["searxng_*"], "allow")
+        self.assertIsNone(web_server({}, "searxng", ["searxng_web_search"]))
+
+    def test_web_server_deny_patterns_are_prefixed(self):
+        from opencode_agent import web_server
+        web = web_server({"servers": {"search": {"type": "remote", "url": "http://127.0.0.1:3000/mcp"}}}, "search", ["web_search"])
+        cfg = agent_config("http://localhost/lease", "qwen", 8192, 4096, False, (), web=web)
+        self.assertEqual(cfg["permission"]["search_agent_*"], "deny")
 
 
     def test_unicode_line_separators_do_not_split_events(self):

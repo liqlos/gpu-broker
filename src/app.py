@@ -3098,12 +3098,8 @@ class Broker:
                 label = self.model_label(model_name)
                 global_config_path = Path.home() / ".config" / "opencode" / "opencode.json"
                 global_config = json.loads(global_config_path.read_text(encoding="utf-8-sig")) if global_config_path.exists() else {}
-                primary_web = web_server(global_config.get("mcp"), self.config.get("agent_web_mcp", "exa"), self.config.get("agent_web_tools", ["web_search_exa", "web_fetch_exa"]), self.config.get("agent_web_deny", ["agent_*"]))
-                fallback_web = web_server(global_config.get("mcp"), self.config.get("agent_web_fallback_mcp", "searxng"), self.config.get("agent_web_fallback_tools", ["searxng_web_search", "web_url_read"]), ())
-                web = [server for server in (primary_web, fallback_web) if server]
+                web = [server for server in [web_server(global_config.get("mcp"), self.config.get("agent_web_mcp", "searxng"), self.config.get("agent_web_tools", ["searxng_web_search", "web_url_read"]), self.config.get("agent_web_deny", ()))] if server]
                 web_hint = f" For current information on the internet use the web tools ({', '.join(tool for server in web for tool in server['tools'])}); do not fetch search engines with curl." if web else ""
-                if primary_web and fallback_web:
-                    web_hint += f" Prefer {primary_web['tools'][0]}; when it fails or is rate-limited, use {fallback_web['tools'][0]}."
                 instructions = f"You are a local {label} coding subagent in an isolated Git worktree. Complete only the assigned task. Do not launch another agent or GPU process. Give a concise summary of changes and checks.{web_hint} Task: " + task_text
                 args = [executable, "run", "--standalone", "--format", "json", "--model", f"local-broker/{model_name}", "--agent", "broker-worker", "--title", agent_id]
                 for value in selected_files:
