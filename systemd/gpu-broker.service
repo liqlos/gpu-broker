@@ -1,0 +1,19 @@
+[Unit]
+Description=GPU broker (MCP server and management API)
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@ROOT@
+Environment=PATH=@HOME@/.local/bin:@HOME@/.opencode/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-@ROOT@/config/local/service.env
+ExecStart=@ROOT@/.venv/bin/python @ROOT@/src/app.py
+Restart=always
+RestartSec=3
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

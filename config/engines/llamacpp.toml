@@ -1,0 +1,12 @@
+image = "ghcr.io/ggml-org/llama.cpp:server-cuda13"
+container_port = 8080
+ipc_host = true
+ulimits = ["memlock=-1:-1"]
+log_driver = "local"
+gpu = true
+stop_timeout = 60
+stop_timeout_seconds = 60
+start_timeout_seconds = 300
+
+[environment]
+CUDA_SCALE_LAUNCH_QUEUES = "4x"

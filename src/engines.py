@@ -1,0 +1,299 @@
+import json
+import re
+import time
+
+import httpx
+from fastapi import HTTPException
+
+from reasoning import apply_llamacpp_reasoning, apply_reasoning_level
+
+
+def count_image_parts(messages):
+    total = 0
+    for message in messages if isinstance(messages, list) else []:
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list):
+            total += sum(1 for part in content if isinstance(part, dict) and part.get("type") in ("image_url", "image", "input_image"))
+    return total
+
+
+def llamacpp_template_body(body):
+    messages = []
+    for message in body.get("messages") or []:
+        if isinstance(message, dict) and isinstance(message.get("content"), list):
+            parts = [part for part in message["content"] if not (isinstance(part, dict) and part.get("type") in ("image_url", "input_image"))]
+            message = {**message, "content": parts}
+        messages.append(message)
+    result = {"messages": messages}
+    for key in ("tools", "chat_template_kwargs"):
+        if body.get(key):
+            result[key] = body[key]
+    return result
+
+
+QENGINE_COUNT_FIELDS = ("chat_template_kwargs", "enable_thinking", "reasoning_effort", "reasoning", "thinking_budget", "thinking_token_budget", "max_thinking_tokens", "custom_params")
+
+
+def qengine_count_body(body):
+    messages = []
+    for message in body.get("messages") or []:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        content = message.get("content")
+        if isinstance(content, list):
+            parts = [part for part in content if isinstance(part, dict)]
+            content = "".join(str(part.get("text", "")) for part in parts) if all(part.get("type") == "text" for part in parts) else parts
+        elif not isinstance(content, str):
+            content = ""
+        if role == "assistant":
+            blocks = []
+            reasoning = message.get("reasoning_content") or message.get("reasoning")
+            if isinstance(reasoning, str) and reasoning:
+                blocks.append({"type": "thinking", "thinking": reasoning})
+            if isinstance(content, list):
+                blocks.extend(part for part in content if part.get("type") == "text")
+            elif content:
+                blocks.append({"type": "text", "text": content})
+            for call in message.get("tool_calls") or []:
+                function = call.get("function") if isinstance(call, dict) else None
+                if not isinstance(function, dict):
+                    continue
+                arguments = function.get("arguments")
+                if isinstance(arguments, str):
+                    try:
+                        arguments = json.loads(arguments or "{}")
+                    except ValueError:
+                        arguments = {}
+                blocks.append({"type": "tool_use", "id": call.get("id"), "name": function.get("name"), "input": arguments if isinstance(arguments, dict) else {}})
+            messages.append({"role": "assistant", "content": blocks})
+        elif role == "tool":
+            messages.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": message.get("tool_call_id"), "content": content}]})
+        else:
+            messages.append({"role": role, "content": content})
+    result = {"messages": messages}
+    tools = []
+    for tool in body.get("tools") or []:
+        function = tool.get("function") if isinstance(tool, dict) and isinstance(tool.get("function"), dict) else tool
+        if isinstance(function, dict) and function.get("name"):
+            tools.append({"name": function["name"], "description": function.get("description", ""), "input_schema": function.get("parameters", {})})
+    if tools:
+        result["tools"] = tools
+    for key in QENGINE_COUNT_FIELDS:
+        if key in body:
+            result[key] = body[key]
+    return result
+
+
+def require_messages(body):
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise HTTPException(422, "Chat inference requires a nonempty messages list for exact token accounting")
+    return messages
+
+
+def tokenizer_unavailable(exc):
+    return HTTPException(503, {"reason": "tokenizer_unavailable", "requested": {}, "available": {}, "limiting_factor": "backend_tokenizer", "retryable": True, "alternatives": [{"action": "retry"}]})
+
+
+def reserve_fraction(broker, spec):
+    return min(0.9, max(0.0, float(spec.get("kv_pool_reserve_fraction", broker.config.get("kv_pool_reserve_fraction", 0.05)))))
+
+
+class Engine:
+    name = "openai"
+    fixed_limits = True
+    responses_api = False
+    single_completion = False
+    fixed_agent_context = True
+    tokenize_path = None
+    token_margin = 64
+    count_images = False
+    slots_path = None
+
+    def limits(self, spec, model=None, broker=None):
+        return {"max-model-len": int(spec["max_context_tokens"]), "max-num-seqs": int(spec["max_concurrency"])}
+
+    def public_context(self, broker, spec):
+        return spec.get("max_context_tokens")
+
+    async def kv_capacity(self, broker, model, spec):
+        ceiling = int(spec["max_context_tokens"]) * int(spec.get("max_concurrency", 1))
+        pool = spec.get("kv_pool_tokens")
+        if pool:
+            return min(ceiling, int(int(pool) * (1 - reserve_fraction(broker, spec))))
+        return ceiling
+
+    def tokenize_request(self, route, lease, body, api):
+        path = self.tokenize_path or "/tokenize"
+        return route["base_url"] + path, {"model": lease["model_name"], "messages": require_messages(body), **({"tools": body["tools"]} if body.get("tools") else {})}
+
+    async def token_count(self, broker, route, result):
+        if "tokens" in result and isinstance(result["tokens"], list):
+            return len(result["tokens"])
+        return int(result.get("count", result.get("input_tokens")))
+
+    async def count_prompt_tokens(self, broker, route, lease, body, api):
+        url, payload = self.tokenize_request(route, lease, body, api)
+        try:
+            response = await broker.client.post(url, json=payload, timeout=30)
+            response.raise_for_status()
+            count = await self.token_count(broker, route, response.json())
+            count += self.token_margin
+            if self.count_images:
+                count += count_image_parts(body.get("messages")) * int(broker.container_spec(lease["model_name"]).get("image_tokens", 1024))
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+            raise tokenizer_unavailable(exc) from exc
+        return count
+
+    def apply_reasoning(self, body, level, api, output_limited=False):
+        apply_reasoning_level(body, level, api)
+        if output_limited and body.get("thinking_token_budget"):
+            body["thinking_token_budget"] = min(body["thinking_token_budget"], 12288)
+
+
+class OpenAIEngine(Engine):
+    name = "openai"
+
+    def apply_reasoning(self, body, level, api, output_limited=False):
+        return body
+
+
+class LlamaCppEngine(Engine):
+    name = "llamacpp"
+    single_completion = True
+    slots_path = "/slots"
+    count_images = True
+
+    def public_context(self, broker, spec):
+        context = spec.get("max_context_tokens")
+        if context is None:
+            return None
+        pool = int(spec.get("kv_pool_tokens") or context)
+        return min(int(context), int(pool * (1 - reserve_fraction(broker, spec))))
+
+    def tokenize_request(self, route, lease, body, api):
+        require_messages(body)
+        return route["base_url"] + "/apply-template", llamacpp_template_body(body)
+
+    async def count_prompt_tokens(self, broker, route, lease, body, api):
+        if api == "responses":
+            raise HTTPException(501, {"code": "responses_not_supported", "message": "This backend serves /v1/chat/completions only; use the lease chat completions URL"})
+        url, payload = self.tokenize_request(route, lease, body, api)
+        try:
+            response = await broker.client.post(url, json=payload, timeout=30)
+            response.raise_for_status()
+            prompt = response.json()["prompt"]
+            response = await broker.client.post(route["base_url"] + "/tokenize", json={"content": prompt, "add_special": False, "parse_special": True}, timeout=30)
+            response.raise_for_status()
+            count = len(response.json()["tokens"]) + self.token_margin
+            count += count_image_parts(body.get("messages")) * int(broker.container_spec(lease["model_name"]).get("image_tokens", 1024))
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+            raise tokenizer_unavailable(exc) from exc
+        return count
+
+    def apply_reasoning(self, body, level, api, output_limited=False):
+        return apply_llamacpp_reasoning(body, level)
+
+
+class VllmEngine(Engine):
+    name = "vllm"
+    fixed_limits = False
+    responses_api = True
+    fixed_agent_context = False
+    token_margin = 0
+
+    def limits(self, spec, model=None, broker=None):
+        limits = {}
+        for parameter in (model or {}).get("backend_parameters") or spec.get("backend_parameters") or []:
+            match = re.fullmatch(r"--(max-num-seqs|max-model-len)=(\d+)", str(parameter))
+            if match:
+                limits[match.group(1)] = int(match.group(2))
+        return limits
+
+    async def kv_capacity(self, broker, model, spec):
+        container_id = (model.get("container") or {}).get("Id")
+        if container_id and container_id in broker.kv_capacity_by_instance:
+            return broker.kv_capacity_by_instance[container_id]
+        if container_id:
+            row = broker.db.execute("SELECT capacity_tokens FROM model_kv_cache WHERE container_id=?", (container_id,)).fetchone()
+            if row:
+                broker.kv_capacity_by_instance[container_id] = int(row["capacity_tokens"])
+                return broker.kv_capacity_by_instance[container_id]
+        logs = await broker.docker.logs(spec["container_name"], tail=10000)
+        match = re.search(r"GPU KV cache size:\s*([\d,]+) tokens", logs)
+        if not match:
+            raise HTTPException(503, {"code": "kv_measurement_unavailable", "requested": {"model": model["name"]}, "available": {}, "limiting_factor": "vllm_logs", "retryable": True, "alternatives": [{"action": "retry"}]})
+        capacity = int(match.group(1).replace(",", ""))
+        if container_id:
+            broker.kv_capacity_by_instance[container_id] = capacity
+            broker.db.execute("INSERT OR REPLACE INTO model_kv_cache(container_id,model_name,capacity_tokens,measured) VALUES(?,?,?,?)", (container_id, model["name"], capacity, time.time()))
+        return capacity
+
+    def tokenize_request(self, route, lease, body, api):
+        if api == "responses":
+            input_value = body.get("input")
+            if not isinstance(input_value, (str, list)):
+                raise HTTPException(422, "Responses API input must be text or a structured input list for exact token accounting")
+            return route["base_url"] + "/tokenize", {"model": lease["model_name"], "prompt": input_value, "add_generation_prompt": True}
+        payload = {"model": lease["model_name"], "messages": require_messages(body), "add_generation_prompt": True}
+        for key in ("tools", "continue_final_message", "chat_template", "chat_template_kwargs"):
+            if key in body:
+                payload[key] = body[key]
+        return route["base_url"] + "/tokenize", payload
+
+
+class QEngineEngine(Engine):
+    name = "qengine"
+    single_completion = True
+    count_images = True
+    fixed_agent_context = False
+
+    def public_context(self, broker, spec):
+        return spec.get("max_context_tokens")
+
+    async def kv_capacity(self, broker, model, spec):
+        key = (model.get("container") or {}).get("Id") or model["name"]
+        cached = broker.kv_capacity_by_instance.get(key)
+        if cached:
+            return cached
+        route = await broker.route(model["name"])
+        served_id = spec.get("served_model_id", model["name"])
+        try:
+            response = await broker.client.get(route["base_url"] + "/v1/models", timeout=5)
+            response.raise_for_status()
+            entry = next(item for item in response.json().get("data") or [] if item.get("id") == served_id)
+            max_context = int(entry["max_model_len"])
+            max_concurrency = int(entry.get("max_num_seqs") or spec["max_concurrency"])
+            pool = int(entry.get("kv_pool_tokens_now") or entry.get("kv_pool_tokens") or 0)
+        except (httpx.HTTPError, StopIteration, KeyError, TypeError, ValueError) as exc:
+            raise HTTPException(503, {"code": "kv_measurement_unavailable", "requested": {"model": model["name"]}, "available": {}, "limiting_factor": "qengine_models_api", "retryable": True, "alternatives": [{"action": "retry"}]}) from exc
+        if max_context < 1 or max_concurrency < 1:
+            raise HTTPException(503, {"code": "kv_measurement_invalid", "requested": {"model": model["name"]}, "available": {"model": entry}, "limiting_factor": "qengine_models_api", "retryable": False, "alternatives": []})
+        capacity = min(max_context, int(spec["max_context_tokens"])) * min(max_concurrency, int(spec["max_concurrency"]))
+        if pool > 0:
+            capacity = min(capacity, int(pool * (1 - reserve_fraction(broker, spec))))
+        broker.kv_capacity_by_instance[key] = capacity
+        return capacity
+
+    def tokenize_request(self, route, lease, body, api):
+        require_messages(body)
+        payload = qengine_count_body(body)
+        payload["model"] = lease["model_name"]
+        return route["base_url"] + "/v1/messages/count_tokens", payload
+
+
+ENGINES = {engine.name: engine() for engine in (LlamaCppEngine, VllmEngine, OpenAIEngine, QEngineEngine)}
+DEFAULT_ENGINE = "vllm"
+
+
+def engine_for(spec):
+    name = (spec or {}).get("backend", DEFAULT_ENGINE)
+    try:
+        return ENGINES[name]
+    except KeyError:
+        raise HTTPException(500, {"code": "unknown_engine", "engine": name, "available": sorted(ENGINES)}) from None
+
+
+def engine_named(name):
+    return engine_for({"backend": name or DEFAULT_ENGINE})

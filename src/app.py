@@ -1,0 +1,4400 @@
+import asyncio
+from typing import Literal
+import codecs
+import contextlib
+import hashlib
+import json
+import os
+import re
+import ipaddress
+import report_flags
+import storage
+import signal
+import sqlite3
+import subprocess
+import shutil
+import sys
+import threading
+import time
+import uuid
+from collections import deque
+from contextlib import asynccontextmanager
+from fractions import Fraction
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parent.parent
+
+import httpx
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exception_handlers import http_exception_handler
+from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import BaseModel, Field
+from docker_runtime import DockerRuntime, DockerRuntimeError
+from batch import BatchManager
+from gpu_queue import GpuQueue
+import card_share
+import inventory
+from resources import Policy
+import agent_units
+import config_loader
+import metrics as metrics_module
+from engines import count_image_parts, engine_for, engine_named, llamacpp_template_body
+from reasoning import default_output_tokens, normalize_reasoning_level, normalize_temperature
+
+WAITABLE_LIMITS = ("measured_kv_capacity", "max_num_seqs", "owner_priority", "lease_sequence_limit")
+from opencode_agent import agent_config, clean_config_home, cloud_agent_config, mcp_servers, parse_events, run_facts, web_server
+
+
+CONFIG_PATH = Path(os.environ.get("GPU_BROKER_CONFIG", ROOT / "config"))
+try:
+    CONFIG = config_loader.load_checked(CONFIG_PATH)
+except config_loader.ConfigError as exc:
+    sys.exit("Broker configuration is invalid:\n  " + "\n  ".join(exc.problems))
+
+
+def gpu_memory_budget(total_bytes, driver_used_bytes, external_bytes, reserve_fraction=0.3):
+    if total_bytes is None or driver_used_bytes is None or external_bytes is None:
+        return {"known": False, "external_reserve_bytes": None, "target_llm_bytes": None, "available_llm_bytes": None}
+    total_bytes = max(0, int(total_bytes))
+    driver_used_bytes = max(0, int(driver_used_bytes))
+    external_bytes = max(0, int(external_bytes))
+    ratio = Fraction(str(reserve_fraction))
+    external_reserve_bytes = (external_bytes * ratio.numerator + ratio.denominator - 1) // ratio.denominator
+    target_llm_bytes = max(0, total_bytes - external_bytes - external_reserve_bytes)
+    llm_and_system_used_bytes = max(0, driver_used_bytes - external_bytes)
+    return {
+        "known": True,
+        "external_reserve_bytes": external_reserve_bytes,
+        "target_llm_bytes": target_llm_bytes,
+        "available_llm_bytes": max(0, target_llm_bytes - llm_and_system_used_bytes),
+        "llm_and_system_used_bytes": llm_and_system_used_bytes,
+    }
+
+
+def retryable_acquisition_error(exc):
+    detail = exc.detail if isinstance(exc.detail, dict) else {}
+    if isinstance(exc.detail, str) and exc.detail.startswith(("Managed container failed to start:", "Timed out waiting for managed container")):
+        return False
+    if "retryable" in detail:
+        return bool(detail["retryable"])
+    return bool(detail.get("retryable")) or exc.status_code == 503
+
+
+class LeaseRequest(BaseModel):
+    owner: str = Field(min_length=1, max_length=100)
+    kind: str = Field(pattern="^(agent|video)$")
+    model_name: str | None = Field(default=None, max_length=200)
+    request_id: str | None = Field(default=None, pattern="^[0-9a-f]{32}$")
+    requested_agents: int = Field(default=1, ge=1, le=32)
+    context_length: int | None = Field(default=None, ge=1, le=1048576)
+    context_mode: str = Field(default="fixed", pattern="^(fixed|remaining|share_remaining)$")
+    ttl_seconds: int = Field(default=300, ge=15, le=21600)
+
+
+class Renewal(BaseModel):
+    ttl_seconds: int = Field(default=300, ge=15, le=21600)
+
+
+class PhotoReservationRequest(BaseModel):
+    owner: str = Field(min_length=1, max_length=100)
+    ttl_seconds: int = Field(default=900, ge=15, le=21600)
+    reservation_id: str | None = Field(default=None, pattern="^[0-9a-f]{32}$")
+    # Host RAM the studio app needs free (MemAvailable) before it may start. The
+    # broker unloads its own model first, then waits up to ram_wait_seconds while
+    # the reservation already holds admission, so nothing else starts meanwhile.
+    min_available_ram_gb: float | None = Field(default=None, ge=0, le=1024)
+    ram_wait_seconds: int = Field(default=0, ge=0, le=600)
+    gpus: list[int] | None = Field(default=None, min_length=1, max_length=16)
+    vram_mb: int | None = Field(default=None, ge=1, le=1048576)
+    shareable: bool = False
+    reservation_class: Literal["now", "normal", "background"] = "normal"
+
+
+def resolve_gpu_indices(configured):
+    if configured != "auto":
+        return configured, []
+    detected = inventory.probe_gpus()
+    if not detected:
+        raise ValueError('gpu_indices = "auto" found no GPUs (nvidia-smi gave none); list the cards in broker.toml')
+    return [gpu["index"] for gpu in detected], detected
+
+
+class PhotoRamPending(HTTPException):
+    """RAM is still short after one wait. The reservation stays 'starting' (admission
+    closed, expiry renewed) so the caller can POST the same reservation_id again
+    without a gap in which other work could start."""
+
+
+class PhotoReservationReleaseRequest(BaseModel):
+    owner: str = Field(min_length=1, max_length=100)
+
+
+class PhotoReservationPartialRelease(BaseModel):
+    owner: str | None = Field(default=None, min_length=1, max_length=100)
+    gpus: list[int] | None = Field(default=None, min_length=1, max_length=16)
+
+
+class RuntimeMaintenanceRequest(BaseModel):
+    owner: str = Field(min_length=1, max_length=100)
+    maintenance_id: str = Field(pattern="^[0-9a-f]{32}$")
+    ttl_seconds: int = Field(default=180, ge=15, le=300)
+
+
+class RuntimeMaintenanceRenewal(BaseModel):
+    ttl_seconds: int = Field(default=180, ge=15, le=300)
+
+
+
+class Broker:
+    gpu_index = 0
+    gpu_indices = (0,)
+    gpu_selector = "0"
+
+    def __init__(self, config):
+        self.config = config
+        self.client = None
+        self.db = storage.open_database(config)
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS leases (
+                id TEXT PRIMARY KEY,
+                owner TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                model_name TEXT,
+                requested_agents INTEGER NOT NULL,
+                context_length INTEGER,
+                expires REAL NOT NULL,
+                state TEXT NOT NULL,
+                created REAL NOT NULL,
+                updated REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                lease_id TEXT,
+                event TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                created REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS agent_jobs (
+                id TEXT PRIMARY KEY,
+                owner TEXT NOT NULL,
+                workspace TEXT NOT NULL,
+                lease_id TEXT,
+                pid INTEGER,
+                state TEXT NOT NULL,
+                progress TEXT,
+                result TEXT,
+                error TEXT,
+                worktree_path TEXT,
+                branch TEXT,
+                created REAL NOT NULL,
+                updated REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS model_kv_cache (
+                container_id TEXT PRIMARY KEY,
+                model_name TEXT NOT NULL,
+                capacity_tokens INTEGER NOT NULL,
+                measured REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS photo_gpu_reservations (
+                id TEXT PRIMARY KEY,
+                owner TEXT NOT NULL,
+                expires REAL NOT NULL,
+                state TEXT NOT NULL,
+                created REAL NOT NULL,
+                updated REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS runtime_maintenance_reservations (
+                id TEXT PRIMARY KEY,
+                owner TEXT NOT NULL,
+                expires REAL NOT NULL,
+                state TEXT NOT NULL,
+                created REAL NOT NULL,
+                updated REAL NOT NULL
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS active_runtime_maintenance_reservation ON runtime_maintenance_reservations(state) WHERE state='active';
+        """)
+        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(agent_jobs)").fetchall()}
+        for name in ("worktree_path", "branch", "unit", "spec"):
+            if name not in columns:
+                self.db.execute(f"ALTER TABLE agent_jobs ADD COLUMN {name} TEXT")
+        for name, data_type in (("idempotency_key", "TEXT"), ("request_hash", "TEXT"), ("context_length", "INTEGER"), ("task_summary", "TEXT"), ("context_mode", "TEXT NOT NULL DEFAULT 'fixed'")):
+            if name not in columns:
+                self.db.execute(f"ALTER TABLE agent_jobs ADD COLUMN {name} {data_type}")
+        lease_columns = {row["name"] for row in self.db.execute("PRAGMA table_info(leases)").fetchall()}
+        for name, data_type in (("context_mode", "TEXT NOT NULL DEFAULT 'fixed'"), ("context_grant", "INTEGER"), ("grant_page_tokens", "INTEGER")):
+            if name not in lease_columns:
+                self.db.execute(f"ALTER TABLE leases ADD COLUMN {name} {data_type}")
+        self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS agent_jobs_idempotency_key ON agent_jobs(idempotency_key) WHERE idempotency_key IS NOT NULL")
+        storage.stamp_schema_version(self.db)
+        self.metrics = metrics_module.MetricsStore(self.db)
+        self.metric_slot_previous = {}
+        self.lock = asyncio.Lock()
+        self.model_start_lock = asyncio.Lock()
+        self.calls = {}
+        self.inference_reservations = {}
+        self.agent_tasks = {}
+        self.cloud_tasks = {}
+        self.shared_lease_tasks = {}
+        self.agent_processes = {}
+        self.agent_leases = {}
+        self.kv_capacity_by_instance = {}
+        self.model_cache = {}
+        self.model_cache_ttl_seconds = 10.0
+        self.external_snapshot = {"available": False, "external_memory_bytes": 0}
+        self.external_lock = threading.Lock()
+        self.photo_release_refresh_tasks = {}
+        self.external_pressure_active = False
+        self.external_pressure_leases = set()
+        self.pressure_sampled_monotonic = 0.0
+        self.pressure_telemetry_available = False
+        self.pressure_refresh_lock = asyncio.Lock()
+        self.budget_revision = 0
+        self.external_sample_revision = 0
+        self.model_state = "idle"
+        self.model_ready = False
+        self.ready_container_id = None
+        self.startup_probe_task = None
+        self.draining = False
+        self.drain_owner = None
+        self.last_model_activity = time.monotonic()
+        self.backend_recovery_lock = asyncio.Lock()
+        self.backend_recovery_state = "idle"
+        self.backend_recovery_attempt = 0
+        self.backend_recovery_after = 0.0
+        self.capacity_changed = asyncio.Event()
+        self.owner_waiting = 0
+        self.max_agent_leases = int(config.get("max_agent_leases", 64))
+        self.timeout = float(config.get("model_start_timeout_seconds", 300))
+        runtime = config.get("container_runtime") or {}
+        configured = config["gpu_indices"] if "gpu_indices" in config else [config.get("gpu_index", 0)]
+        configured, self.detected_gpus = resolve_gpu_indices(configured)
+        if not isinstance(configured, list) or not configured:
+            raise ValueError("gpu_indices must be a non-empty list")
+        self.gpu_indices = [int(item) for item in configured]
+        if len(set(self.gpu_indices)) != len(self.gpu_indices) or min(self.gpu_indices) < 0:
+            raise ValueError("gpu_indices must be unique non-negative integers")
+        self.gpu_index = self.gpu_indices[0]
+        self.gpu_selector = ",".join(map(str, self.gpu_indices))
+        self._ensure_card_schema()
+        active_photo = self._active_full_photo_reservation()
+        active_maintenance = self.db.execute("SELECT id FROM runtime_maintenance_reservations WHERE state='active' AND expires>? ORDER BY created DESC LIMIT 1", (time.time(),)).fetchone()
+        if active_photo and active_maintenance:
+            self.draining = True
+            self.drain_owner = "reservation-conflict"
+        elif active_maintenance:
+            self.draining = True
+            self.drain_owner = self.runtime_maintenance_drain_owner(active_maintenance["id"])
+        elif active_photo:
+            self.draining = True
+            self.drain_owner = active_photo["id"]
+        self.docker = DockerRuntime(runtime.get("executable", "/usr/bin/docker"), config.get("docker_command_timeout_seconds", 30))
+        self.docker_available = False
+        self.runtime_error = None
+        self.runtime_gpu_baseline = {}
+
+    def uses_docker(self):
+        return getattr(self, "config", {}).get("runtime_backend") == "docker"
+
+    def machine_paths(self):
+        paths = []
+        for spec in ((self.config.get("container_runtime") or {}).get("models") or {}).values():
+            for mount in spec.get("mounts") or []:
+                if mount.get("type", "bind") == "bind" and mount.get("source") and mount["source"] not in paths:
+                    paths.append(mount["source"])
+        for key in ("agent_worktree_root", "broker_db_path"):
+            value = self.config.get(key)
+            if value:
+                path = str(Path(value).parent) if key == "broker_db_path" else value
+                if path not in paths:
+                    paths.append(path)
+        return paths
+
+    def probe_machine(self):
+        machine = inventory.probe(self.machine_paths())
+        machine["gpus"] = [gpu for gpu in machine["gpus"] if gpu["index"] in self.gpu_indices] or [{"index": gpu, "name": "unknown", "memory_mb": None} for gpu in self.gpu_indices]
+        self.machine = machine
+        return machine
+
+    def card_total_mb(self, card):
+        machine = self.__dict__.get("machine") or {"gpus": self.__dict__.get("detected_gpus") or []}
+        return inventory.card_memory(machine, card)
+
+    def model_paths(self, name):
+        spec = ((self.config.get("container_runtime") or {}).get("models") or {}).get(name) or {}
+        return [mount["source"] for mount in spec.get("mounts") or [] if mount.get("type", "bind") == "bind" and mount.get("source")]
+
+    def model_requirement_problems(self, name, machine):
+        spec = ((self.config.get("container_runtime") or {}).get("models") or {}).get(name) or {}
+        return inventory.check(name, spec.get("requires"), machine, self.model_gpus(name), self.model_paths(name))
+
+    def model_gpus(self, name):
+        spec = ((self.config.get("container_runtime") or {}).get("models") or {}).get(name) or {}
+        configured = spec.get("gpu_indices")
+        return [int(item) for item in configured] if configured else list(self.gpu_indices)
+
+    def scope_gpus(self):
+        override = getattr(self, "scope_override", None)
+        if override:
+            return list(override)
+        active = getattr(self, "active_model", None)
+        return self.model_gpus(active) if active else list(self.gpu_indices)
+
+    def configured_models(self):
+        return list(self.config.get("codex_model_names", []))
+
+    def canonical_model(self, name):
+        aliases = self.config.get("model_aliases") or {}
+        if isinstance(name, str) and name in aliases:
+            return aliases[name]
+        return name
+
+    def model_public_info(self, name):
+        spec = ((self.config.get("container_runtime") or {}).get("models") or {}).get(name) or {}
+        context = engine_for(spec).public_context(self, spec) if spec else None
+        info = {"display_name": self.model_label(name, True), "backend": spec.get("backend"), "context_length": context, "max_concurrency": spec.get("max_concurrency")}
+        return {key: value for key, value in info.items() if value is not None}
+
+    def primary_model_name(self):
+        names = self.configured_models()
+        active = getattr(self, "active_model", None)
+        if active in names:
+            return active
+        return names[0] if names else None
+
+    def model_option(self, name, key, default=None):
+        spec = (self.config.get("container_runtime") or {}).get("models", {}).get(name) or {}
+        value = spec.get(key)
+        return default if value is None else value
+
+    async def evict_other_models(self, keep):
+        async with self.model_start_lock:
+            for other in self.configured_models():
+                if other == keep:
+                    continue
+                if any(lease["model_name"] == other for lease in self.active_leases()):
+                    continue
+                loaded = await self.model(other)
+                if loaded.get("replicas"):
+                    self.model_state = "unloading"
+                    await self.set_replicas(loaded, 0)
+                    await self.wait_model(other, False)
+                    self.model_state = "idle"
+
+    async def unload_all_models(self):
+        for name in self.configured_models():
+            model = await self.model(name)
+            if model.get("replicas", 0):
+                self.model_state = "unloading"
+                await self.set_replicas(model, 0)
+                await self.wait_model(name, False)
+
+    async def inject_backend_auth(self, request):
+        if request.url.host not in ("127.0.0.1", "localhost"):
+            return
+        for spec in ((self.config.get("container_runtime") or {}).get("models") or {}).values():
+            key_file = spec.get("api_key_file")
+            if key_file and int(spec.get("host_port", -1)) == request.url.port and "authorization" not in request.headers:
+                request.headers["Authorization"] = "Bearer " + Path(key_file).read_text().strip()
+                return
+
+    def container_spec(self, name):
+        models = (self.config.get("container_runtime") or {}).get("models") or {}
+        if name not in models:
+            raise HTTPException(404, f"Managed container is not configured: {name}")
+        return models[name]
+
+    async def gpu_memory_snapshot(self, gpus=None):
+        gpus = list(gpus) if gpus else self.scope_gpus()
+        try:
+            process = await asyncio.create_subprocess_exec(
+                "nvidia-smi",
+                "-i",
+                ",".join(map(str, gpus)),
+                "--query-gpu=name,memory.total,memory.used",
+                "--format=csv,noheader,nounits",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            try:
+                output, _ = await asyncio.wait_for(process.communicate(), timeout=8)
+            except asyncio.TimeoutError:
+                process.kill()
+                await process.wait()
+                raise TimeoutError("nvidia-smi timed out")
+            text = output.decode("utf-8", "replace").strip()
+            if process.returncode:
+                raise RuntimeError(text[-1000:])
+            rows = [line.strip() for line in text.splitlines() if line.strip()]
+            if len(rows) != len(gpus):
+                self.runtime_gpu_error = f"Expected {len(gpus)} GPU rows from nvidia-smi, received {len(rows)}"
+                return None
+            names, total_bytes, used_bytes, min_free = [], 0, 0, None
+            self.gpu_free_by_index = {}
+            for position, row in enumerate(rows):
+                name, total, used = [item.strip() for item in row.split(",", 2)]
+                names.append(name)
+                total_bytes += int(total) * 1024 * 1024
+                used_bytes += int(used) * 1024 * 1024
+                free = max(0, int(total) - int(used)) * 1024 * 1024
+                self.gpu_free_by_index[gpus[position]] = free
+                min_free = free if min_free is None else min(min_free, free)
+            self.gpu_min_free_bytes = min_free
+            name = " + ".join(names)
+            self.runtime_gpu_error = None
+            return {"name": name, "total_bytes": total_bytes, "used_bytes": used_bytes, "free_bytes": max(0, total_bytes - used_bytes)}
+        except (OSError, TimeoutError, DockerRuntimeError, ValueError) as exc:
+            self.runtime_gpu_error = str(exc)[:1000]
+            return None
+
+    async def wait_gpu_release(self, model_name):
+        baseline = self.runtime_gpu_baseline.pop(model_name, None)
+        if not baseline:
+            return
+        previous_override = getattr(self, "scope_override", None)
+        self.scope_override = baseline.get("gpus") or self.model_gpus(model_name)
+        self.external_snapshot = {**self.external_snapshot, "sampled_monotonic": 0}
+        try:
+            await self.wait_gpu_release_scoped(baseline)
+        finally:
+            self.scope_override = previous_override
+            self.external_snapshot = {**self.external_snapshot, "sampled_monotonic": 0}
+
+    async def wait_gpu_release_scoped(self, baseline):
+        deadline = time.monotonic() + float(self.config.get("gpu_release_timeout_seconds", 45))
+        allowance = int(self.config.get("gpu_release_tolerance_bytes", 536870912))
+        while time.monotonic() < deadline:
+            snapshot = await self.gpu_memory_snapshot()
+            external = await self.observe_external()
+            if snapshot and external.get("available"):
+                extra_external = max(0, int(external.get("external_memory_bytes") or 0) - baseline["external_memory_bytes"])
+                if snapshot["used_bytes"] <= baseline["used_bytes"] + extra_external + allowance:
+                    return
+            await asyncio.sleep(2)
+        snapshot = await self.gpu_memory_snapshot()
+        if not snapshot:
+            raise HTTPException(503, "Cannot verify GPU memory after managed container stop")
+        extra_external = max(0, int(self.external_snapshot.get("external_memory_bytes") or 0) - baseline["external_memory_bytes"])
+        if snapshot["used_bytes"] > baseline["used_bytes"] + extra_external + allowance:
+            raise HTTPException(504, f"Managed container stopped but GPU memory did not return to its baseline: {snapshot['used_bytes']} bytes used")
+
+    async def start(self):
+        self.model_ready = False
+        self.ready_container_id = None
+        now = time.time()
+        self.shutting_down = False
+        rows = self.db.execute("SELECT id,state,pid,unit,spec,lease_id,workspace FROM agent_jobs WHERE state IN ('queued','acquiring','starting','running','cancel_requested')").fetchall()
+        adopted = {}
+        for row in rows:
+            if row["unit"] and row["spec"] and row["state"] == "running":
+                handle = agent_units.attach_unit(row["id"], self.agent_unit_root())
+                if handle.exit_code() is not None or await handle.active():
+                    adopted[row["id"]] = row
+        for row in rows:
+            if row["id"] not in adopted and self.stop_orphan_agent_process(row["pid"], row["id"]):
+                self.job_event(row["id"], "orphan_process_stopped", "broker restarted")
+        keep_agents = tuple(adopted)
+        keep_leases = tuple(row["lease_id"] for row in adopted.values() if row["lease_id"])
+        lease_filter = f" AND id NOT IN ({','.join('?' for _ in keep_leases)})" if keep_leases else ""
+        agent_filter = f" AND id NOT IN ({','.join('?' for _ in keep_agents)})" if keep_agents else ""
+        self.db.execute("UPDATE leases SET state='interrupted',updated=? WHERE state IN ('starting','active','evicting','expiring')" + lease_filter, (now, *keep_leases))
+        if keep_leases:
+            self.db.execute(f"UPDATE leases SET state='active',expires=?,updated=? WHERE id IN ({','.join('?' for _ in keep_leases)})", (now + float(self.config.get("agent_lease_ttl_seconds", 900)), now, *keep_leases))
+        self.db.execute("UPDATE agent_jobs SET state='interrupted',progress='broker restarted',error='Broker restarted; saved worktree retained',updated=? WHERE state IN ('queued','acquiring','starting','running','cancel_requested')" + agent_filter, (now, *keep_agents))
+        for row in rows:
+            if row["id"] not in adopted:
+                self.job_event(row["id"], "interrupted", "broker restarted")
+        for agent_id, row in adopted.items():
+            spec = json.loads(row["spec"])
+            self.job_event(agent_id, "adopted", "broker restarted; agent unit still running")
+            self.agent_tasks[agent_id] = asyncio.create_task(self.run_agent(agent_id, "", row["workspace"], spec.get("model_name"), spec.get("context_length"), [], spec.get("test_command"), spec.get("reasoning_level"), adopt=spec))
+        self.client = httpx.AsyncClient(timeout=httpx.Timeout(60, connect=5), trust_env=False, event_hooks={"request": [self.inject_backend_auth]})
+        if self._active_runtime_maintenance():
+            self.docker_available = False
+            self.model_state = "idle"
+            return
+        try:
+            await self.docker.info()
+            self.docker_available = True
+            self.runtime_error = None
+            name = None
+            model = None
+            for candidate in self.configured_models():
+                loaded = await self.model(candidate)
+                if loaded.get("replicas") or name is None:
+                    name, model = candidate, loaded
+                if loaded.get("replicas"):
+                    break
+            self.active_model = name if model and model.get("replicas") else None
+            reservation = self._active_full_photo_reservation()
+            partial = [item for item in self._active_photo_reservations() if not self._full_reservation(item)]
+            if reservation:
+                self.draining = True
+                self.drain_owner = reservation["id"]
+                await self._unload_model_for_photo()
+            else:
+                for item in partial:
+                    await self._unload_model_for_photo(item["gpus"])
+                self.model_state = "loading" if model and model.get("replicas") and not self.model_reservation_conflicts(name) else "idle"
+            if model and model.get("replicas") and not reservation and not self.model_reservation_conflicts(name):
+                self.startup_probe_task = asyncio.create_task(self.reconcile_warm_model(name))
+        except (OSError, TimeoutError, DockerRuntimeError) as exc:
+            self.docker_available = False
+            self.runtime_error = str(exc)[:1000]
+            self.model_state = "error"
+
+    async def reconcile_warm_model(self, model_name):
+        try:
+            await self.wait_model(model_name, True)
+        except asyncio.CancelledError:
+            raise
+        except (HTTPException, OSError, TimeoutError, DockerRuntimeError):
+            self.model_state = "ready" if self.model_ready else "error"
+
+    def record_external_sample(self, sample):
+        now = time.monotonic()
+        with self.external_lock:
+            self.external_sample_revision = getattr(self, "external_sample_revision", 0) + 1
+            self.external_snapshot = getattr(self, "external_snapshot", {"available": False, "external_memory_bytes": None})
+            prior = (self.external_snapshot.get("available"), self.external_snapshot.get("external_memory_bytes"))
+            if sample.get("available"):
+                self.external_snapshot = {**sample, "sampled_monotonic": now, "sample_revision": self.external_sample_revision}
+            else:
+                self.external_snapshot = {**sample, "available": False, "sampled_monotonic": now, "sample_revision": self.external_sample_revision}
+            current = (self.external_snapshot.get("available"), self.external_snapshot.get("external_memory_bytes"))
+            if current != prior:
+                self.revise_budget()
+        return self.external_snapshot
+
+    async def sample_external(self):
+        task = getattr(self, "external_sample_task", None)
+        if task is None or task.done():
+            async def collect():
+                started = time.monotonic()
+                scope = self.scope_gpus()
+                try:
+                    self.sampling_scope = scope
+                    sample = await asyncio.to_thread(self.external_gpu)
+                    sample = {**sample, "gpus": scope}
+                except Exception as exc:
+                    sample = {"available": False, "external_busy": None, "error": str(exc)[:300], "error_code": type(exc).__name__}
+                sample = {**sample, "collector_duration_ms": round((time.monotonic() - started) * 1000, 3)}
+                return self.record_external_sample(sample)
+
+            task = asyncio.create_task(collect())
+            self.external_sample_task = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if task.done() and getattr(self, "external_sample_task", None) is task:
+                self.external_sample_task = None
+
+    async def sample_metrics_once(self, now=None):
+        now = time.time() if now is None else now
+        active = list(self.inference_reservations.values())
+        values = {
+            "requests_active": len(active),
+            "reserved_tokens": sum(int(item["reserved_tokens"]) for item in active),
+            "agents_running": self.db.execute("SELECT COUNT(*) FROM agent_jobs WHERE state IN ('starting','running')").fetchone()[0],
+            "leases_active": self.db.execute("SELECT COUNT(*) FROM leases WHERE state IN ('starting','active')").fetchone()[0],
+        }
+        name = getattr(self, "active_model", None)
+        if name and getattr(self, "model_ready", False):
+            spec = self.container_spec(name)
+            engine = engine_for(spec)
+            if engine.slots_path and self.client:
+                with contextlib.suppress(httpx.HTTPError, ValueError, KeyError, TypeError):
+                    route = await self.route(name)
+                    response = await self.client.get(route["base_url"] + engine.slots_path, timeout=3)
+                    response.raise_for_status()
+                    slot_values, self.metric_slot_previous = metrics_module.slot_numbers(response.json(), self.metric_slot_previous, now)
+                    values.update(slot_values)
+            if now - getattr(self, "metric_last_log_scan", 0) >= 60:
+                since = now - getattr(self, "metric_last_log_scan", now - 60)
+                self.metric_last_log_scan = now
+                with contextlib.suppress(Exception):
+                    text = await self.docker.run("logs", "--since", f"{int(since) + 5}s", spec["container_name"], check=False)
+                    values["cache_restore_failures"] = metrics_module.count_cache_failures(text)
+        self.metrics.record(values, now)
+        return values
+
+    async def monitor_metrics(self):
+        interval = float(self.config.get("metrics_interval_seconds", 5))
+        if interval <= 0:
+            return
+        last_rollup = 0.0
+        while True:
+            with contextlib.suppress(Exception):
+                await self.sample_metrics_once()
+                if time.monotonic() - last_rollup >= 3600:
+                    self.metrics.rollup()
+                    last_rollup = time.monotonic()
+            await asyncio.sleep(interval)
+
+    async def monitor_external(self):
+        interval = float(self.config.get("external_monitor_interval_seconds", 1))
+        attribution_interval = float(self.config.get("external_attribution_interval_seconds", 5))
+        last_attribution = 0.0
+        while True:
+            with contextlib.suppress(Exception):
+                await self.expire_leases()
+                self.discard_expired_results()
+            if time.monotonic() - last_attribution >= attribution_interval:
+                await self.sample_external()
+                last_attribution = time.monotonic()
+            if not self.draining and not self.docker_available and time.monotonic() - last_attribution >= attribution_interval:
+                try:
+                    await self.docker.info()
+                    self.docker_available = True
+                    self.runtime_error = None
+                    self.model_state = "idle"
+                except (OSError, TimeoutError, DockerRuntimeError) as exc:
+                    self.runtime_error = str(exc)[:1000]
+            with contextlib.suppress(Exception):
+                await self.monitor_backend_recovery()
+            with contextlib.suppress(Exception):
+                await self.evaluate_external_pressure()
+            if self.uses_docker() and not self.active_leases() and self.agent_tasks == {} and time.monotonic() - self.last_model_activity >= float(self.model_option(self.primary_model_name(), "idle_unload_seconds", self.config.get("model_idle_unload_seconds", 300))):
+                with contextlib.suppress(Exception):
+                    await self.unload_model(False, timeout=0)
+            await asyncio.sleep(interval)
+
+    async def monitor_backend_recovery(self):
+        self._expire_runtime_maintenance()
+        if self.draining:
+            return
+        if not self.uses_docker():
+            return
+        name = None
+        demand = 0
+        for candidate in self.configured_models():
+            demand = self.db.execute("SELECT COUNT(*) FROM leases WHERE model_name=? AND state IN ('starting','active') AND expires>?", (candidate, time.time())).fetchone()[0]
+            if demand:
+                name = candidate
+                break
+        spec = (self.config.get("container_runtime") or {}).get("models", {}).get(name) or {}
+        if not name or not spec or not engine_for(spec).fixed_limits:
+            return
+        if self.model_reservation_conflicts(name):
+            return
+        if not demand:
+            self.backend_recovery_attempt = 0
+            self.backend_recovery_state = "idle" if self.model_state != "error" else "error"
+            return
+        if self.external_pressure_active:
+            self.backend_recovery_state = "recovering"
+            self.model_state = "recovering"
+            return
+        if time.monotonic() < self.backend_recovery_after:
+            return
+        async with self.backend_recovery_lock:
+            if time.monotonic() < self.backend_recovery_after:
+                return
+            container = await self.docker.inspect(spec["container_name"])
+            if container and (container.get("State") or {}).get("Status") == "running":
+                if self.model_ready and container.get("Id") == self.ready_container_id:
+                    self.backend_recovery_attempt = 0
+                    self.backend_recovery_state = "ready"
+                    return
+                self.backend_recovery_state = "recovering"
+                self.model_state = "recovering"
+                return
+            if container:
+                labels = (container.get("Config") or {}).get("Labels") or {}
+                if labels.get(self.config["container_runtime"]["managed_label"]) != "true":
+                    self.backend_recovery_state = "error"
+                    self.runtime_error = "Refused to recover a backend container not owned by the GPU broker"
+                    return
+            self.backend_recovery_state = "recovering"
+            self.model_state = "recovering"
+            try:
+                async with self.model_start_lock:
+                    fresh = await self.docker.inspect(spec["container_name"])
+                    if fresh and (fresh.get("State") or {}).get("Status") == "running":
+                        return
+                    await self.set_replicas({"name": name}, 1)
+                    await self.wait_model(name, True, timeout=float(self.model_option(name, "start_timeout_seconds", self.config.get("model_start_timeout_seconds", 600))))
+                self.backend_recovery_attempt = 0
+                self.backend_recovery_after = 0.0
+                self.backend_recovery_state = "ready"
+                self.model_state = "ready"
+                self.runtime_error = None
+                self.event(None, "BACKEND_RECOVERED", model=name)
+            except (HTTPException, OSError, TimeoutError, DockerRuntimeError) as exc:
+                self.backend_recovery_attempt += 1
+                backoffs = self.config.get("backend_recovery_backoff_seconds", [2, 10, 30])
+                delay = float(backoffs[min(self.backend_recovery_attempt - 1, len(backoffs) - 1)]) if backoffs else 30.0
+                self.backend_recovery_after = time.monotonic() + max(1.0, delay)
+                self.backend_recovery_state = "error" if self.backend_recovery_attempt >= int(self.config.get("backend_recovery_max_attempts", 3)) else "recovering"
+                self.model_state = self.backend_recovery_state
+                self.runtime_error = str(exc)[:1000]
+                self.event(None, "BACKEND_RECOVERY_FAILED", model=name, attempt=self.backend_recovery_attempt, retry_after_seconds=delay, error=self.runtime_error)
+
+    async def observe_external(self):
+        with self.external_lock:
+            stale = not self.external_snapshot.get("available") or tuple(self.external_snapshot.get("gpus") or ()) != tuple(self.scope_gpus()) or not self.external_snapshot.get("sampled_monotonic") or time.monotonic() - self.external_snapshot["sampled_monotonic"] > max(2.5, float(self.config.get("external_attribution_interval_seconds", 5)) * 1.5)
+            snapshot = dict(self.external_snapshot)
+        if stale:
+            snapshot = await self.sample_external()
+        return snapshot
+
+    async def close(self):
+        self.shutting_down = True
+        probe = getattr(self, "startup_probe_task", None)
+        if probe and not probe.done():
+            probe.cancel()
+            await asyncio.gather(probe, return_exceptions=True)
+        shutdown_batches = [batch_id for batch_id, task in batch_manager.tasks.items() if not task.done() and not task.cancelling()]
+        tasks = list(batch_manager.tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if shutdown_batches:
+            now = time.time()
+            interruption = json.dumps({"code": "broker_restarted"})
+            for batch_id in shutdown_batches:
+                self.db.execute("UPDATE inference_batch_items SET state='interrupted',error=?,updated=? WHERE batch_id=? AND state IN ('queued','running','cancelled')", (interruption, now, batch_id))
+                self.db.execute("UPDATE inference_batches SET state='interrupted',updated=? WHERE id=? AND state IN ('running','cancelled')", (now, batch_id))
+        processes = list(self.agent_processes.values())
+        for process in processes:
+            await self.terminate_agent_process(process)
+        tasks = list(self.agent_tasks.values()) + list(self.cloud_tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if self.config.get("unload_model_on_shutdown", False):
+            for name in self.config.get("codex_model_names", []):
+                with contextlib.suppress(Exception):
+                    model = await self.model(name)
+                    if model.get("replicas", 0):
+                        await self.set_replicas(model, 0)
+        if self.client:
+            await self.client.aclose()
+        self.db.close()
+
+    @property
+    def model_state(self):
+        return self.__dict__.get("_model_state")
+
+    @model_state.setter
+    def model_state(self, value):
+        previous = self.__dict__.get("_model_state")
+        self.__dict__["_model_state"] = value
+        if previous is not None and previous != value and "db" in self.__dict__:
+            with contextlib.suppress(Exception):
+                self.event(None, "MODEL_STATE", state=value, previous=previous)
+
+    def event(self, lease_id, name, **payload):
+        self.db.execute("INSERT INTO events(lease_id,event,payload,created) VALUES(?,?,?,?)", (lease_id, name, json.dumps(payload), time.time()))
+
+    def revise_budget(self):
+        self.budget_revision = getattr(self, "budget_revision", 0) + 1
+        changed = getattr(self, "capacity_changed", None)
+        if changed:
+            self.capacity_changed = asyncio.Event()
+            changed.set()
+
+    def _ensure_card_schema(self):
+        if self.__dict__.get("card_schema_ready"):
+            return
+        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(photo_gpu_reservations)").fetchall()}
+        if "gpus" not in columns:
+            self.db.execute("ALTER TABLE photo_gpu_reservations ADD COLUMN gpus TEXT")
+        if "vram_mb" not in columns:
+            self.db.execute("ALTER TABLE photo_gpu_reservations ADD COLUMN vram_mb INTEGER")
+        if "shareable" not in columns:
+            self.db.execute("ALTER TABLE photo_gpu_reservations ADD COLUMN shareable INTEGER NOT NULL DEFAULT 0")
+        if "reservation_class" not in columns:
+            self.db.execute("ALTER TABLE photo_gpu_reservations ADD COLUMN reservation_class TEXT")
+        if "preempt_at" not in columns:
+            self.db.execute("ALTER TABLE photo_gpu_reservations ADD COLUMN preempt_at REAL")
+            self.db.execute("ALTER TABLE photo_gpu_reservations ADD COLUMN preempted_by TEXT")
+        self.db.execute("DROP INDEX IF EXISTS active_photo_gpu_reservation")
+        self.card_schema_ready = True
+
+    def _reservation_item(self, row):
+        item = dict(row)
+        raw = item.get("gpus")
+        item["gpus"] = sorted(int(value) for value in json.loads(raw)) if raw else sorted(self.gpu_indices)
+        item["vram_mb"] = item.get("vram_mb")
+        item["shareable"] = bool(item.get("shareable"))
+        return item
+
+    def _full_reservation(self, item):
+        return set(self.gpu_indices) <= set(item["gpus"])
+
+    def _active_photo_reservations(self):
+        rows = self.db.execute("SELECT * FROM photo_gpu_reservations WHERE state IN ('starting','active') AND expires>? ORDER BY created,rowid", (time.time(),)).fetchall()
+        return [self._reservation_item(row) for row in rows]
+
+    def _active_photo_reservation(self):
+        rows = self._active_photo_reservations()
+        return rows[-1] if rows else None
+
+    def _active_full_photo_reservation(self):
+        rows = [item for item in self._active_photo_reservations() if self._full_reservation(item)]
+        return rows[-1] if rows else None
+
+    def normalize_reservation_gpus(self, gpus):
+        if gpus is None:
+            return sorted(self.gpu_indices)
+        if not isinstance(gpus, (list, tuple)) or not gpus or any(isinstance(value, bool) or not isinstance(value, int) for value in gpus) or len(set(gpus)) != len(gpus) or not set(gpus) <= set(self.gpu_indices):
+            raise HTTPException(422, {"code": "invalid_gpus", "requested": {"gpus": gpus}, "available": {"gpus": sorted(self.gpu_indices)}, "message": "gpus must be a non-empty list of unique broker GPU indices"})
+        return sorted(gpus)
+
+    def reserved_cards(self, include_releasing=True):
+        cards = {}
+        for item in self._active_photo_reservations():
+            for gpu in item["gpus"]:
+                cards[gpu] = {"reservation_id": item["id"], "owner": item["owner"], "state": item["state"], "expires_at": item["expires"]}
+        if include_releasing:
+            for reservation_id, entry in getattr(self, "photo_releasing", {}).items():
+                for gpu in entry["gpus"]:
+                    cards.setdefault(gpu, {"reservation_id": reservation_id, "owner": entry["owner"], "state": "releasing", "expires_at": None})
+        return cards
+
+    def card_tenants(self):
+        tenants = {}
+        for item in self._active_photo_reservations():
+            entry = {"id": item["id"], "owner": item["owner"], "state": item["state"], "vram_mb": item["vram_mb"], "shareable": item["shareable"], "full": self._full_reservation(item), "gpus": list(item["gpus"])}
+            for gpu in item["gpus"]:
+                tenants.setdefault(gpu, []).append(entry)
+        return tenants
+
+    async def measure_cards(self):
+        sampler = getattr(self, "card_sampler", None)
+        rules = card_share.settings(getattr(self, "config", {}))
+        try:
+            if sampler is not None:
+                return await sampler()
+            return await card_share.sample_cards(rules["util_samples"], rules["util_interval_seconds"])
+        except Exception:
+            return None
+
+    def model_reservation_conflicts(self, model_name):
+        models = (self.config.get("container_runtime") or {}).get("models") or {}
+        if not model_name or model_name not in models:
+            return {}
+        cards = {**getattr(self, "drain_cards", {}), **self.reserved_cards()}
+        return {gpu: cards[gpu] for gpu in self.model_gpus(model_name) if gpu in cards}
+
+    def model_admission_blocked(self, model_name):
+        return bool(getattr(self, "draining", False)) or bool(self.model_reservation_conflicts(model_name))
+
+    def admission_error(self, operation, model_name=None):
+        available = {"service_state": "draining"}
+        conflicts = self.model_reservation_conflicts(model_name) if model_name else {}
+        if conflicts:
+            available["reserved_gpus"] = [{"gpu": gpu, **holder} for gpu, holder in sorted(conflicts.items())]
+        return self.capacity_error("service_draining", {"operation": operation, **({"model": model_name} if model_name else {})}, available, "service_state", True, [{"action": "retry_after_drain"}])
+
+    def _reservation_holds(self, item):
+        if item is None or item["state"] not in ("starting", "active"):
+            return False
+        if self._full_reservation(item):
+            return bool(getattr(self, "draining", False)) and self.drain_owner == item["id"]
+        return True
+
+    def _reservation_public(self, item):
+        public = {"id": item["id"], "owner": item["owner"], "state": item["state"], "gpus": item["gpus"], "expires_at": item["expires"]}
+        if item.get("reservation_class"):
+            public["class"] = item["reservation_class"]
+        if item.get("preempt_at"):
+            public.update(state="preempting", release_by=item["preempt_at"], requested_by=item.get("preempted_by"))
+        if item.get("vram_mb") or item.get("shareable"):
+            public.update(vram_mb=item.get("vram_mb"), shareable=bool(item.get("shareable")))
+        return public
+
+    def card_states(self, models=None):
+        loaded = {item.get("name"): item for item in models or []}
+        cards = self.reserved_cards()
+        result = []
+        for gpu in sorted(self.gpu_indices):
+            occupant = next((name for name in self.configured_models() if gpu in self.model_gpus(name) and (loaded.get(name) or {}).get("replicas")), None)
+            result.append({"gpu": gpu, "reserved_by": cards.get(gpu), "model": occupant, "model_ready": bool((loaded.get(occupant) or {}).get("ready_replicas")) if occupant else False})
+        return result
+
+    @staticmethod
+    def runtime_maintenance_drain_owner(maintenance_id):
+        return f"runtime-maintenance:{maintenance_id}"
+
+    def _active_runtime_maintenance(self):
+        row = self.db.execute("SELECT * FROM runtime_maintenance_reservations WHERE state='active' AND expires>? ORDER BY created DESC LIMIT 1", (time.time(),)).fetchone()
+        return dict(row) if row else None
+
+    def _restore_drain_owner(self, owner):
+        if self.drain_owner != owner:
+            return
+        runtime = self._active_runtime_maintenance()
+        photo = self._active_full_photo_reservation()
+        if runtime and photo:
+            self.draining = True
+            self.drain_owner = "reservation-conflict"
+        elif runtime:
+            self.draining = True
+            self.drain_owner = self.runtime_maintenance_drain_owner(runtime["id"])
+        elif photo:
+            self.draining = True
+            self.drain_owner = photo["id"]
+        else:
+            self.draining = False
+            self.drain_owner = None
+            if self.model_state in ("draining", "unloading"):
+                self.model_state = "ready" if self.model_ready else "idle"
+
+    def _invalidate_runtime_model_state(self):
+        self.model_ready = False
+        self.ready_container_id = None
+        self.model_state = "idle"
+        self.docker_available = False
+        getattr(self, "model_cache", {}).clear()
+        getattr(self, "kv_capacity_by_instance", {}).clear()
+        getattr(self, "backend_snapshots", {}).clear()
+
+    def _expire_runtime_maintenance(self):
+        now = time.time()
+        rows = self.db.execute("SELECT id FROM runtime_maintenance_reservations WHERE state='active' AND expires<=?", (now,)).fetchall()
+        for row in rows:
+            self.db.execute("UPDATE runtime_maintenance_reservations SET state='expired',updated=? WHERE id=? AND state='active'", (now, row["id"]))
+            self._invalidate_runtime_model_state()
+            self._restore_drain_owner(self.runtime_maintenance_drain_owner(row["id"]))
+        return rows
+
+    def _active_batch_ids(self):
+        active = set()
+        tasks = getattr(globals().get("batch_manager"), "tasks", {})
+        for batch_id, task in tasks.items():
+            done = getattr(task, "done", None)
+            if not callable(done) or not done():
+                active.add(str(batch_id))
+        try:
+            active.update(row["id"] for row in self.db.execute("SELECT id FROM inference_batches WHERE state='running'").fetchall())
+        except sqlite3.OperationalError:
+            pass
+        return sorted(active)
+
+    def _active_job_ids(self):
+        return [row["id"] for row in self.db.execute("SELECT id FROM agent_jobs WHERE COALESCE(owner,'')!='Codex cloud' AND state NOT IN ('completed','succeeded','failed','cancelled','preempted','interrupted') ORDER BY created").fetchall()]
+
+    def _managed_container_names(self):
+        models = (self.config.get("container_runtime") or {}).get("models") or {}
+        return sorted({str(spec["container_name"]) for spec in models.values() if spec.get("container_name")})
+
+    def _maintenance_telemetry(self):
+        with self.external_lock:
+            sample = dict(self.external_snapshot)
+        sampled = sample.get("sampled_monotonic")
+        age = max(0.0, time.monotonic() - float(sampled)) if sampled else None
+        max_age = max(2.5, float(self.config.get("external_attribution_interval_seconds", 5)) * 1.5)
+        external_bytes = sample.get("external_memory_bytes")
+        engines = sample.get("active_engines")
+        if not sample.get("available") or age is None or age > max_age:
+            raise HTTPException(409, {"code": "runtime_maintenance_busy", "reason": "external_gpu_telemetry_unavailable_or_stale", "sample_age_seconds": age})
+        if external_bytes is None or int(external_bytes) >= 1073741824 or not isinstance(engines, list) or engines:
+            raise HTTPException(409, {"code": "runtime_maintenance_busy", "reason": "external_gpu_workload_present_or_unknown", "external_memory_bytes": external_bytes, "active_engines": engines})
+        return {"available": True, "external_memory_bytes": int(external_bytes), "active_engines": engines, "sampled_age_seconds": age}
+
+    def _runtime_maintenance_response(self, row, telemetry=None):
+        result = {"maintenance_id": row["id"], "owner": row["owner"], "state": row["state"], "expires_at": row["expires"], "managed_container_names": self._managed_container_names()}
+        if telemetry is not None:
+            result["windows_gpu"] = telemetry
+        return result
+
+    async def acquire_runtime_maintenance(self, owner, maintenance_id, ttl_seconds=180):
+        now = time.time()
+        hook = getattr(self, "reservation_blocked_hook", None)
+        if hook is not None:
+            with contextlib.suppress(Exception):
+                await hook(owner, sorted(self.gpu_indices))
+        async with self.lock:
+            self._expire_photo_reservation()
+            self._expire_runtime_maintenance()
+            row = self.db.execute("SELECT * FROM runtime_maintenance_reservations WHERE id=?", (maintenance_id,)).fetchone()
+            if row is not None:
+                if row["owner"] != owner:
+                    raise HTTPException(409, {"code": "runtime_maintenance_owner_mismatch"})
+                if row["state"] == "active" and self.drain_owner == self.runtime_maintenance_drain_owner(maintenance_id) and self.draining:
+                    telemetry = self._maintenance_telemetry()
+                    return self._runtime_maintenance_response(dict(row), telemetry)
+                raise HTTPException(409, {"code": "runtime_maintenance_id_conflict", "state": row["state"]})
+            if self.draining or self._active_photo_reservation() or self._active_runtime_maintenance():
+                raise HTTPException(409, {"code": "runtime_maintenance_busy", "reason": "broker_already_draining_or_reserved"})
+            telemetry = self._maintenance_telemetry()
+            jobs = self._active_job_ids()
+            leases = self.active_leases()
+            batches = self._active_batch_ids()
+            if jobs or leases or batches or self.calls or self.inference_reservations or self.agent_tasks:
+                raise HTTPException(409, {"code": "runtime_maintenance_busy", "reason": "broker_work_active", "active_jobs": jobs, "active_leases": [row["id"] for row in leases], "active_batches": batches, "active_requests": len(self.calls), "reserved_requests": len(self.inference_reservations), "active_agent_tasks": list(self.agent_tasks)})
+            self.db.execute("INSERT INTO runtime_maintenance_reservations(id,owner,expires,state,created,updated) VALUES(?,?,?,?,?,?)", (maintenance_id, owner, now + ttl_seconds, "active", now, now))
+            self.draining = True
+            self.drain_owner = self.runtime_maintenance_drain_owner(maintenance_id)
+            row = self.db.execute("SELECT * FROM runtime_maintenance_reservations WHERE id=?", (maintenance_id,)).fetchone()
+            return self._runtime_maintenance_response(dict(row), telemetry)
+
+    async def renew_runtime_maintenance(self, maintenance_id, ttl_seconds=180):
+        async with self.lock:
+            self._expire_runtime_maintenance()
+            row = self.db.execute("SELECT * FROM runtime_maintenance_reservations WHERE id=?", (maintenance_id,)).fetchone()
+            if row is None or row["state"] != "active" or row["expires"] <= time.time():
+                raise HTTPException(404, {"code": "runtime_maintenance_not_active"})
+            owner_key = self.runtime_maintenance_drain_owner(maintenance_id)
+            if self.drain_owner != owner_key or not self.draining:
+                raise HTTPException(409, {"code": "runtime_maintenance_lost"})
+            try:
+                telemetry = self._maintenance_telemetry()
+            except HTTPException:
+                telemetry = None
+            expires = time.time() + ttl_seconds
+            self.db.execute("UPDATE runtime_maintenance_reservations SET expires=?,updated=? WHERE id=? AND state='active'", (expires, time.time(), maintenance_id))
+            row = self.db.execute("SELECT * FROM runtime_maintenance_reservations WHERE id=?", (maintenance_id,)).fetchone()
+            return self._runtime_maintenance_response(dict(row), telemetry)
+
+    async def release_runtime_maintenance(self, maintenance_id):
+        async with self.lock:
+            row = self.db.execute("SELECT * FROM runtime_maintenance_reservations WHERE id=?", (maintenance_id,)).fetchone()
+            if row is None:
+                raise HTTPException(404, {"code": "runtime_maintenance_not_found"})
+            if row["state"] != "active":
+                return {"maintenance_id": maintenance_id, "state": row["state"]}
+            self.db.execute("UPDATE runtime_maintenance_reservations SET state='released',updated=? WHERE id=? AND state='active'", (time.time(), maintenance_id))
+            self._invalidate_runtime_model_state()
+            self._restore_drain_owner(self.runtime_maintenance_drain_owner(maintenance_id))
+            return {"maintenance_id": maintenance_id, "state": "released"}
+
+    def background_grace_seconds(self):
+        return float((getattr(self, "config", None) or {}).get("background_reservation_grace_seconds", 120))
+
+    def _reservation_policy(self):
+        queue = globals().get("job_queue")
+        policy = getattr(queue, "policy", None)
+        return policy if policy is not None else Policy.from_config(getattr(self, "config", None))
+
+    def _reservation_class_of(self, reservation_id):
+        row = self.db.execute("SELECT reservation_class FROM photo_gpu_reservations WHERE id=?", (reservation_id,)).fetchone() if reservation_id else None
+        return (row[0] or "normal") if row is not None else None
+
+    def _only_background_blocks(self, requester, gpus):
+        cards = set(gpus)
+        for gpu, tenants in self.card_tenants().items():
+            if gpu in cards and any(self._reservation_class_of(tenant["id"]) != "background" for tenant in tenants):
+                return False
+        if getattr(self, "draining", False) and self._reservation_class_of(self.drain_owner) != "background":
+            return False
+        if requester == "llm" and cards & set(getattr(self, "drain_cards", {})):
+            return False
+        if requester not in ("now", "llm") and self._photo_reservation_busy(sorted(cards)):
+            return False
+        return True
+
+    def _yield_background(self, requester, gpus, by):
+        self._ensure_card_schema()
+        if gpus is None or self._reservation_policy().action(requester, "background") != "preempt":
+            return []
+        if not self._only_background_blocks(requester, gpus):
+            return []
+        now = time.time()
+        grace = self.background_grace_seconds()
+        marked = []
+        for item in self._active_photo_reservations():
+            if (item.get("reservation_class") or "normal") != "background" or item.get("preempt_at") or str(item["owner"]).startswith("gpuq:"):
+                continue
+            if gpus is not None and not set(item["gpus"]) & set(gpus):
+                continue
+            self.db.execute("UPDATE photo_gpu_reservations SET preempt_at=?,preempted_by=?,updated=? WHERE id=?", (now + grace, str(by)[:100], now, item["id"]))
+            self.event(None, "GPU_RESERVATION", reservation_id=item["id"], owner=item["owner"], state="preempting", release_by=now + grace, requested_by=str(by)[:100])
+            marked.append({"reservation_id": item["id"], "owner": item["owner"], "gpus": item["gpus"], "release_by": now + grace})
+        return marked
+
+    def _llm_wants(self, model_name):
+        if not (getattr(self, "draining", False) or self.model_reservation_conflicts(model_name)):
+            return []
+        models = (self.config.get("container_runtime") or {}).get("models") or {}
+        if model_name not in models:
+            return []
+        return self._yield_background("llm", self.model_gpus(model_name), f"llm:{model_name}")
+
+    def _expire_photo_reservation(self):
+        now = time.time()
+        self._ensure_card_schema()
+        rows = self.db.execute("SELECT id FROM photo_gpu_reservations WHERE state IN ('starting','active') AND expires<=?", (now,)).fetchall()
+        preempted = self.db.execute("SELECT id FROM photo_gpu_reservations WHERE state IN ('starting','active') AND preempt_at IS NOT NULL AND preempt_at<=? AND expires>?", (now, now)).fetchall()
+        for row in preempted:
+            self.db.execute("UPDATE photo_gpu_reservations SET state='preempted',updated=? WHERE id=? AND state IN ('starting','active')", (now, row["id"]))
+            self.event(None, "GPU_RESERVATION", reservation_id=row["id"], state="preempted")
+        for row in rows:
+            self.db.execute("UPDATE photo_gpu_reservations SET state='expired',updated=? WHERE id=? AND state IN ('starting','active')", (now, row["id"]))
+            self.event(None, "GPU_RESERVATION", reservation_id=row["id"], state="expired")
+        rows = list(rows) + list(preempted)
+        for row in rows:
+            self._restore_drain_owner(row["id"])
+            getattr(self, "photo_ram_requirements", {}).pop(row["id"], None)
+            getattr(self, "photo_ram_waiting", set()).discard(row["id"])
+        if rows:
+            self.revise_budget()
+        return rows
+
+    def _photo_reservation_busy(self, gpus=None, include_waiting=True):
+        self._expire_photo_reservation()
+        jobs = self.db.execute("SELECT id,lease_id,state FROM agent_jobs WHERE COALESCE(owner,'')!='Codex cloud' AND state NOT IN ('completed','succeeded','failed','cancelled','preempted','interrupted') ORDER BY created").fetchall()
+        if not include_waiting:
+            jobs = [row for row in jobs if row["lease_id"] and row["state"] not in ("queued", "acquiring")]
+        leases = self.active_leases()
+        manager = globals().get("batch_manager")
+        batches = list(getattr(manager, "tasks", {})) if manager is not None else []
+        calls = list(self.calls.values())
+        if gpus is not None and not set(self.gpu_indices) <= set(gpus):
+            affected = {name for name in self.configured_models() if set(self.model_gpus(name)) & set(gpus)}
+            default = next(iter(self.configured_models()), None)
+            lease_models = {lease["id"]: lease["model_name"] for lease in leases}
+
+            def lease_model(lease_id):
+                if lease_id in lease_models:
+                    return lease_models[lease_id]
+                row = self.db.execute("SELECT model_name FROM leases WHERE id=?", (lease_id,)).fetchone() if lease_id else None
+                return row["model_name"] if row else default
+
+            leases = [lease for lease in leases if lease["model_name"] in affected]
+            jobs = [row for row in jobs if (lease_model(row["lease_id"]) if row["lease_id"] else getattr(self, "agent_models", {}).get(row["id"], default)) in affected]
+            calls = [call for call in calls if lease_model(call.get("lease_id")) in affected]
+            models_of = getattr(manager, "batch_models", None)
+            batches = [batch_id for batch_id in batches if not callable(models_of) or set(models_of(batch_id)) & affected]
+            if jobs or leases or calls or batches:
+                return {"active_jobs": [row["id"] for row in jobs], "active_leases": [lease["id"] for lease in leases], "active_requests": len(calls), "active_batches": batches, "gpus": list(gpus), "affected_models": sorted(affected)}
+            return None
+        if jobs or leases or calls or batches:
+            return {"active_jobs": [row["id"] for row in jobs], "active_leases": [lease["id"] for lease in leases], "active_requests": len(calls), "active_batches": batches}
+        return None
+
+    @staticmethod
+    def _mem_available_gb():
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 1048576
+        return 0.0
+
+    @staticmethod
+    def _top_memory_processes(limit=5):
+        """Largest resident processes: name, GB and systemd unit; never the command line (it can hold tokens)."""
+        rows = []
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                with open(f"/proc/{pid}/status") as f:
+                    fields = dict(line.split(":", 1) for line in f if ":" in line)
+                rss_kb = int(fields.get("VmRSS", "0 kB").split()[0])
+                with open(f"/proc/{pid}/cgroup") as f:
+                    unit = f.read().strip().rsplit("/", 1)[-1]
+            except (OSError, ValueError):
+                continue
+            rows.append((rss_kb, fields.get("Name", "?").strip(), unit))
+        rows.sort(reverse=True)
+        return [{"name": name, "rss_gb": round(rss / 1048576, 1), "unit": unit} for rss, name, unit in rows[:limit]]
+
+    async def _wait_for_photo_ram(self, reservation_id, required_gb, wait_seconds, starting_ttl):
+        if not required_gb:
+            return
+        self.__dict__.setdefault("photo_ram_requirements", {})[reservation_id] = float(required_gb)
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            available = self._mem_available_gb()
+            if available >= required_gb:
+                return
+            if time.monotonic() >= deadline:
+                self.__dict__.setdefault("photo_ram_waiting", set()).add(reservation_id)
+                raise PhotoRamPending(409, {"code": "photo_gpu_ram_unavailable", "reservation_kept": True,
+                                            "available_gb": round(available, 1), "required_gb": float(required_gb),
+                                            "top_processes": self._top_memory_processes()})
+            async with self.lock:
+                row = self.db.execute("SELECT * FROM photo_gpu_reservations WHERE id=?", (reservation_id,)).fetchone()
+                if row is None or row["state"] != "starting" or not self._reservation_holds(self._reservation_item(row)):
+                    raise HTTPException(409, {"code": "photo_gpu_reservation_lost"})
+                # keep the starting reservation alive while it waits
+                self.db.execute("UPDATE photo_gpu_reservations SET expires=?,updated=? WHERE id=?",
+                                (time.time() + starting_ttl, time.time(), reservation_id))
+            await asyncio.sleep(getattr(self, "photo_ram_poll_seconds", 5))
+
+    def current_photo_reservation(self, gpus=None):
+        """Small answer for other host jobs (Unity farm): wait while this says held."""
+        self._expire_photo_reservation()
+        rows = self._active_photo_reservations()
+        if gpus is not None:
+            rows = [item for item in rows if set(item["gpus"]) & set(gpus)]
+        row = rows[-1] if rows else None
+        if not row:
+            return {"held": False}
+        return {"held": True, "state": row["state"], "owner": row["owner"], "expires_at": row["expires"],
+                "required_ram_gb": getattr(self, "photo_ram_requirements", {}).get(row["id"]),
+                "available_ram_gb": round(self._mem_available_gb(), 1)}
+
+    def current_gpu_reservations(self, gpus=None):
+        if gpus is not None:
+            gpus = self.normalize_reservation_gpus(gpus)
+        result = self.current_photo_reservation(gpus)
+        rows = self._active_photo_reservations()
+        cards = self.reserved_cards(include_releasing=False)
+        tenants = self.card_tenants()
+        return {**result, "gpus": gpus, "reservations": [self._reservation_public(item) for item in rows], "cards": {str(gpu): cards.get(gpu) for gpu in sorted(self.gpu_indices)},
+                "tenants": {str(gpu): tenants.get(gpu, []) for gpu in sorted(self.gpu_indices)}}
+
+    async def reserve_photo_gpu(self, owner, ttl_seconds=900, reservation_id=None, min_available_ram_gb=None, ram_wait_seconds=0, gpus=None, vram_mb=None, shareable=False, reservation_class="normal"):
+        if reservation_class != "now":
+            return await self.reserve_photo_gpu_once(owner, ttl_seconds, reservation_id, min_available_ram_gb, ram_wait_seconds, gpus, vram_mb, shareable, reservation_class)
+        wanted = self.normalize_reservation_gpus(gpus)
+        reservation_id = reservation_id or uuid.uuid4().hex
+        limit = float(self.config.get("now_reservation_wait_seconds", 120))
+        deadline = time.monotonic() + limit
+        marker = {"owner": f"{owner} (now reservation)", "state": "draining"}
+        try:
+            while True:
+                try:
+                    return await self.reserve_photo_gpu_once(owner, ttl_seconds, reservation_id, min_available_ram_gb, ram_wait_seconds, wanted, vram_mb, shareable, reservation_class)
+                except HTTPException as exc:
+                    detail = exc.detail if isinstance(exc.detail, dict) else {}
+                    release_by = max((item["release_by"] for item in detail.get("preempting") or []), default=None)
+                    if release_by is not None:
+                        extended = time.monotonic() + max(0.0, release_by - time.time()) + 30
+                        if extended > deadline:
+                            limit += extended - deadline
+                            deadline = extended
+                    if exc.status_code != 409 or detail.get("code") != "gpu_admission_busy" or time.monotonic() >= deadline:
+                        if detail.get("code") == "gpu_admission_busy":
+                            detail["waited_seconds"] = round(limit - max(0.0, deadline - time.monotonic()))
+                        raise
+                    if self.config.get("resources", {}).get("now_drains_llm", True):
+                        drain = self.__dict__.setdefault("drain_cards", {})
+                        for card in wanted:
+                            drain.setdefault(card, {**marker, "reservation_waiter": reservation_id})
+                    await asyncio.sleep(1.0)
+        finally:
+            drain = getattr(self, "drain_cards", {})
+            for card in list(drain):
+                if drain[card].get("reservation_waiter") == reservation_id:
+                    del drain[card]
+
+    async def reserve_photo_gpu_once(self, owner, ttl_seconds=900, reservation_id=None, min_available_ram_gb=None, ram_wait_seconds=0, gpus=None, vram_mb=None, shareable=False, reservation_class="normal"):
+        gpus = self.normalize_reservation_gpus(gpus)
+        shareable = bool(shareable)
+        if shareable and not vram_mb:
+            raise HTTPException(422, {"code": "invalid_vram", "message": "a shareable reservation must declare vram_mb, the memory it needs on each card"})
+        hook = getattr(self, "reservation_blocked_hook", None)
+        if hook is not None:
+            with contextlib.suppress(Exception):
+                await hook(owner, gpus, reservation_class)
+        full = set(self.gpu_indices) <= set(gpus)
+        self._ensure_card_schema()
+        reservation_id = reservation_id or uuid.uuid4().hex
+        measured = None
+        if shareable and any(gpu in self.card_tenants() for gpu in gpus):
+            measured = await self.measure_cards()
+        now = time.time()
+        async with self.lock:
+            self._expire_photo_reservation()
+            self._expire_runtime_maintenance()
+            prior = self.db.execute("SELECT * FROM photo_gpu_reservations WHERE id=?", (reservation_id,)).fetchone()
+            prior_item = self._reservation_item(prior) if prior is not None else None
+            if prior is not None:
+                if prior["owner"] != owner:
+                    raise HTTPException(409, {"code": "photo_gpu_reservation_owner_mismatch"})
+                if prior["state"] == "active" and self._reservation_holds(prior_item):
+                    return {"reservation_id": reservation_id, "owner": owner, "state": "active", "expires_at": prior["expires"], "model_unloaded": True, "gpus": prior_item["gpus"]}
+                if prior["state"] != "starting":
+                    raise HTTPException(409, {"code": "photo_gpu_reservation_not_active"})
+                gpus = prior_item["gpus"]
+                full = self._full_reservation(prior_item)
+            starting_ttl = max(int(getattr(self, "timeout", 300)), int(self.config.get("container_stop_timeout_seconds", 60))) + 60
+            waiting = self.__dict__.setdefault("photo_ram_waiting", set())
+            resume = prior is not None and reservation_id in waiting and self._reservation_holds(prior_item)
+            if resume:
+                waiting.discard(reservation_id)
+                self.db.execute("UPDATE photo_gpu_reservations SET expires=?,updated=? WHERE id=?",
+                                (time.time() + starting_ttl, time.time(), reservation_id))
+        if resume:
+            try:
+                await self._wait_for_photo_ram(reservation_id, min_available_ram_gb, ram_wait_seconds, starting_ttl)
+            except PhotoRamPending:
+                raise
+            except BaseException:
+                await self.release_photo_gpu(reservation_id, failed=True)
+                raise
+            return await self._activate_photo_reservation(reservation_id, owner, ttl_seconds)
+        async with self.lock:
+            shared = None
+            if getattr(self, "draining", False):
+                holder = self._active_full_photo_reservation()
+                joins_holder = shareable and not full and holder is not None and holder["shareable"] and self.drain_owner == holder["id"] and holder["state"] == "active"
+                if not joins_holder:
+                    detail = {"code": "gpu_admission_busy", "service_state": "draining"}
+                    yielded = self._yield_background(reservation_class, gpus, owner)
+                    if yielded:
+                        detail["preempting"] = yielded
+                    if holder and not full:
+                        detail["held_gpus"] = [{"gpu": gpu, "reservation_id": holder["id"], "owner": holder["owner"], "state": holder["state"]} for gpu in gpus]
+                    raise HTTPException(409, detail)
+            held = self.reserved_cards()
+            overlap = [{"gpu": gpu, **held[gpu]} for gpu in gpus if gpu in held]
+            if overlap:
+                releasing = [item for item in overlap if item.get("state") == "releasing"]
+                admitted, share_detail = (False, {"reason": "the request does not agree to share"}) if not shareable or releasing else card_share.admit(
+                    gpus, {"id": reservation_id, "owner": owner, "vram_mb": vram_mb, "shareable": shareable, "full": full}, self.card_tenants(), measured, getattr(self, "config", {}))
+                if not admitted:
+                    refusal = {"code": "gpu_admission_busy", "service_state": "reserved", "requested_gpus": gpus, "held_gpus": overlap}
+                    yielded = self._yield_background(reservation_class, gpus, owner)
+                    if yielded:
+                        refusal["preempting"] = yielded
+                    if shareable:
+                        refusal["share"] = share_detail
+                    raise HTTPException(409, refusal)
+                shared = share_detail
+            waiting = reservation_class != "now"
+            busy = self._photo_reservation_busy(None if full else gpus, include_waiting=waiting)
+            if busy:
+                raise HTTPException(409, {"code": "gpu_admission_busy", **busy})
+            if full:
+                self.db.execute("INSERT INTO photo_gpu_reservations(id,owner,expires,state,created,updated,vram_mb,shareable) VALUES(?,?,?,?,?,?,?,?)", (reservation_id, owner, now + starting_ttl, "starting", now, now, vram_mb, int(shareable)))
+                self.draining = True
+                self.drain_owner = reservation_id
+                self.model_state = "draining"
+            else:
+                self.db.execute("INSERT INTO photo_gpu_reservations(id,owner,expires,state,created,updated,gpus,vram_mb,shareable) VALUES(?,?,?,?,?,?,?,?,?)", (reservation_id, owner, now + starting_ttl, "starting", now, now, json.dumps(gpus), vram_mb, int(shareable)))
+                self.revise_budget()
+            if shared is not None:
+                self.__dict__.setdefault("share_admissions", {})[reservation_id] = shared
+            admission_events = getattr(self, "photo_admission_events", None)
+            if admission_events is None:
+                admission_events = {}
+                self.photo_admission_events = admission_events
+            admission_finished = asyncio.Event()
+            admission_events[reservation_id] = admission_finished
+        try:
+            try:
+                if full:
+                    await self._unload_model_for_photo()
+                else:
+                    await self._unload_model_for_photo(gpus)
+            finally:
+                admission_finished.set()
+                admission_events.pop(reservation_id, None)
+            await self._wait_for_photo_ram(reservation_id, min_available_ram_gb, ram_wait_seconds, starting_ttl)
+        except PhotoRamPending:
+            raise
+        except BaseException:
+            await self.release_photo_gpu(reservation_id, failed=True)
+            raise
+        result = await self._activate_photo_reservation(reservation_id, owner, ttl_seconds)
+        if reservation_class != "normal":
+            self.db.execute("UPDATE photo_gpu_reservations SET reservation_class=? WHERE id=?", (reservation_class, reservation_id))
+            result["reservation_class"] = reservation_class
+        if reservation_class == "background":
+            result["preemptible"] = {"grace_seconds": self.background_grace_seconds(), "renew_within_seconds": max(15, self.background_grace_seconds() / 2)}
+        shared = getattr(self, "share_admissions", {}).pop(reservation_id, None)
+        if shared is not None:
+            result["shared"] = shared
+        return result
+
+    async def _activate_photo_reservation(self, reservation_id, owner, ttl_seconds):
+        async with self.lock:
+            row = self.db.execute("SELECT * FROM photo_gpu_reservations WHERE id=?", (reservation_id,)).fetchone()
+            item = self._reservation_item(row) if row is not None else None
+            if item is None or item["state"] != "starting" or not self._reservation_holds(item):
+                raise HTTPException(409, {"code": "photo_gpu_reservation_lost"})
+            expires = time.time() + ttl_seconds
+            self.db.execute("UPDATE photo_gpu_reservations SET state='active',expires=?,updated=? WHERE id=?", (expires, time.time(), reservation_id))
+        result = {"reservation_id": reservation_id, "owner": owner, "state": "active", "expires_at": expires, "model_unloaded": True, "gpus": item["gpus"]}
+        if item["vram_mb"] or item["shareable"]:
+            result.update(vram_mb=item["vram_mb"], shareable=item["shareable"])
+        return result
+
+    async def renew_photo_gpu(self, reservation_id, ttl_seconds=900):
+        async with self.lock:
+            self._expire_photo_reservation()
+            self._expire_runtime_maintenance()
+            row = self.db.execute("SELECT * FROM photo_gpu_reservations WHERE id=?", (reservation_id,)).fetchone()
+            if row is not None and (row["state"] == "preempted" or (row["state"] == "active" and row["preempt_at"])):
+                raise HTTPException(409, {"code": "reservation_preempted", "reservation_id": reservation_id, "state": row["state"], "release_by": row["preempt_at"], "requested_by": row["preempted_by"],
+                                          "message": "stop GPU work and release the reservation before release_by; after that the broker takes the cards back"})
+            if row is None or row["state"] != "active":
+                raise HTTPException(404, {"code": "photo_gpu_reservation_not_active"})
+            item = self._reservation_item(row)
+            if not self._reservation_holds(item):
+                raise HTTPException(409, {"code": "photo_gpu_reservation_lost"})
+            expires = time.time() + ttl_seconds
+            self.db.execute("UPDATE photo_gpu_reservations SET expires=?,updated=? WHERE id=?", (expires, time.time(), reservation_id))
+            return {"reservation_id": reservation_id, "owner": row["owner"], "state": "active", "expires_at": expires, "gpus": item["gpus"]}
+
+    def _photo_refresh_task(self, reservation_id):
+        refresh_tasks = getattr(self, "photo_release_refresh_tasks", None)
+        if refresh_tasks is None:
+            refresh_tasks = {}
+            self.photo_release_refresh_tasks = refresh_tasks
+        refresh_task = refresh_tasks.get(reservation_id)
+        if refresh_task is None:
+            refresh_task = asyncio.create_task(self._finish_photo_gpu_release(reservation_id))
+            refresh_tasks[reservation_id] = refresh_task
+        return refresh_task
+
+    def _mark_cards_releasing(self, item, gpus):
+        releasing = self.__dict__.setdefault("photo_releasing", {})
+        entry = releasing.setdefault(item["id"], {"owner": item["owner"], "gpus": set()})
+        entry["gpus"].update(gpus)
+
+    async def release_photo_gpu(self, reservation_id, failed=False, owner=None):
+        refresh_task = None
+        async with self.lock:
+            row = self.db.execute("SELECT * FROM photo_gpu_reservations WHERE id=?", (reservation_id,)).fetchone()
+            if row is None:
+                raise HTTPException(404, {"code": "photo_gpu_reservation_not_found"})
+            if owner is not None and row["owner"] != owner:
+                raise HTTPException(409, {"code": "photo_gpu_reservation_owner_mismatch"})
+            if row["state"] not in ("starting", "active"):
+                state = row["state"]
+                refresh_task = getattr(self, "photo_release_refresh_tasks", {}).get(reservation_id)
+                if refresh_task is None:
+                    return {"reservation_id": reservation_id, "state": state}
+            else:
+                item = self._reservation_item(row)
+                full = self._full_reservation(item)
+                held = self.drain_owner == reservation_id if full else True
+                state = "failed" if failed else "released"
+                self.db.execute("UPDATE photo_gpu_reservations SET state=?,updated=? WHERE id=?", (state, time.time(), reservation_id))
+                getattr(self, "photo_ram_requirements", {}).pop(reservation_id, None)
+                getattr(self, "photo_ram_waiting", set()).discard(reservation_id)
+                getattr(self, "share_admissions", {}).pop(reservation_id, None)
+                if held:
+                    if not full:
+                        self._mark_cards_releasing(item, item["gpus"])
+                    refresh_task = self._photo_refresh_task(reservation_id)
+                else:
+                    return {"reservation_id": reservation_id, "state": state}
+        await asyncio.shield(refresh_task)
+        return {"reservation_id": reservation_id, "state": state}
+
+    async def release_photo_gpu_cards(self, reservation_id, gpus=None, owner=None):
+        if gpus is None:
+            return await self.release_photo_gpu(reservation_id, owner=owner)
+        gpus = self.normalize_reservation_gpus(gpus)
+        self._ensure_card_schema()
+        async with self.lock:
+            self._expire_photo_reservation()
+            row = self.db.execute("SELECT * FROM photo_gpu_reservations WHERE id=?", (reservation_id,)).fetchone()
+            if row is None:
+                raise HTTPException(404, {"code": "photo_gpu_reservation_not_found"})
+            if owner is not None and row["owner"] != owner:
+                raise HTTPException(409, {"code": "photo_gpu_reservation_owner_mismatch"})
+            item = self._reservation_item(row)
+            remaining = [gpu for gpu in item["gpus"] if gpu not in gpus]
+            active = item["state"] in ("starting", "active")
+            if active:
+                missing = [gpu for gpu in gpus if gpu not in item["gpus"]]
+                if missing:
+                    raise HTTPException(422, {"code": "gpus_not_reserved", "requested": {"gpus": gpus}, "available": {"gpus": item["gpus"]}})
+                if remaining:
+                    self.db.execute("UPDATE photo_gpu_reservations SET gpus=?,updated=? WHERE id=?", (json.dumps(remaining), time.time(), reservation_id))
+                    self._mark_cards_releasing(item, gpus)
+                    refresh_task = self._photo_refresh_task(reservation_id)
+        if not active or not remaining:
+            result = await self.release_photo_gpu(reservation_id, owner=owner)
+            return {**result, "gpus": [], "released_gpus": item["gpus"] if active else []}
+        await asyncio.shield(refresh_task)
+        return {"reservation_id": reservation_id, "owner": item["owner"], "state": item["state"], "gpus": remaining, "released_gpus": gpus, "expires_at": item["expires"]}
+
+    async def _finish_photo_gpu_release(self, reservation_id):
+        try:
+            admission_finished = getattr(self, "photo_admission_events", {}).get(reservation_id)
+            if admission_finished is not None:
+                await admission_finished.wait()
+            previous_sample = getattr(self, "external_sample_task", None)
+            if previous_sample is not None and not previous_sample.done():
+                try:
+                    await asyncio.shield(previous_sample)
+                except Exception:
+                    pass
+            await self.sample_external()
+        finally:
+            async with self.lock:
+                self._restore_drain_owner(reservation_id)
+                getattr(self, "photo_releasing", {}).pop(reservation_id, None)
+                self.revise_budget()
+            tasks = getattr(self, "photo_release_refresh_tasks", {})
+            current = tasks.get(reservation_id)
+            if current is asyncio.current_task():
+                tasks.pop(reservation_id, None)
+
+    async def _unload_model_for_photo(self, gpus=None):
+        if gpus is not None and not set(self.gpu_indices) <= set(gpus):
+            return await self._unload_models_on_cards(gpus)
+        if not self.configured_models() or not self.uses_docker():
+            self.model_state = "idle"
+            return {"unloaded": True}
+        probe = getattr(self, "startup_probe_task", None)
+        if probe and not probe.done():
+            probe.cancel()
+            await asyncio.gather(probe, return_exceptions=True)
+        async with self.model_start_lock:
+            await self.unload_all_models()
+        self.last_model_activity = time.monotonic()
+        self.revise_budget()
+        self.model_state = "idle"
+        return {"unloaded": True}
+
+    async def _unload_models_on_cards(self, gpus):
+        if not self.configured_models() or not self.uses_docker():
+            return {"unloaded": True, "models": []}
+        targets = [name for name in self.configured_models() if set(self.model_gpus(name)) & set(gpus)]
+        probe = getattr(self, "startup_probe_task", None)
+        if probe and not probe.done() and getattr(self, "active_model", None) in targets:
+            probe.cancel()
+            await asyncio.gather(probe, return_exceptions=True)
+        stopped = []
+        async with self.model_start_lock:
+            for name in targets:
+                model = await self.model(name)
+                if model.get("replicas", 0):
+                    self.model_state = "unloading"
+                    await self.set_replicas(model, 0)
+                    await self.wait_model(name, False)
+                    stopped.append(name)
+        if stopped:
+            self.last_model_activity = time.monotonic()
+            self.revise_budget()
+            self.model_state = "idle"
+        return {"unloaded": True, "models": stopped}
+
+    def discard_expired_results(self):
+        cutoff = time.time() - 21600
+        self.db.execute("DELETE FROM agent_jobs WHERE updated<? AND state IN ('completed','succeeded','failed','cancelled','preempted','interrupted')", (cutoff,))
+        self.db.execute("DELETE FROM inference_batch_items WHERE batch_id IN (SELECT id FROM inference_batches WHERE updated<? AND state!='running')", (cutoff,))
+        self.db.execute("DELETE FROM inference_batches WHERE updated<? AND state!='running'", (cutoff,))
+        self.db.execute("DELETE FROM leases WHERE updated<? AND state NOT IN ('starting','active','evicting','expiring') AND id NOT IN (SELECT lease_id FROM agent_jobs WHERE lease_id IS NOT NULL)", (cutoff,))
+        self.db.execute("DELETE FROM photo_gpu_reservations WHERE updated<? AND state NOT IN ('starting','active')", (cutoff,))
+        self.db.execute("DELETE FROM runtime_maintenance_reservations WHERE updated<? AND state!='active'", (cutoff,))
+        self.db.execute("DELETE FROM events WHERE created<?", (time.time() - 60,))
+
+    def sweep(self):
+        return self.db.execute("SELECT id FROM leases WHERE state IN ('starting','active','expiring') AND expires<=?", (time.time(),)).fetchall()
+
+    async def expire_leases(self):
+        async with self.lock:
+            self._expire_photo_reservation()
+            self._expire_runtime_maintenance()
+            rows = self.db.execute("SELECT * FROM leases WHERE state IN ('starting','active','expiring') AND expires<=? ORDER BY created", (time.time(),)).fetchall()
+            targets = [dict(row) for row in rows]
+            ids = {row["id"] for row in targets}
+            for row in targets:
+                if row["state"] != "expiring":
+                    self.db.execute("UPDATE leases SET state='expiring',updated=? WHERE id=?", (time.time(), row["id"]))
+                    self.event(row["id"], "LEASE_EXPIRING", owner=row["owner"])
+            for task, call in list(self.calls.items()):
+                if call["lease_id"] in ids:
+                    task.cancel()
+            jobs = self.db.execute("SELECT id,lease_id FROM agent_jobs WHERE lease_id IN ({}) AND state IN ('queued','acquiring','starting','running','cancel_requested')".format(",".join("?" for _ in ids) or "NULL"), tuple(ids)).fetchall() if ids else []
+        tasks = []
+        for job in jobs:
+            await self.terminate_agent_process(self.agent_processes.get(job["id"]))
+            task = self.agent_tasks.get(job["id"])
+            if task:
+                task.cancel()
+                tasks.append(task)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        deadline = time.monotonic() + float(self.config.get("lease_expiry_timeout_seconds", 20))
+        while any(call["lease_id"] in ids for call in self.calls.values()) and time.monotonic() < deadline:
+            await asyncio.sleep(0.1)
+        async with self.lock:
+            for row in targets:
+                current = self.lease(row["id"])
+                if current["state"] == "expiring" and not any(call["lease_id"] == row["id"] for call in self.calls.values()):
+                    self.db.execute("UPDATE leases SET state='expired',updated=? WHERE id=?", (time.time(), row["id"]))
+                    self.event(row["id"], "LEASE_EXPIRED", owner=row["owner"])
+                    self.revise_budget()
+
+    def lease(self, lease_id):
+        row = self.db.execute("SELECT * FROM leases WHERE id=?", (lease_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Unknown GPU lease")
+        return dict(row)
+
+    def active_leases(self, kind=None):
+        self.sweep()
+        if kind:
+            rows = self.db.execute("SELECT * FROM leases WHERE state IN ('starting','active','evicting','expiring') AND kind=? ORDER BY created", (kind,)).fetchall()
+        else:
+            rows = self.db.execute("SELECT * FROM leases WHERE state IN ('starting','active','evicting','expiring') ORDER BY created").fetchall()
+        return [dict(row) for row in rows]
+
+    async def model(self, name):
+        spec = self.container_spec(name)
+        engine = engine_for(spec)
+        backend = engine.name
+        parameters = spec.get("backend_parameters") or []
+        if engine.fixed_limits:
+            parameters = [
+                f"--max-model-len={int(spec['max_context_tokens'])}",
+                f"--max-num-seqs={int(spec['max_concurrency'])}",
+            ]
+        if not hasattr(self, "model_cache"):
+            self.model_cache = {}
+            self.model_cache_ttl_seconds = 10.0
+        cached = self.model_cache.get(name)
+        now = time.monotonic()
+        if cached and now - cached[0] < self.model_cache_ttl_seconds:
+            container = cached[1]
+            running = bool(container and (container.get("State") or {}).get("Status") == "running")
+            return {"id": name, "name": name, "replicas": int(running), "ready_replicas": int(running and getattr(self, "model_ready", False) and (container or {}).get("Id") == getattr(self, "ready_container_id", None)), "backend": backend, "backend_parameters": parameters, "max_context_tokens": spec.get("max_context_tokens"), "container": container}
+        try:
+            container = await self.docker.inspect(spec["container_name"])
+            self.docker_available = True
+            self.runtime_error = None
+        except (OSError, TimeoutError, DockerRuntimeError) as exc:
+            self.model_cache.pop(name, None)
+            self.docker_available = False
+            self.runtime_error = str(exc)[:1000]
+            raise
+        previous = self.model_cache.get(name)
+        if previous and (previous[1] or {}).get("Id") != (container or {}).get("Id"):
+            self.kv_capacity_by_instance.clear()
+            self.model_ready = False
+            self.ready_container_id = None
+        self.model_cache[name] = (time.monotonic(), container)
+        running = bool(container and (container.get("State") or {}).get("Status") == "running")
+        return {"id": name, "name": name, "replicas": int(running), "ready_replicas": int(running and getattr(self, "model_ready", False) and (container or {}).get("Id") == getattr(self, "ready_container_id", None)), "backend": backend, "backend_parameters": parameters, "max_context_tokens": spec.get("max_context_tokens"), "container": container}
+
+    async def route(self, name):
+        spec = self.container_spec(name)
+        return {"id": name, "backend": engine_for(spec).name, "base_url": f"http://127.0.0.1:{int(spec['host_port'])}"}
+
+    async def instances(self, model_id=None):
+        names = (self.config.get("container_runtime") or {}).get("models", {})
+        selected = [model_id] if model_id in names else list(names) if model_id is None else []
+        result = []
+        for name in selected:
+            spec = names[name]
+            container = await self.docker.inspect(spec["container_name"])
+            if container:
+                result.append({"id": name, "model_id": name, "state": (container.get("State") or {}).get("Status"), "worker_ip": "127.0.0.1", "port": spec["host_port"], "container": container})
+        return result
+
+    async def missing_artifacts(self, name):
+        spec = self.container_spec(name)
+        report = {"image": spec.get("image"), "image_present": None, "missing_mounts": []}
+        try:
+            report["image_present"] = bool(await self.docker.image_exists(spec["image"]))
+        except Exception as exc:
+            report["image_error"] = str(exc)[:300]
+        for mount in spec.get("mounts") or []:
+            if mount.get("type", "bind") == "bind" and not Path(mount["source"]).exists():
+                report["missing_mounts"].append(mount["source"])
+        report["ready"] = report["image_present"] is not False and not report["missing_mounts"]
+        return report
+
+    async def artifact_report(self):
+        result = {}
+        for name in (self.config.get("container_runtime") or {}).get("models", {}):
+            result[name] = await self.missing_artifacts(name)
+        return result
+
+    async def require_artifacts(self, name):
+        report = await self.missing_artifacts(name)
+        if report["ready"]:
+            return
+        self.model_state = "error"
+        reasons = []
+        if report["image_present"] is False:
+            reasons.append("image_missing")
+        if report["missing_mounts"]:
+            reasons.append("model_files_missing")
+        self.runtime_error = f"Model artifacts are not installed for {name}: " + ", ".join(reasons)
+        raise HTTPException(503, {"code": "model_artifacts_missing", "reason": reasons[0], "requested": {"model": name}, "available": {"image": report["image"], "image_present": report["image_present"], "missing_mounts": report["missing_mounts"]}, "limiting_factor": "model_artifacts", "retryable": False, "alternatives": []})
+
+    async def set_replicas(self, model, replicas):
+        name = model["name"]
+        spec = self.container_spec(name)
+        if replicas:
+            needed = spec.get("min_available_ram_gb", self.config.get("model_load_min_available_gb"))
+            available = self._mem_available_gb()
+            if needed and available is not None and available < float(needed):
+                raise HTTPException(409, {"code": "model_ram_unavailable", "requested": {"model": name, "min_available_ram_gb": float(needed)}, "available": {"mem_available_gb": round(available, 1)}, "limiting_factor": "host_ram", "retryable": True, "alternatives": []})
+            spec_requires = (((self.config.get("container_runtime") or {}).get("models") or {}).get(name) or {}).get("requires")
+            if spec_requires:
+                problems = self.model_requirement_problems(name, await asyncio.to_thread(self.probe_machine))
+                if problems:
+                    self.runtime_error = "; ".join(problems)
+                    raise HTTPException(409, {"code": "model_requirements_unmet", "requested": {"model": name, "requires": spec_requires}, "problems": problems, "retryable": False})
+            await self.require_artifacts(name)
+            self.model_cache.pop(name, None)
+            self.kv_capacity_by_instance.clear()
+            self.model_state = "loading"
+            self.model_ready = False
+            self.ready_container_id = None
+            model_gpus = self.model_gpus(name)
+            self.active_model = name
+            snapshot = await self.gpu_memory_snapshot(model_gpus)
+            external = await self.observe_external()
+            self.runtime_gpu_baseline[name] = {"used_bytes": snapshot["used_bytes"], "external_memory_bytes": int(external["external_memory_bytes"]), "gpus": model_gpus} if snapshot and external.get("available") else None
+            label = self.config["container_runtime"]["managed_label"]
+            container = await self.docker.start_spec(name, {**spec, "gpu_device": model_gpus[0] if len(model_gpus) == 1 else model_gpus}, label)
+            if (container.get("State") or {}).get("Status") != "running":
+                self.model_state = "error"
+                raise HTTPException(503, {"code": "model_start_failed", "requested": {"model": name}, "available": {"container_state": (container.get("State") or {}).get("Status")}, "limiting_factor": "model_startup", "retryable": False, "alternatives": []})
+            return await self.model(name)
+        self.model_state = "unloading"
+        self.model_cache.pop(name, None)
+        self.kv_capacity_by_instance.clear()
+        self.model_ready = False
+        self.ready_container_id = None
+        result = await self.docker.stop_and_remove(spec["container_name"], timeout=int(spec.get("stop_timeout_seconds") or self.config.get("container_stop_timeout_seconds", 60)))
+        if getattr(self, "active_model", None) == name:
+            self.active_model = None
+        self.model_state = "idle"
+        return {**model, "replicas": 0, "ready_replicas": 0, "stop_result": result}
+
+    async def wait_model(self, model_name, ready, timeout=None):
+        spec = self.container_spec(model_name)
+        deadline = time.monotonic() + (timeout or float(spec.get("start_timeout_seconds") or self.timeout))
+        served_id = spec.get("served_model_id", model_name)
+        url = f"http://127.0.0.1:{int(spec['host_port'])}/health"
+        while time.monotonic() < deadline:
+            container = await self.docker.inspect(spec["container_name"])
+            self.model_cache.pop(model_name, None)
+            running = bool(container and (container.get("State") or {}).get("Status") == "running")
+            if ready and running:
+                try:
+                    response = await self.client.get(url, timeout=3)
+                    if response.status_code == 200:
+                        models_response = await self.client.get(f"http://127.0.0.1:{int(spec['host_port'])}/v1/models", timeout=3)
+                        models_response.raise_for_status()
+                        if any(item.get("id") == served_id for item in models_response.json().get("data") or []):
+                            await self.kv_capacity_tokens(await self.model(model_name))
+                            self.model_ready = True
+                            self.ready_container_id = container.get("Id")
+                            self.model_state = "ready"
+                            return await self.model(model_name)
+                except (httpx.HTTPError, ValueError, HTTPException):
+                    pass
+            if not ready and not container:
+                await self.wait_gpu_release(model_name)
+                self.model_state = "idle"
+                return {"name": model_name, "replicas": 0, "ready_replicas": 0}
+            if ready and container and not running:
+                logs = await self.docker.logs(spec["container_name"], tail=200)
+                self.model_state = "error"
+                raise HTTPException(503, {"code": "model_start_failed", "requested": {"model": model_name}, "available": {"logs": logs[-12000:]}, "limiting_factor": "model_startup", "retryable": False, "alternatives": []})
+            await asyncio.sleep(2)
+        container = await self.docker.inspect(spec["container_name"])
+        logs = await self.docker.logs(spec["container_name"], tail=200) if container else "container absent"
+        self.model_state = "error"
+        raise HTTPException(504, {"code": "model_start_timeout", "requested": {"model": model_name}, "available": {"container_state": (container.get("State") or {}).get("Status") if container else "absent", "logs": logs[-12000:]}, "limiting_factor": "model_startup", "retryable": False, "alternatives": []})
+
+    def managed_container_ids(self):
+        label = (self.config.get("container_runtime") or {}).get("managed_label")
+        executable = (self.config.get("container_runtime") or {}).get("executable", "/usr/bin/docker")
+        result = subprocess.run([executable, "ps", "-q", "--no-trunc", "--filter", f"label={label}=true"], capture_output=True, text=True, timeout=6)
+        if result.returncode != 0:
+            raise RuntimeError((result.stderr or result.stdout).strip()[:300] or "docker ps failed")
+        return {line.strip() for line in result.stdout.splitlines() if line.strip()}
+
+    @staticmethod
+    def process_container_id(pid):
+        try:
+            cgroup = Path(f"/proc/{int(pid)}/cgroup").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        match = re.search(r"(?<![0-9a-f])([0-9a-f]{64})(?![0-9a-f])", cgroup)
+        return match.group(1) if match else None
+
+    @staticmethod
+    def process_name(pid, reported):
+        try:
+            return Path(f"/proc/{int(pid)}/comm").read_text(encoding="utf-8", errors="replace").strip() or Path(reported).name
+        except OSError:
+            return Path(reported).name if reported else "unknown"
+
+    def external_gpu(self):
+        gpus = getattr(self, "sampling_scope", None)
+        selector = ",".join(map(str, gpus)) if gpus else self.gpu_selector
+        try:
+            managed = self.managed_container_ids()
+            memory_result = subprocess.run(["nvidia-smi", "-i", selector, "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=6)
+            if memory_result.returncode != 0:
+                return {"available": False, "external_busy": None, "error": (memory_result.stderr or memory_result.stdout).strip()[:300], "error_code": "nvidia_smi_nonzero", "returncode": memory_result.returncode}
+            mem_limit = int(self.config.get("external_process_memory_mb", 64)) * 1024 * 1024
+            memory = []
+            for line in memory_result.stdout.splitlines():
+                parts = [item.strip() for item in line.split(",", 2)]
+                if len(parts) != 3 or not parts[0].isdigit():
+                    continue
+                pid = int(parts[0])
+                if self.process_container_id(pid) in managed:
+                    continue
+                used = int(parts[2]) * 1024 * 1024 if parts[2].isdigit() else mem_limit
+                memory.append({"name": parts[1], "pid": pid, "process": self.process_name(pid, parts[1]), "bytes": used})
+            engine = []
+            try:
+                engine_result = subprocess.run(["nvidia-smi", "pmon", "-i", selector, "-c", "1", "-s", "u"], capture_output=True, text=True, timeout=6)
+            except (OSError, subprocess.TimeoutExpired):
+                engine_result = None
+            if engine_result is not None and engine_result.returncode == 0:
+                for line in engine_result.stdout.splitlines():
+                    parts = line.split()
+                    if not parts or parts[0].startswith("#") or len(parts) < 9 or not parts[1].isdigit():
+                        continue
+                    pid = int(parts[1])
+                    values = [int(item) for item in parts[3:8] if item.isdigit()]
+                    util = max(values) if values else 0
+                    if util > 0 and self.process_container_id(pid) not in managed:
+                        engine.append({"name": parts[-1], "pid": pid, "process": self.process_name(pid, parts[-1]), "util": float(util)})
+            active_memory = [x for x in memory if x.get("bytes", 0) >= mem_limit]
+            active_engine = engine
+            external_bytes = sum(x.get("bytes", 0) for x in active_memory)
+            fraction = float(self.config.get("external_reserve_fraction", 0.3))
+            margin = int(external_bytes * fraction)
+            return {"available": True, "external_busy": bool(active_memory or active_engine), "external_activity": bool(active_memory or active_engine), "external_memory_bytes": external_bytes, "external_reserve_fraction": fraction, "external_memory_with_margin_bytes": external_bytes + margin, "additional_margin_bytes": margin, "memory_threshold_mb": mem_limit // (1024 * 1024), "process_memory": active_memory, "active_engines": active_engine}
+        except (OSError, RuntimeError, subprocess.TimeoutExpired, TypeError, ValueError) as exc:
+            return {"available": False, "external_busy": None, "error": str(exc)[:300], "error_code": type(exc).__name__}
+
+    async def evaluate_external_pressure(self):
+        external = await self.observe_external()
+        if not external.get("available"):
+            self.pressure_telemetry_available = False
+            return
+        memory = await self.gpu_memory_snapshot()
+        if not memory:
+            self.pressure_telemetry_available = False
+            return
+        budget = gpu_memory_budget(memory["total_bytes"], memory["used_bytes"], external.get("external_memory_bytes"), self.config.get("external_reserve_fraction", 0.3))
+        overcommitted = budget["target_llm_bytes"] < budget["llm_and_system_used_bytes"]
+        rows = self.db.execute("SELECT id FROM leases WHERE state IN ('starting','active','evicting','expiring')").fetchall()
+        pressured = {row["id"] for row in rows} if overcommitted else set()
+        for lease_id in pressured - self.external_pressure_leases:
+            self.event(lease_id, "EXTERNAL_GPU_PRESSURE", external_memory_bytes=int(external.get("external_memory_bytes") or 0), target_llm_bytes=budget["target_llm_bytes"], measured_llm_bytes=budget["llm_and_system_used_bytes"])
+        for lease_id in self.external_pressure_leases - pressured:
+            self.event(lease_id, "EXTERNAL_GPU_PRESSURE_CLEARED", external_memory_bytes=int(external.get("external_memory_bytes") or 0))
+        self.external_pressure_leases = pressured
+        self.external_pressure_active = overcommitted
+        self.pressure_telemetry_available = True
+        self.pressure_sampled_monotonic = time.monotonic()
+
+    async def ensure_recent_pressure(self):
+        age = time.monotonic() - getattr(self, "pressure_sampled_monotonic", 0)
+        if age > max(2.5, float(self.config.get("external_monitor_interval_seconds", 1)) * 2):
+            if not hasattr(self, "pressure_refresh_lock"):
+                self.pressure_refresh_lock = asyncio.Lock()
+            async with self.pressure_refresh_lock:
+                age = time.monotonic() - getattr(self, "pressure_sampled_monotonic", 0)
+                if age > max(2.5, float(self.config.get("external_monitor_interval_seconds", 1)) * 2):
+                    await self.evaluate_external_pressure()
+        if not getattr(self, "pressure_telemetry_available", True):
+            raise self.capacity_error("telemetry_unavailable", {"operation": "inference"}, {"gpu_memory": "unknown"}, "gpu_memory_telemetry", True, [{"action": "retry_when_telemetry_is_available"}])
+
+    async def status(self):
+        self._expire_photo_reservation()
+        self._expire_runtime_maintenance()
+        await self.evaluate_external_pressure()
+        external = await self.observe_external()
+        memory = await self.gpu_memory_snapshot()
+        model_name = self.primary_model_name()
+        models = []
+        instances = []
+        backend_load = None
+        backend_load_error = None
+        for other_name in self.configured_models():
+            if other_name != model_name:
+                with contextlib.suppress(OSError, TimeoutError, DockerRuntimeError):
+                    models.append(await self.model(other_name))
+        if model_name:
+            try:
+                current_model = await self.model(model_name)
+                models.insert(0, current_model)
+                instances = await self.instances(model_name)
+            except (OSError, TimeoutError, DockerRuntimeError):
+                models.append({"id": model_name, "name": model_name, "replicas": 0, "ready_replicas": 0, "error": self.runtime_error})
+        capacity = []
+        age = max(0.0, time.monotonic() - float(external.get("sampled_monotonic", 0))) if external.get("sampled_monotonic") else None
+        if memory and external.get("available"):
+            budget = gpu_memory_budget(memory["total_bytes"], memory["used_bytes"], external.get("external_memory_bytes"), self.config.get("external_reserve_fraction", 0.3))
+            capacity.append({"gpu": memory["name"], "total_bytes": memory["total_bytes"], "driver_used_bytes": memory["used_bytes"], "external_process_bytes": int(external.get("external_memory_bytes") or 0), "external_reserve_bytes": budget["external_reserve_bytes"], "target_llm_budget_bytes": budget["target_llm_bytes"], "available_llm_budget_bytes": budget["available_llm_bytes"], "llm_and_system_used_bytes": budget["llm_and_system_used_bytes"], "external_reserve_satisfied": budget["target_llm_bytes"] >= budget["llm_and_system_used_bytes"], "measurement": "measured", "sample_age_seconds": age})
+        calls = list(self.inference_reservations.values())
+        rows = [dict(row) for row in self.db.execute("SELECT id,owner,workspace,lease_id,state,progress,error,context_length,task_summary,created,updated FROM agent_jobs WHERE state NOT IN ('completed','succeeded','failed','cancelled','preempted','interrupted') ORDER BY created").fetchall()]
+        agents = []
+        for row in rows:
+            requests = [item for item in calls if item["lease_id"] == row["lease_id"]]
+            agents.append({"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": self.public_job_state(row["state"]), "context_tokens": row["context_length"], "updated": row["updated"], "workspace": row["workspace"], "progress": row["progress"], "error": row["error"], "cpu_state": "running" if row["state"] in ("starting", "running", "acquiring") else row["state"], "active_inference_requests": len(requests), "inference_state": "active" if requests else "idle"})
+        backend = self.container_spec(model_name).get("backend", "vllm") if model_name else None
+        load_capacity = (backend_load or {}).get("capacity") or {}
+        grants = self.context_grant_snapshot(model_name, load_capacity.get("kv_capacity_tokens"), load_capacity.get("kv_page_tokens")) if model_name else {}
+        photo = self._active_photo_reservation()
+        maintenance = self._active_runtime_maintenance()
+        artifacts = await self.artifact_report()
+        return {"artifacts": artifacts, "runtime": {"kind": self.config.get("runtime_backend", "docker"), "backend": backend, "distribution": self.config["container_runtime"].get("distribution", "native"), "available": self.docker_available, "error": self.runtime_error}, "backend_load": backend_load, "backend_load_error": backend_load_error, "backend_recovery": {"state": getattr(self, "backend_recovery_state", "idle"), "attempt": getattr(self, "backend_recovery_attempt", 0), "retry_after_monotonic": getattr(self, "backend_recovery_after", 0.0)}, "context_grants": grants, "models": models, "instances": instances, "leases": self.active_leases(), "windows_gpu": external, "managed_container_names": self._managed_container_names(), "admission": {"draining": bool(self.draining), "drain_owner_kind": "runtime_maintenance" if str(self.drain_owner or "").startswith("runtime-maintenance:") else ("photo_gpu_reservation" if self.drain_owner and self.drain_owner != "unload" else ("unload" if self.drain_owner == "unload" else None)), "photo_gpu_reservation": {"active": bool(photo), "owner": photo["owner"] if photo else None, "expires_at": photo["expires"] if photo else None, "gpus": photo["gpus"] if photo else None}, "gpu_reservations": [self._reservation_public(item) for item in self._active_photo_reservations()], "runtime_maintenance": {"active": bool(maintenance), "owner": maintenance["owner"] if maintenance else None, "expires_at": maintenance["expires"] if maintenance else None}, "active_batches": self._active_batch_ids()}, "cards": self.card_states(models), "capacity_estimate": capacity, "runtime_gpu_observation_error": getattr(self, "runtime_gpu_error", None), "external_growth_pressure": {"active": self.external_pressure_active, "affected_lease_ids": sorted(self.external_pressure_leases)}, "budget_revision": getattr(self, "budget_revision", 0), "model_state": self.model_state, "requires_profile_change": False, "agents": agents, "queue": [{"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": self.public_job_state(row["state"]), "context_tokens": row["context_length"], "created": row["created"]} for row in rows if row["state"] in ("queued", "acquiring")], "inference": {"active_requests": len(calls), "active_sequences": sum(int(item["choices"]) for item in calls), "reserved_tokens": sum(int(item["reserved_tokens"]) for item in calls)}}
+
+    def backend_limits(self, model):
+        models = (getattr(self, "config", {}).get("container_runtime") or {}).get("models") or {}
+        spec = models.get(model.get("name")) or {}
+        return engine_for(spec).limits(spec, model, self)
+
+    async def kv_capacity_tokens(self, model):
+        spec = self.container_spec(model["name"])
+        return await engine_for(spec).kv_capacity(self, model, spec)
+
+    async def check_context_capacity(self, model, limits, existing, spec):
+        context_length = int(spec.context_length or limits["max-model-len"])
+        if context_length > int(limits["max-model-len"]):
+            raise self.capacity_error("context_limit_exceeded", {"context_tokens": context_length}, {"max_context_tokens": int(limits["max-model-len"])}, "max_model_len", False, [{"max_context_tokens": int(limits["max-model-len"])}])
+        return None
+
+    def context_grant_snapshot(self, model_name, kv_capacity=None, page_tokens=None):
+        model = self.config.get("container_runtime", {}).get("models", {}).get(model_name, {})
+        return {"backend": engine_for(model).name, "physical_kv_tokens": kv_capacity, "committed_grant_tokens": 0, "reserved_request_tokens": sum(int(item["reserved_tokens"]) for item in self.inference_reservations.values()), "available_guaranteed_tokens": kv_capacity}
+
+    def allocate_context_grant(self, model_name, mode, requested_context, requested_agents, limits, kv_capacity, page_tokens):
+        max_context = int(limits["max-model-len"])
+        if mode not in ("fixed", "remaining", "share_remaining"):
+            raise HTTPException(422, "context_mode must be fixed, remaining, or share_remaining")
+        if mode == "remaining" and requested_agents != 1:
+            raise HTTPException(422, "remaining context allocation requires exactly one agent")
+        page = max(1, int(page_tokens or 1))
+        budget = self.context_grant_snapshot(model_name, kv_capacity, page)
+        available = int(budget["available_guaranteed_tokens"])
+        available_pages = available // page
+        if mode == "fixed":
+            per_agent = int(requested_context or max_context)
+            if per_agent > max_context:
+                raise self.capacity_error("context_limit_exceeded", {"context_tokens": per_agent}, {"max_context_tokens": max_context}, "max_model_len", False, [{"max_context_tokens": max_context}])
+            committed_per_agent = ((per_agent + page - 1) // page) * page
+            needed = committed_per_agent * requested_agents
+            if needed > available:
+                raise self.capacity_error("context_grant_unavailable", {"context_tokens_per_agent": per_agent, "agents": requested_agents, "page_rounded_tokens": needed}, {**budget, "max_context_tokens": max_context}, "guaranteed_kv_capacity", True, [{"context_mode": "remaining"}, {"context_mode": "share_remaining"}])
+            return per_agent, committed_per_agent
+        pages_per_agent = min(max_context // page, available_pages // requested_agents)
+        per_agent = pages_per_agent * page
+        if per_agent < 2048:
+            raise self.capacity_error("context_grant_unavailable", {"agents": requested_agents, "context_mode": mode}, {**budget, "min_context_tokens_per_agent": 2048, "max_context_tokens": max_context}, "guaranteed_kv_capacity", True, [{"action": "retry_after_grant_release"}])
+        return per_agent, per_agent
+
+    def capacity_error(self, reason, requested, available, limiting_factor, retryable, alternatives):
+        hook = getattr(self, "admission_blocked_hook", None)
+        if reason == "service_draining" and hook is not None:
+            with contextlib.suppress(Exception):
+                hook(requested, available)
+        if reason == "telemetry_unavailable" and limiting_factor == "external_vram_telemetry":
+            snapshot = dict(getattr(self, "external_snapshot", {}))
+            probe = {key: snapshot.get(key) for key in ("available", "error", "error_code", "returncode", "sample_revision", "collector_duration_ms")}
+            sampled = snapshot.get("sampled_monotonic")
+            probe["sample_age_seconds"] = round(max(0, time.monotonic() - sampled), 3) if sampled is not None else None
+            available = {**available, "external_probe": probe}
+            self.event(None, "EXTERNAL_GPU_TELEMETRY_UNAVAILABLE", requested=requested, limiting_factor=limiting_factor, probe=probe)
+        detail = {
+            "code": reason,
+            "reason": reason,
+            "requested": requested,
+            "available": available,
+            "limiting_factor": limiting_factor,
+            "retryable": retryable,
+            "alternatives": alternatives,
+        }
+        return HTTPException(409, detail, headers={"Retry-After": "5"} if retryable else None)
+
+    async def reserve_inference(self, lease_id, body, api, auto_output=False, counted=None):
+        lease = self.lease(lease_id)
+        route = await self.route(lease["model_name"])
+        engine = engine_named(route.get("backend"))
+        if counted is not None and "prompt_tokens" in counted:
+            prompt_tokens = counted["prompt_tokens"]
+        else:
+            prompt_tokens = await engine.count_prompt_tokens(self, route, lease, body, api)
+            if counted is not None:
+                counted["prompt_tokens"] = prompt_tokens
+        try:
+            model = await self.model(lease["model_name"])
+            kv_capacity = await self.kv_capacity_tokens(model)
+        except (DockerRuntimeError, OSError, TimeoutError) as exc:
+            raise HTTPException(503, {"code": "runtime_unavailable", "reason": "docker_control_unavailable", "requested": {"operation": "inference"}, "available": {"runtime": "temporarily_unavailable"}, "limiting_factor": "docker_control", "retryable": True, "alternatives": [{"action": "retry_after_runtime_recovers"}]}) from exc
+        limits = self.backend_limits(model)
+        lease_limit = int(lease["context_length"] or limits["max-model-len"])
+        lease_limit = min(lease_limit, int(limits["max-model-len"]))
+        output_value = body.get("max_output_tokens", body.get("max_completion_tokens", body.get("max_tokens")))
+        try:
+            output_tokens = int(output_value if output_value is not None else self.config.get("default_inference_output_tokens", 1024))
+            choices = int(body.get("n", 1) or 1)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(422, "Output token count and choice count must be integers") from exc
+        if output_tokens < 1 or choices < 1:
+            raise HTTPException(422, "Inference output token count and choice count must be positive")
+        requested_output = output_tokens
+        min_clip = int(self.config.get("min_clipped_output_tokens", 4096))
+        if auto_output:
+            output_tokens = min(output_tokens, max(1, lease_limit - prompt_tokens))
+        context_limit = min(lease_limit, int(limits["max-model-len"]))
+        if choices > int(lease["requested_agents"]):
+            raise self.capacity_error("lease_sequence_limit_exceeded", {"choices": choices}, {"lease_sequences": lease["requested_agents"]}, "lease_sequence_limit", False, [{"choices": lease["requested_agents"]}])
+        async with self.lock:
+            active = list(self.inference_reservations.values())
+            reserved = sum(int(item["reserved_tokens"]) for item in active)
+            active_sequences = sum(int(item["choices"]) for item in active)
+            other_sequences = sum(int(item["choices"]) for item in active if not item.get("interactive"))
+            lease_sequences = sum(int(item["choices"]) for item in active if item["lease_id"] == lease_id)
+            max_sequences = int(limits["max-num-seqs"])
+            interactive = lease["owner"] in self.config.get("interactive_owners", ["OpenCode owner"])
+            reserved_seats = max(0, min(max_sequences - 1, int(self.config.get("interactive_reserved_seats", 0))))
+            grant = int(lease.get("context_grant") or lease_limit) * int(lease["requested_agents"])
+            lease_reserved = sum(int(item["reserved_tokens"]) for item in active if item["lease_id"] == lease_id)
+            available_kv = max(0, kv_capacity - reserved)
+            overflow_limit = min(context_limit, kv_capacity)
+            min_output = min(output_tokens, min_clip)
+            if choices == 1 and prompt_tokens + output_tokens > overflow_limit and overflow_limit - prompt_tokens >= min_output:
+                output_tokens = overflow_limit - prompt_tokens
+            request_total = prompt_tokens + output_tokens * choices
+            limiting_factor = None
+            if prompt_tokens + min_output > overflow_limit:
+                limiting_factor = "lease_context" if overflow_limit == lease_limit else "engine_context" if overflow_limit == int(limits["max-model-len"]) else "kv_pool"
+            elif prompt_tokens + output_tokens > lease_limit:
+                limiting_factor = "lease_context"
+            elif prompt_tokens + output_tokens > int(limits["max-model-len"]):
+                limiting_factor = "engine_context"
+            elif not interactive and getattr(self, "owner_waiting", 0) > 0:
+                limiting_factor = "owner_priority"
+            elif request_total > available_kv:
+                limiting_factor = "measured_kv_capacity"
+            elif lease_sequences + choices > int(lease["requested_agents"]):
+                limiting_factor = "lease_sequence_limit"
+            elif active_sequences + choices > max_sequences or (not interactive and other_sequences + choices > max_sequences - reserved_seats):
+                limiting_factor = "max_num_seqs"
+            if limiting_factor in ("lease_context", "engine_context", "kv_pool"):
+                message = f"This model's maximum context length is {overflow_limit} tokens. However, you requested {prompt_tokens + output_tokens} tokens ({prompt_tokens} in the messages, {output_tokens} in the completion). Please reduce the length of the messages or completion."
+                raise HTTPException(400, {"error": {"message": message, "type": "invalid_request_error", "param": "messages", "code": "context_length_exceeded"}, "code": "context_length_exceeded", "limiting_factor": limiting_factor, "requested": {"input_tokens": prompt_tokens, "output_tokens": output_tokens}, "available": {"context_tokens": overflow_limit, "lease_context_tokens": lease_limit, "kv_capacity_tokens": kv_capacity, "max_model_len": int(limits["max-model-len"])}, "retryable": False})
+            if limiting_factor:
+                available_output = max(0, min(lease_limit - prompt_tokens, int(limits["max-model-len"]) - prompt_tokens, available_kv - prompt_tokens))
+                alternatives = []
+                if available_output > 0:
+                    alternatives.append({"max_output_tokens": available_output})
+                if limiting_factor in WAITABLE_LIMITS:
+                    alternatives.append({"action": "retry_when_capacity_is_available"})
+                raise self.capacity_error(
+                    "inference_capacity_exceeded",
+                    {"input_tokens": prompt_tokens, "output_tokens": output_tokens, "choices": choices, "total_tokens": request_total},
+                {"lease_context_tokens": lease_limit, "context_grant_tokens": grant, "kv_capacity_tokens": kv_capacity, "reserved_kv_tokens": reserved, "available_kv_tokens": available_kv, "lease_sequences": lease["requested_agents"], "active_lease_sequences": lease_sequences, "max_num_seqs": max_sequences, "interactive_reserved_seats": 0 if interactive else reserved_seats, "active_sequences": active_sequences},
+                    limiting_factor,
+                    limiting_factor in WAITABLE_LIMITS,
+                    alternatives,
+                )
+            if body.get("thinking_token_budget") and output_tokens < requested_output:
+                body["thinking_token_budget"] = min(body["thinking_token_budget"], max(1, output_tokens - min(4096, output_tokens // 2)))
+            if api == "responses" or "max_output_tokens" in body:
+                body["max_output_tokens"] = output_tokens
+            elif "max_completion_tokens" in body:
+                body["max_completion_tokens"] = output_tokens
+            else:
+                body["max_tokens"] = output_tokens
+            call_id = uuid.uuid4().hex
+            self.inference_reservations[call_id] = {"lease_id": lease_id, "input_tokens": prompt_tokens, "output_tokens": output_tokens, "choices": choices, "reserved_tokens": request_total, "interactive": interactive}
+            self.revise_budget()
+            return call_id, prompt_tokens, output_tokens, request_total
+
+    def release_inference_reservation(self, call_id):
+        if self.inference_reservations.pop(call_id, None) is not None:
+            self.revise_budget()
+
+    def check_model_capacity(self, model, capacity):
+        if not capacity.get("windows_gpu", {}).get("available"):
+            raise self.capacity_error("telemetry_unavailable", {"model": model["name"]}, {"external_vram": "unknown"}, "external_vram_telemetry", True, [{"action": "retry_when_telemetry_is_available"}])
+        claim = int(self.container_spec(model["name"]).get("vram_claim_bytes") or 0)
+        item = capacity.get("capacity_estimate", [None])[0]
+        available = item.get("available_llm_budget_bytes") if item else None
+        if available is None:
+            raise self.capacity_error("telemetry_unavailable", {"vram_bytes": claim}, {"available_llm_bytes": None}, "gpu_memory_telemetry", True, [{"action": "retry_when_telemetry_is_available"}])
+        spec_gpus = [int(item) for item in self.container_spec(model["name"]).get("gpu_indices") or []]
+        model_gpus = spec_gpus or list(self.gpu_indices)
+        per_card = claim // max(1, len(model_gpus))
+        min_free = getattr(self, "gpu_min_free_bytes", None)
+        free_by_index = getattr(self, "gpu_free_by_index", None)
+        if spec_gpus and free_by_index and all(index in free_by_index for index in spec_gpus):
+            min_free = min(free_by_index[index] for index in spec_gpus)
+        if (len(model_gpus) > 1 or spec_gpus) and min_free is not None and min_free < per_card:
+            raise self.capacity_error("insufficient_vram", {"vram_bytes": claim}, {"smallest_card_free_bytes": min_free, "required_per_card_bytes": per_card}, "per_card_vram", True, [{"action": "wait_for_external_memory_to_be_released"}])
+        if available < claim:
+            raise self.capacity_error("insufficient_vram", {"vram_bytes": claim}, {"available_llm_bytes": available, "external_bytes": item["external_process_bytes"]}, "llm_vram_budget", True, [{"action": "wait_for_external_memory_to_be_released"}])
+
+    async def acquire(self, spec):
+        if spec.kind == "video":
+            raise HTTPException(501, {"code": "unsupported_operation", "operation": "video", "message": "Video and ComfyUI workloads are not supported by this broker."})
+        if not self.uses_docker():
+            raise HTTPException(503, {"code": "runtime_unavailable", "requested": {"model": spec.model_name}, "available": {}, "limiting_factor": "runtime_backend", "retryable": False, "alternatives": []})
+        async with self.lock:
+            self._expire_photo_reservation()
+            self._expire_runtime_maintenance()
+            self._llm_wants(spec.model_name)
+            if self.draining:
+                raise self.capacity_error("service_draining", {"operation": "agent_start"}, {"service_state": "draining"}, "service_state", True, [{"action": "retry_after_drain"}])
+            if self.model_reservation_conflicts(spec.model_name):
+                raise self.admission_error("agent_start", spec.model_name)
+        return await self.acquire_docker(spec)
+
+    async def acquire_waiting(self, spec, timeout=900.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            changed = self.capacity_changed
+            try:
+                return await self.acquire(spec)
+            except HTTPException as exc:
+                remaining = deadline - time.monotonic()
+                if not retryable_acquisition_error(exc) or remaining <= 0:
+                    raise
+                try:
+                    await asyncio.wait_for(changed.wait(), timeout=min(5.0, max(0.5, remaining)))
+                except asyncio.TimeoutError:
+                    pass
+
+    async def acquire_docker(self, spec):
+        if spec.kind == "video":
+            raise HTTPException(501, {"code": "unsupported_operation", "operation": "video", "message": "Video and ComfyUI workloads are not supported by this broker."})
+        if spec.request_id:
+            async with self.lock:
+                prior = self.db.execute("SELECT id FROM leases WHERE id=?", (spec.request_id,)).fetchone()
+                if prior is not None:
+                    raise HTTPException(409, {"code": "lease_request_id_already_used", "request_id": spec.request_id})
+        external = await self.observe_external()
+        if not external.get("available"):
+            raise self.capacity_error("telemetry_unavailable", {"operation": "agent_start"}, {"external_vram": "unknown"}, "external_vram_telemetry", True, [{"action": "retry_when_telemetry_is_available"}])
+        await self.ensure_recent_pressure()
+        if self.external_pressure_active:
+            raise self.capacity_error("insufficient_vram", {"operation": "agent_start"}, {"available_llm_bytes": 0}, "llm_vram_budget", True, [{"action": "wait_for_external_memory_to_be_released"}])
+        model_name = self.canonical_model(spec.model_name)
+        spec.model_name = model_name
+        codex_models = self.config.get("codex_model_names", [])
+        if not model_name or model_name not in self.config.get("managed_models", []) or (codex_models and model_name not in codex_models):
+            raise HTTPException(422, {"code": "model_unavailable", "requested": {"model": model_name}, "available": {"models": codex_models}, "limiting_factor": "model_configuration", "retryable": False, "alternatives": []})
+        model = await self.model(model_name)
+        limits = self.backend_limits(model)
+        if "max-num-seqs" not in limits or "max-model-len" not in limits:
+            raise self.capacity_error("model_limit_unknown", {"model": model_name}, {"engine_limits": limits}, "vllm_engine_limits", False, [])
+        if not model.get("replicas"):
+            await self.require_artifacts(model_name)
+        context_length = int(spec.context_length or limits["max-model-len"])
+        if context_length > limits["max-model-len"]:
+            raise self.capacity_error("context_limit_exceeded", {"context_tokens": context_length}, {"max_context_tokens": limits["max-model-len"]}, "max_model_len", False, [{"max_context_tokens": limits["max-model-len"]}])
+        requested_agents = int(spec.requested_agents)
+        if requested_agents > int(limits["max-num-seqs"]):
+            raise self.capacity_error("sequence_limit_exceeded", {"agents": requested_agents}, {"max_num_seqs": int(limits["max-num-seqs"])}, "max_num_seqs", False, [{"max_agents": int(limits["max-num-seqs"])}])
+        if spec.context_mode == "remaining" and requested_agents != 1:
+            raise HTTPException(422, "remaining context allocation requires exactly one agent")
+        await self.evict_other_models(model_name)
+        async with self.lock:
+            self._expire_photo_reservation()
+            self._expire_runtime_maintenance()
+            self._llm_wants(model_name)
+            if getattr(self, "draining", False):
+                raise self.capacity_error("service_draining", {"operation": "agent_start"}, {"service_state": "draining"}, "service_state", True, [{"action": "retry_after_drain"}])
+            if self.model_reservation_conflicts(model_name):
+                raise self.admission_error("agent_start", model_name)
+            self.sweep()
+            current = self.active_leases("agent")
+            if len(current) >= self.max_agent_leases:
+                raise self.capacity_error("agent_queue_full", {"agents": 1}, {"active_agents": len(current), "agent_limit": self.max_agent_leases}, "agent_queue", True, [{"action": "retry_after_capacity_is_available"}])
+            if any(lease["state"] in ("evicting", "expiring") for lease in current):
+                raise self.capacity_error("waiting_for_release", {"agents": 1}, {"releasing_leases": len(current)}, "lease_transition", True, [{"action": "retry_after_release"}])
+            if any(lease["state"] == "starting" for lease in current):
+                raise self.capacity_error("model_loading", {"model": model_name}, {"model_state": "loading"}, "model_state", True, [{"action": "retry_after_model_is_ready"}])
+            if any(lease["model_name"] != model_name for lease in current):
+                raise self.capacity_error("model_in_use", {"model": model_name}, {"active_models": sorted({lease["model_name"] for lease in current})}, "single_model_runtime", True, [{"action": "wait_for_active_jobs"}])
+            if not current and not model.get("replicas"):
+                self.scope_override = self.model_gpus(model_name)
+                try:
+                    self.check_model_capacity(model, await self.status())
+                finally:
+                    self.scope_override = None
+            lease_id = spec.request_id or uuid.uuid4().hex
+            if spec.request_id and self.db.execute("SELECT id FROM leases WHERE id=?", (lease_id,)).fetchone() is not None:
+                raise HTTPException(409, {"code": "lease_request_id_already_used", "request_id": lease_id})
+            now = time.time()
+            self.db.execute("INSERT INTO leases(id,owner,kind,model_name,requested_agents,context_length,expires,state,created,updated,context_mode,context_grant,grant_page_tokens) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", (lease_id, spec.owner, "agent", model_name, requested_agents, context_length, now + spec.ttl_seconds, "starting", now, now, spec.context_mode, None, None))
+            self.event(lease_id, "LEASE_REQUESTED", owner=spec.owner, kind="agent", model=model_name, requested_agents=requested_agents, context_length=context_length)
+            self.revise_budget()
+        started_model = False
+        try:
+            async with self.model_start_lock:
+                model = await self.model(model_name)
+                if not model.get("ready_replicas"):
+                    if not model.get("replicas"):
+                        started_model = True
+                        await self.set_replicas(model, 1)
+                    else:
+                        async with self.lock:
+                            if not self.draining:
+                                self.model_state = "loading"
+                    await self.wait_model(model_name, True)
+                    model = await self.model(model_name)
+                    async with self.lock:
+                        if not self.draining:
+                            self.model_state = "ready"
+            if model.get("ready_replicas"):
+                await self.ensure_recent_pressure()
+                if self.external_pressure_active:
+                    raise self.capacity_error("insufficient_vram", {"model": model_name}, {"external_pressure": True}, "llm_vram_budget", True, [{"action": "wait_for_external_memory_to_be_released"}])
+            else:
+                status = await self.status()
+                capacity = status["capacity_estimate"][0] if status["capacity_estimate"] else None
+                if not capacity or not capacity["external_reserve_satisfied"]:
+                    raise self.capacity_error("insufficient_vram", {"model": model_name}, {"gpu_budget": capacity}, "llm_vram_budget", True, [{"action": "wait_for_external_memory_to_be_released"}])
+            external = await self.observe_external()
+            if not external.get("available"):
+                raise self.capacity_error("telemetry_unavailable", {"operation": "agent_start"}, {"external_vram": "unknown"}, "external_vram_telemetry", True, [{"action": "retry_when_telemetry_is_available"}])
+            kv_capacity = None
+            page_tokens = None
+            async with self.lock:
+                current = self.lease(lease_id)
+                if current["state"] != "starting" or current["expires"] <= time.time():
+                    raise self.capacity_error("lease_expired_during_start", {"lease_id": lease_id}, {"lease_state": current["state"]}, "lease_state", False, [])
+                grant = context_length
+                committed = None
+                if kv_capacity is not None:
+                    grant, committed = self.allocate_context_grant(model_name, spec.context_mode, spec.context_length, requested_agents, limits, kv_capacity, page_tokens)
+                self.db.execute("UPDATE leases SET state='active',context_length=?,context_grant=?,grant_page_tokens=?,updated=? WHERE id=?", (grant, committed, page_tokens, time.time(), lease_id))
+                self.event(lease_id, "LEASE_GRANTED", external_bytes=int(external.get("external_memory_bytes") or 0), context_mode=spec.context_mode, context_grant=grant, committed_context_tokens=committed, requested_agents=requested_agents)
+                self.revise_budget()
+            self.last_model_activity = time.monotonic()
+            active_lease = self.lease(lease_id)
+            return {"lease_id": lease_id, "state": "active", "kind": "agent", "model": model_name, "requested_agents": requested_agents, "context_mode": spec.context_mode, "requested_context_length": spec.context_length, "context_grant_tokens": active_lease["context_length"], "committed_context_tokens": (active_lease["context_grant"] or 0) * requested_agents, "backend_limits": limits, "windows_gpu_observation": external, "inference_url": f"{self.config['public_url']}/v1/leases/{lease_id}/chat/completions", "lease_header": "X-GPU-Lease", "expires_at": now + spec.ttl_seconds}
+        except BaseException as exc:
+            async with self.lock:
+                current = self.lease(lease_id)
+                if current["state"] in ("starting", "active"):
+                    self.db.execute("UPDATE leases SET state='failed',updated=? WHERE id=?", (time.time(), lease_id))
+                    self.event(lease_id, "LEASE_FAILED", kind="agent")
+                    self.revise_budget()
+                cancelled = current["state"] == "cancelled"
+            if started_model and not cancelled:
+                async with self.model_start_lock:
+                    if not self.active_leases() and not self.calls:
+                        with contextlib.suppress(Exception):
+                            container = await self.docker.inspect(self.container_spec(model_name)["container_name"])
+                            label = self.config["container_runtime"]["managed_label"]
+                            if container and (container.get("Config") or {}).get("Labels", {}).get(label) == "true":
+                                await self.set_replicas(await self.model(model_name), 0)
+                                await self.wait_model(model_name, False)
+            async with self.lock:
+                update_model_state = not self.draining
+            if update_model_state:
+                detail = exc.detail if isinstance(exc, HTTPException) and isinstance(exc.detail, dict) else {}
+                if detail.get("code") == "model_start_failed":
+                    async with self.lock:
+                        if not self.draining:
+                            self.model_state = "error"
+                else:
+                    with contextlib.suppress(Exception):
+                        loaded = await self.model(model_name)
+                        async with self.lock:
+                            if not self.draining:
+                                self.model_state = "ready" if loaded.get("ready_replicas") else "idle"
+            raise
+
+    async def cancel_lease_request(self, request_id, spec):
+        if not spec.request_id or spec.request_id != request_id:
+            raise HTTPException(422, {"code": "lease_request_id_mismatch"})
+        async with self.lock:
+            row = self.db.execute("SELECT * FROM leases WHERE id=?", (request_id,)).fetchone()
+            if row is not None and (row["owner"] != spec.owner or row["kind"] != spec.kind or row["model_name"] != spec.model_name):
+                raise HTTPException(409, {"code": "lease_request_identity_mismatch", "request_id": request_id})
+            if row is None:
+                now = time.time()
+                try:
+                    self.db.execute("BEGIN IMMEDIATE")
+                    self.db.execute("INSERT INTO leases(id,owner,kind,model_name,requested_agents,context_length,expires,state,created,updated,context_mode) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (request_id, spec.owner, spec.kind, spec.model_name, spec.requested_agents, spec.context_length, now + spec.ttl_seconds, "cancelled", now, now, spec.context_mode))
+                    self.event(request_id, "LEASE_REQUEST_CANCELLED", owner=spec.owner, kind=spec.kind, model=spec.model_name, before_admission=True)
+                    self.db.execute("COMMIT")
+                except BaseException:
+                    if self.db.in_transaction:
+                        with contextlib.suppress(sqlite3.Error):
+                            self.db.execute("ROLLBACK")
+                    raise
+                self.revise_budget()
+                return {"request_id": request_id, "lease_id": request_id, "owner": spec.owner, "state": "cancelled", "acknowledged": True}
+            state = row["state"]
+            if state == "cancelled":
+                return {"request_id": request_id, "lease_id": request_id, "owner": spec.owner, "state": "cancelled", "acknowledged": True}
+            if state == "released":
+                return {"request_id": request_id, "lease_id": request_id, "owner": spec.owner, "state": "released", "acknowledged": True}
+            if state not in ("starting", "active"):
+                raise HTTPException(409, {"code": "lease_request_not_cancellable", "request_id": request_id, "state": state})
+            if any(request["lease_id"] == request_id for request in self.calls.values()):
+                raise HTTPException(409, "GPU lease still has in-flight requests")
+            state = "cancelled" if state == "starting" else "released"
+            now = time.time()
+            try:
+                self.db.execute("BEGIN IMMEDIATE")
+                self.db.execute("UPDATE leases SET state=?,updated=? WHERE id=?", (state, now, request_id))
+                self.event(request_id, "LEASE_REQUEST_CANCELLED", owner=spec.owner, kind=spec.kind, model=spec.model_name, previous_state=row["state"])
+                self.db.execute("COMMIT")
+            except BaseException:
+                if self.db.in_transaction:
+                    with contextlib.suppress(sqlite3.Error):
+                        self.db.execute("ROLLBACK")
+                raise
+            self.revise_budget()
+            if not self.active_leases():
+                self.last_model_activity = time.monotonic()
+            return {"request_id": request_id, "lease_id": request_id, "owner": spec.owner, "state": state, "acknowledged": True}
+
+    async def release(self, lease_id):
+        async with self.lock:
+            row = self.lease(lease_id)
+            if row["state"] not in ("active", "starting", "evicting", "expiring"):
+                return row
+            if any(request["lease_id"] == lease_id for request in self.calls.values()):
+                raise HTTPException(409, "GPU lease still has in-flight requests")
+            other_model_leases = [lease for lease in self.active_leases() if lease["model_name"] == row["model_name"] and lease["id"] != lease_id and lease["state"] != "expiring"] if row["model_name"] else []
+            stop_model = False
+            self.db.execute("UPDATE leases SET state='expiring',updated=? WHERE id=?", (time.time(), lease_id))
+        async with self.lock:
+            self.db.execute("UPDATE leases SET state='released',updated=? WHERE id=?", (time.time(), lease_id))
+            self.event(lease_id, "LEASE_RELEASED")
+            if not self.active_leases():
+                self.last_model_activity = time.monotonic()
+            self.revise_budget()
+            return self.lease(lease_id)
+
+    async def renew(self, lease_id, seconds):
+        async with self.lock:
+            row = self.lease(lease_id)
+            if row["state"] != "active":
+                raise HTTPException(409, "Lease is no longer active")
+            expiry = time.time() + seconds
+            self.db.execute("UPDATE leases SET expires=?,updated=? WHERE id=?", (expiry, time.time(), lease_id))
+            self.event(lease_id, "LEASE_RENEWED", ttl_seconds=seconds)
+            return {**self.lease(lease_id), "expires_at": expiry}
+
+    def events_since(self, lease_id, after=0):
+        if lease_id:
+            rows = self.db.execute("SELECT * FROM events WHERE lease_id=? AND id>? ORDER BY id LIMIT 100", (lease_id, after)).fetchall()
+        else:
+            rows = self.db.execute("SELECT * FROM events WHERE id>? ORDER BY id LIMIT 100", (after,)).fetchall()
+        return [{"id": r["id"], "lease_id": r["lease_id"], "event": r["event"], "payload": json.loads(r["payload"]), "created": r["created"]} for r in rows]
+
+    async def wait_for_client_disconnect(self, request):
+        state = getattr(request, "state", None)
+        event = getattr(state, "codex_client_disconnect_event", None) if state is not None else None
+        if event is None:
+            while not await request.is_disconnected():
+                await asyncio.sleep(0.05)
+            return True
+        monitor_task = getattr(state, "codex_client_disconnect_monitor", None)
+        if monitor_task is None:
+            monitor_task = asyncio.create_task(self.monitor_client_disconnect(request, event))
+            state.codex_client_disconnect_monitor = monitor_task
+        if event.is_set():
+            return True
+        event_task = asyncio.create_task(event.wait())
+        try:
+            done, _ = await asyncio.wait({event_task, monitor_task}, return_when=asyncio.FIRST_COMPLETED)
+            if monitor_task in done:
+                await monitor_task
+            if event.is_set():
+                return True
+            raise RuntimeError("client disconnect monitor stopped before disconnect")
+        finally:
+            if not event_task.done():
+                event_task.cancel()
+            with contextlib.suppress(BaseException):
+                await event_task
+
+    async def monitor_client_disconnect(self, request, event):
+        while not event.is_set():
+            message = await request.receive()
+            if message.get("type") == "http.disconnect":
+                event.set()
+                return
+
+    def record_client_disconnect(self, lease_id, call_id, request, phase):
+        state = getattr(request, "state", None) if request is not None else None
+        owner = state if state is not None else request
+        if owner is not None and getattr(owner, "codex_client_disconnect_recorded", False):
+            return
+        if owner is not None:
+            owner.codex_client_disconnect_recorded = True
+        self.event(lease_id, "INFERENCE_CLIENT_DISCONNECTED", call_id=call_id, phase=phase)
+
+    async def close_client_disconnect_monitor(self, request):
+        state = getattr(request, "state", None) if request is not None else None
+        monitor_task = getattr(state, "codex_client_disconnect_monitor", None) if state is not None else None
+        if monitor_task is not None and not monitor_task.done():
+            monitor_task.cancel()
+        if monitor_task is not None:
+            with contextlib.suppress(BaseException):
+                await monitor_task
+
+    async def send_until_client_disconnect_or_headers(self, lease_id, call_id, request, client_request):
+        send_task = asyncio.create_task(self.client.send(client_request, stream=True))
+        disconnect_task = None
+        try:
+            if request is None:
+                return await send_task
+            disconnect_task = asyncio.create_task(self.wait_for_client_disconnect(request))
+            done, _ = await asyncio.wait(
+                {send_task, disconnect_task}, return_when=asyncio.FIRST_COMPLETED,
+            )
+            if send_task in done or send_task.done():
+                return await send_task
+            if disconnect_task.done():
+                await disconnect_task
+                if send_task.done():
+                    return await send_task
+                self.record_client_disconnect(lease_id, call_id, request, "upstream_headers")
+                send_task.cancel()
+                try:
+                    response = await send_task
+                except BaseException:
+                    response = None
+                if response is not None:
+                    with contextlib.suppress(Exception):
+                        await response.aclose()
+                raise asyncio.CancelledError()
+            return await send_task
+        finally:
+            if disconnect_task is not None and not disconnect_task.done():
+                disconnect_task.cancel()
+            if disconnect_task is not None:
+                with contextlib.suppress(BaseException):
+                    await disconnect_task
+            if not send_task.done():
+                send_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await send_task
+
+    async def stream_until_client_disconnect(self, lease_id, call_id, request, upstream):
+        iterator = upstream.aiter_bytes().__aiter__()
+        disconnect_task = None
+        next_chunk_task = None
+        disconnect_observed = False
+        try:
+            if request is None:
+                async for chunk in iterator:
+                    yield chunk
+                return
+            disconnect_task = asyncio.create_task(self.wait_for_client_disconnect(request))
+            while True:
+                next_chunk_task = asyncio.create_task(iterator.__anext__())
+                if disconnect_observed:
+                    done, _ = await asyncio.wait({next_chunk_task}, timeout=0)
+                else:
+                    done, _ = await asyncio.wait(
+                        {next_chunk_task, disconnect_task}, return_when=asyncio.FIRST_COMPLETED,
+                    )
+                if next_chunk_task in done or next_chunk_task.done():
+                    try:
+                        chunk = await next_chunk_task
+                    except StopAsyncIteration:
+                        return
+                    disconnect_observed = disconnect_observed or disconnect_task.done()
+                    next_chunk_task = None
+                    yield chunk
+                    continue
+                if not disconnect_observed:
+                    await disconnect_task
+                    if next_chunk_task.done():
+                        try:
+                            chunk = await next_chunk_task
+                        except StopAsyncIteration:
+                            return
+                        disconnect_observed = True
+                        next_chunk_task = None
+                        yield chunk
+                        continue
+                self.record_client_disconnect(lease_id, call_id, request, "upstream_body")
+                next_chunk_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await next_chunk_task
+                next_chunk_task = None
+                raise asyncio.CancelledError()
+        finally:
+            if next_chunk_task is not None and not next_chunk_task.done():
+                next_chunk_task.cancel()
+            if next_chunk_task is not None:
+                with contextlib.suppress(BaseException):
+                    await next_chunk_task
+            if disconnect_task is not None and not disconnect_task.done():
+                disconnect_task.cancel()
+            if disconnect_task is not None:
+                with contextlib.suppress(BaseException):
+                    await disconnect_task
+
+    async def proxy(self, lease_id, body, request, api="chat/completions"):
+        row = self.lease(lease_id)
+        if row["kind"] != "agent" or row["state"] != "active":
+            raise HTTPException(409, "Agent lease is not active for inference")
+        task = asyncio.current_task()
+        reservation_id = None
+        call_id = uuid.uuid4().hex
+        self.calls[task] = {"lease_id": lease_id, "call_id": call_id, "reservation_id": reservation_id}
+        try:
+            external = await self.observe_external()
+            if not external.get("available"):
+                raise self.capacity_error("telemetry_unavailable", {"operation": "inference"}, {"external_vram": "unknown"}, "external_vram_telemetry", True, [{"action": "retry_when_telemetry_is_available"}])
+            await self.ensure_recent_pressure()
+            if self.external_pressure_active:
+                raise self.capacity_error("insufficient_vram", {"operation": "inference"}, {"available_llm_bytes": 0}, "llm_vram_budget", True, [{"action": "wait_for_external_memory_to_be_released"}])
+            if self.canonical_model(body.get("model")) not in (None, row["model_name"]):
+                raise HTTPException(403, "The requested model does not match the agent lease")
+            body["model"] = row["model_name"]
+            engine = engine_for(self.container_spec(row["model_name"]))
+            if api == "responses" and not engine.responses_api:
+                raise HTTPException(501, {"code": "responses_not_supported", "message": "This backend serves /v1/chat/completions only; use the lease chat completions URL"})
+            if api == "chat/completions" and engine.single_completion:
+                if body.get("n") not in (None, 1):
+                    raise HTTPException(422, {"code": "n_not_supported", "message": "The model backend produces one completion per request"})
+                for tool in body.get("tools") or []:
+                    function = tool.get("function") if isinstance(tool, dict) else None
+                    if isinstance(function, dict) and function.get("strict") is True:
+                        raise HTTPException(422, {"code": "strict_tools_not_supported", "message": "The model backend cannot enforce strict function arguments"})
+            auto_output = api == "chat/completions" and "max_tokens" not in body and "max_completion_tokens" not in body
+            if auto_output:
+                body["max_tokens"] = getattr(self, "agent_output_limits", {}).get(lease_id) or default_output_tokens(self.config.get("default_inference_output_tokens", 8192), row["context_length"])
+            reasoning_level = body.pop("reasoning_level", None)
+            if reasoning_level is None:
+                reasoning_level = getattr(self, "agent_reasoning_levels", {}).get(lease_id)
+            if reasoning_level is not None:
+                engine.apply_reasoning(body, reasoning_level, api, output_limited=lease_id in getattr(self, "agent_output_limits", {}))
+            agent_temperature = getattr(self, "agent_temperatures", {}).get(lease_id)
+            if agent_temperature is not None:
+                body["temperature"] = agent_temperature
+            wait_deadline = time.monotonic() + float(self.config.get("inference_capacity_wait_seconds", 900))
+            counted = {}
+            owner_waiting = False
+            try:
+                while True:
+                    changed = self.capacity_changed
+                    try:
+                        reservation_id, input_tokens, output_tokens, reserved_tokens = await self.reserve_inference(lease_id, body, api, auto_output=auto_output and lease_id in getattr(self, "agent_output_limits", {}), counted=counted)
+                        break
+                    except HTTPException as exc:
+                        detail = exc.detail if isinstance(exc.detail, dict) else {}
+                        remaining = wait_deadline - time.monotonic()
+                        if exc.status_code != 409 or detail.get("limiting_factor") not in WAITABLE_LIMITS or remaining <= 0 or (request is not None and await request.is_disconnected()):
+                            raise
+                        if not owner_waiting and row["owner"] in self.config.get("interactive_owners", ["OpenCode owner"]) and detail.get("limiting_factor") == "measured_kv_capacity":
+                            owner_waiting = True
+                            self.owner_waiting = getattr(self, "owner_waiting", 0) + 1
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            await asyncio.wait_for(changed.wait(), timeout=min(5.0, remaining))
+            finally:
+                if owner_waiting:
+                    self.owner_waiting -= 1
+                    self.revise_budget()
+            call_id = reservation_id
+            self.calls[task] = {"lease_id": lease_id, "call_id": call_id, "reservation_id": reservation_id}
+        except BaseException:
+            self.calls.pop(task, None)
+            if reservation_id:
+                self.release_inference_reservation(reservation_id)
+            raise
+        endpoint = {}
+        upstream = None
+        try:
+            endpoint = await self.route(row["model_name"])
+            suffix = "/v1/responses" if api == "responses" else "/v1/chat/completions"
+            client_request = self.client.build_request("POST", endpoint["base_url"] + suffix, json=body, timeout=httpx.Timeout(1800, connect=5))
+            upstream = await self.send_until_client_disconnect_or_headers(lease_id, call_id, request, client_request)
+            if upstream.status_code >= 400:
+                content = await upstream.aread()
+                await upstream.aclose()
+                await self.close_client_disconnect_monitor(request)
+                self.calls.pop(task, None)
+                self.release_inference_reservation(reservation_id)
+                return JSONResponse(status_code=upstream.status_code, content=json.loads(content) if content.startswith(b"{") else {"error": content.decode("utf-8", "replace")[:1000]})
+
+            async def stream():
+                stream_task = asyncio.current_task()
+                call = self.calls.pop(task, None)
+                if call:
+                    self.calls[stream_task] = call
+                finished = False
+                try:
+                    if self.lease(lease_id)["state"] != "active":
+                        return
+                    async for chunk in self.stream_until_client_disconnect(lease_id, call_id, request, upstream):
+                        yield chunk
+                    finished = True
+                except (httpx.HTTPError, OSError):
+                    if body.get("stream"):
+                        error = {"error": {"code": "backend_interrupted", "message": "The model backend stopped during this stream"}}
+                        yield ("event: error\ndata: " + json.dumps(error, ensure_ascii=False) + "\n\n").encode("utf-8")
+                    else:
+                        raise
+                finally:
+                    try:
+                        await upstream.aclose()
+                    finally:
+                        state = getattr(request, "state", None) if request is not None else None
+                        disconnect_event = getattr(state, "codex_client_disconnect_event", None) if state is not None else None
+                        if not finished and disconnect_event is not None and disconnect_event.is_set():
+                            self.record_client_disconnect(lease_id, call_id, request, "upstream_body")
+                        await self.close_client_disconnect_monitor(request)
+                        self.calls.pop(stream_task, None)
+                        self.release_inference_reservation(reservation_id)
+
+            headers = {key: value for key, value in upstream.headers.items() if key.lower() in ("x-request-id", "x-ratelimit-limit", "x-ratelimit-remaining")}
+            return StreamingResponse(stream(), status_code=upstream.status_code, media_type=upstream.headers.get("content-type", "application/json"), headers=headers)
+        except BaseException:
+            if upstream is not None:
+                with contextlib.suppress(Exception):
+                    await upstream.aclose()
+            await self.close_client_disconnect_monitor(request)
+            self.calls.pop(task, None)
+            self.release_inference_reservation(reservation_id)
+            raise
+
+    def agent_job(self, agent_id):
+        row = self.db.execute("SELECT * FROM agent_jobs WHERE id=?", (agent_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Unknown GPU agent")
+        return dict(row)
+
+    def update_agent_job(self, agent_id, **fields):
+        fields["updated"] = time.time()
+        assignments = ",".join(f"{key}=?" for key in fields)
+        self.db.execute(f"UPDATE agent_jobs SET {assignments} WHERE id=?", (*fields.values(), agent_id))
+        row = self.agent_job(agent_id)
+        self.job_event(agent_id, row["state"], row.get("progress"))
+
+    def resolve_agent_model(self, model=None):
+        names = list(self.config.get("codex_model_names") or [])
+        model = self.canonical_model(model)
+        if model is None:
+            return next(iter(names), None)
+        if not isinstance(model, str) or model not in names:
+            raise HTTPException(422, {"code": "model_unavailable", "requested": {"model": model}, "available": {"models": names}, "limiting_factor": "model_configuration", "retryable": False, "alternatives": []})
+        return model
+
+    @property
+    def test_slots(self):
+        slots = self.__dict__.get("_test_slots")
+        if slots is None:
+            slots = self.__dict__["_test_slots"] = asyncio.Semaphore(max(1, int(self.config.get("agent_test_concurrency", 2))))
+        return slots
+
+    def dirty_worktrees(self, root):
+        active = {row["worktree_path"] for row in self.db.execute("SELECT worktree_path FROM agent_jobs WHERE worktree_path IS NOT NULL AND state IN ('queued','acquiring','starting','running','cancel_requested')").fetchall()}
+        found = []
+        for path in sorted(Path(root).glob("*")):
+            if not path.is_dir() or str(path) in active:
+                continue
+            try:
+                size = int(subprocess.run(["du", "-sb", str(path)], capture_output=True, text=True, timeout=30).stdout.split()[0])
+            except Exception:
+                size = 0
+            try:
+                modified = path.stat().st_mtime
+            except OSError:
+                continue
+            found.append({"path": str(path), "bytes": size, "modified": modified})
+        return sorted(found, key=lambda item: item["modified"])
+
+    def check_agent_storage(self, worktree_root, dirty=True):
+        floor = int(self.config.get("system_disk_min_free_bytes", 20 * 1073741824))
+        free_bytes = shutil.disk_usage(worktree_root).free
+        if free_bytes < floor:
+            raise self.capacity_error("insufficient_workspace_disk", {"minimum_bytes": floor}, {"free_bytes": free_bytes}, "worktree_storage", False, [])
+        max_count = int(self.config.get("agent_dirty_worktrees_max", 8))
+        max_bytes = int(self.config.get("agent_dirty_worktrees_max_bytes", 8 * 1073741824))
+        if dirty and (max_count or max_bytes):
+            kept = self.dirty_worktrees(worktree_root)
+            total = sum(item["bytes"] for item in kept)
+            if (max_count and len(kept) >= max_count) or (max_bytes and total >= max_bytes):
+                raise self.capacity_error("dirty_worktree_limit", {"kept": len(kept), "kept_bytes": total}, {"max_count": max_count, "max_bytes": max_bytes, "oldest": kept[:5]}, "worktree_storage", False, [])
+
+    async def start_agent(self, owner, task_prompt, workspace, context_length=None, files=None, test_command=None, idempotency_key=None, reasoning_level=None, context_mode=None, shared_lease_id=None, temperature=None, model=None, base_ref=None):
+        self._expire_photo_reservation()
+        self._expire_runtime_maintenance()
+        model_name = self.resolve_agent_model(model)
+        self._llm_wants(model_name)
+        if getattr(self, "draining", False):
+            raise self.capacity_error("service_draining", {"operation": "agent_start"}, {"service_state": "draining"}, "service_state", True, [{"action": "retry_after_drain"}])
+        if self.model_reservation_conflicts(model_name):
+            raise self.admission_error("agent_start", model_name)
+        if not model_name or model_name not in self.config.get("managed_models", []):
+            raise HTTPException(503, {"code": "model_unavailable", "requested": {"model": model_name}, "available": {}, "limiting_factor": "model_configuration", "retryable": False, "alternatives": []})
+        model = await self.model(model_name)
+        limits = self.backend_limits(model)
+        model_context_limit = limits.get("max-model-len")
+        if not model_context_limit:
+            raise HTTPException(503, {"code": "model_limit_unknown", "requested": {"model": model_name}, "available": {}, "limiting_factor": "max_model_len", "retryable": False, "alternatives": []})
+        if context_length is None and context_mode is None:
+            context_mode = "fixed"
+            context_length = min(int(model_context_limit), self.default_agent_context(model_name))
+        context_mode = context_mode or ("remaining" if context_length is None else "fixed")
+        if context_mode not in ("fixed", "remaining"):
+            raise HTTPException(422, "Single-agent context_mode must be fixed or remaining")
+        requested_context_length = context_length
+        context_length = int(model_context_limit if context_length is None else context_length)
+        if context_length < 2048 or context_length > model_context_limit:
+            raise self.capacity_error("context_limit_exceeded", {"context_tokens": context_length}, {"max_context_tokens": model_context_limit}, "max_model_len", False, [{"max_context_tokens": model_context_limit}])
+        reasoning_level = normalize_reasoning_level(reasoning_level, self.config.get("default_reasoning_level", "medium"))
+        temperature = normalize_temperature(temperature)
+        if test_command is not None and (not test_command.strip() or len(test_command) > 500 or "\n" in test_command or "\r" in test_command):
+            raise HTTPException(422, "test_command must be a single nonempty command of at most 500 characters")
+        root = Path(workspace).resolve()
+        allowed = [Path(value).resolve() for value in self.config.get("allowed_workspace_roots", [])]
+        if not root.is_dir() or not any(root == value or root.is_relative_to(value) for value in allowed):
+            raise HTTPException(422, "Workspace is outside the configured agent roots")
+        try:
+            git_root = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=8)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise HTTPException(422, "Agent workspace must be an available Git repository") from exc
+        if git_root.returncode != 0 or not git_root.stdout.strip():
+            raise HTTPException(422, "Agent workspace must be a Git repository")
+        repo_root = str(Path(git_root.stdout.strip()).resolve())
+        base_commit = None
+        if base_ref is not None:
+            if not str(base_ref).strip() or len(str(base_ref)) > 200 or str(base_ref).startswith("-"):
+                raise HTTPException(422, {"code": "invalid_base_ref"})
+            resolved = subprocess.run(["git", "-C", repo_root, "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}"], capture_output=True, text=True, timeout=8)
+            if resolved.returncode != 0 or not resolved.stdout.strip():
+                raise HTTPException(422, {"code": "invalid_base_ref", "message": f"{base_ref} is not a commit of {repo_root}"})
+            base_commit = resolved.stdout.strip()
+        selected_files = []
+        for value in files or []:
+            candidate = (root / value).resolve()
+            if not candidate.is_relative_to(Path(repo_root)):
+                raise HTTPException(422, f"Agent file must exist inside the Git repository: {value}")
+            relative = str(candidate.relative_to(Path(repo_root)))
+            if base_commit is not None:
+                present = subprocess.run(["git", "-C", repo_root, "cat-file", "-e", f"{base_commit}:{relative}"], capture_output=True, timeout=8).returncode == 0
+            else:
+                present = candidate.is_file()
+            if not present:
+                raise HTTPException(422, f"Agent file must exist inside the Git repository: {value}")
+            selected_files.append(relative)
+        if len(selected_files) > 20:
+            raise HTTPException(422, "At most 20 agent files may be supplied")
+        idempotency_key = str(idempotency_key or uuid.uuid4().hex).strip()
+        if not idempotency_key or len(idempotency_key) > 200:
+            raise HTTPException(422, "idempotency_key must contain 1 to 200 characters")
+        request_hash = hashlib.sha256(json.dumps({"owner": owner, "task": task_prompt.strip(), "workspace": repo_root, "context_length": requested_context_length, "context_mode": context_mode, "files": selected_files, "test_command": test_command.strip() if test_command else None, "reasoning_level": reasoning_level, "temperature": temperature, **({"model": model_name} if model_name != next(iter(self.config.get("codex_model_names") or []), None) else {}), **({"base": base_commit} if base_commit else {})}, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        worktree_root = Path(self.config.get("agent_worktree_root") or ROOT / "var" / "agents" / "worktrees")
+        worktree_root.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(self.check_agent_storage, worktree_root)
+        now = time.time()
+        async with self.lock:
+            self._expire_photo_reservation()
+            self._expire_runtime_maintenance()
+            self._llm_wants(model_name)
+            if getattr(self, "draining", False):
+                raise self.capacity_error("service_draining", {"operation": "agent_start"}, {"service_state": "draining"}, "service_state", True, [{"action": "retry_after_drain"}])
+            if self.model_reservation_conflicts(model_name):
+                raise self.admission_error("agent_start", model_name)
+            existing = self.db.execute("SELECT * FROM agent_jobs WHERE idempotency_key=?", (idempotency_key,)).fetchone()
+            if existing:
+                row = dict(existing)
+                if row.get("request_hash") != request_hash:
+                    raise HTTPException(409, {"code": "idempotency_key_reused", "requested": {"idempotency_key": idempotency_key}, "available": {"job_id": row["id"]}, "limiting_factor": "idempotency_key", "retryable": False, "alternatives": [{"action": "use_a_new_idempotency_key"}]})
+                return {"agent_id": row["id"], "job_id": row["id"], "state": self.public_job_state(row["state"]), "idempotency_key": idempotency_key, "deduplicated": True, "model": model_name, "context_length": row.get("context_length"), "context_mode": row.get("context_mode"), "model_context_limit": model_context_limit}
+            agent_id = uuid.uuid4().hex
+            self.db.execute("INSERT INTO agent_jobs(id,owner,workspace,state,created,updated,idempotency_key,request_hash,context_length,task_summary,context_mode) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (agent_id, owner, repo_root, "queued", now, now, idempotency_key, request_hash, context_length, task_prompt.strip()[:240], context_mode))
+            self.__dict__.setdefault("agent_models", {})[agent_id] = model_name
+        self.agent_tasks[agent_id] = asyncio.create_task(self.run_agent(agent_id, task_prompt.strip(), repo_root, model_name, context_length, selected_files, test_command.strip() if test_command else None, reasoning_level, context_mode, shared_lease_id, temperature, base_ref=base_commit))
+        self.job_event(agent_id, "queued", "accepted")
+        return {"agent_id": agent_id, "job_id": agent_id, "state": "queued", "idempotency_key": idempotency_key, "deduplicated": False, "report_path": str(self.agent_report_root() / f"{agent_id}.json"), "model": model_name, "context_length": requested_context_length, "context_mode": context_mode, "reasoning_level": reasoning_level, "temperature": temperature, "model_context_limit": model_context_limit, "workspace": repo_root, "task": task_prompt.strip()[:240], "constraints": {"max_context_tokens": model_context_limit, "max_input_files": 20, "uses_isolated_worktree": True}}
+
+    def model_label(self, model_name, full=False):
+        spec = ((self.config.get("container_runtime") or {}).get("models") or {}).get(model_name) or {}
+        if spec.get("display_name"):
+            return spec["display_name"]
+        if str(model_name).startswith("qwen"):
+            return "Qwen4-35B-A3B (local)" if full else "Qwen"
+        return f"{model_name} (local)" if full else str(model_name)
+
+    def default_agent_context(self, model_name, fallback=None):
+        configured = self.config.get("agent_default_context_tokens")
+        if configured:
+            share = int(configured)
+        else:
+            spec = self.container_spec(model_name)
+            share = int(spec.get("max_context_tokens") or 131072) // max(1, int(spec.get("max_concurrency") or 1))
+        return min(share, int(fallback)) if fallback else share
+
+    async def acquire_custom_group_leases(self, owner, model_name, lengths, max_context):
+        if any(not isinstance(value, int) or isinstance(value, bool) or value < 2048 or value > max_context for value in lengths):
+            raise HTTPException(422, "Each custom group context must be between 2048 and the model context limit")
+        parent = await self.acquire(LeaseRequest(owner=owner, kind="agent", model_name=model_name, requested_agents=1, context_mode="remaining", ttl_seconds=int(self.config.get("agent_lease_ttl_seconds", 900))))
+        parent_id = parent["lease_id"]
+        try:
+            row = self.lease(parent_id)
+            page = int(row["grant_page_tokens"] or 1)
+            committed = [((length + page - 1) // page) * page for length in lengths]
+            total = sum(committed)
+            if row["context_grant"] is not None and total > int(row["context_grant"]):
+                raise self.capacity_error("context_grant_unavailable", {"context_lengths": lengths, "page_rounded_tokens": total}, {"available_guaranteed_tokens": row["context_grant"], "page_tokens": page}, "guaranteed_kv_capacity", True, [{"action": "use_smaller_context_lengths"}])
+            child_ids = [uuid.uuid4().hex for _ in lengths]
+            now = time.time()
+            async with self.lock:
+                if self.lease(parent_id)["state"] != "active":
+                    raise HTTPException(409, "Group reservation expired before allocation")
+                if len(self.active_leases("agent")) - 1 + len(lengths) > self.max_agent_leases:
+                    raise self.capacity_error("agent_queue_full", {"agents": len(lengths)}, {"agent_limit": self.max_agent_leases}, "agent_queue", True, [{"action": "retry_after_capacity_is_available"}])
+                self.db.execute("BEGIN IMMEDIATE")
+                try:
+                    self.db.execute("UPDATE leases SET state='released',context_grant=0,context_length=0,updated=? WHERE id=?", (now, parent_id))
+                    for index, child_id in enumerate(child_ids):
+                        self.db.execute("INSERT INTO leases(id,owner,kind,model_name,requested_agents,context_length,expires,state,created,updated,context_mode,context_grant,grant_page_tokens) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", (child_id, f"{owner} group lane {index + 1}", "agent", model_name, 1, lengths[index], now + int(self.config.get("agent_lease_ttl_seconds", 900)), "active", now, now, "fixed", committed[index] if row["context_grant"] is not None else None, page))
+                    self.db.execute("COMMIT")
+                except BaseException:
+                    self.db.execute("ROLLBACK")
+                    raise
+                self.revise_budget()
+                self.event(parent_id, "LEASE_RELEASED", reason="custom_group_allocation")
+                for index, child_id in enumerate(child_ids):
+                    self.event(child_id, "LEASE_GRANTED", context_mode="fixed", context_grant=lengths[index], committed_context_tokens=committed[index], group_id=parent_id)
+            return parent_id, child_ids, lengths, total
+        except BaseException:
+            for child_id in locals().get("child_ids", []):
+                with contextlib.suppress(Exception):
+                    if self.lease(child_id)["state"] == "active":
+                        await self.release(child_id)
+            with contextlib.suppress(Exception):
+                if self.lease(parent_id)["state"] == "active":
+                    await self.release(parent_id)
+            raise
+
+    async def start_agents(self, owner, tasks, workspace=None, reasoning_level=None, context_lengths=None, temperature=None, model=None):
+        self._expire_photo_reservation()
+        self._expire_runtime_maintenance()
+        model_name = self.resolve_agent_model(model)
+        self._llm_wants(model_name)
+        if getattr(self, "draining", False):
+            raise self.capacity_error("service_draining", {"operation": "agents_start"}, {"service_state": "draining"}, "service_state", True, [{"action": "retry_after_drain"}])
+        if self.model_reservation_conflicts(model_name):
+            raise self.admission_error("agents_start", model_name)
+        if not model_name:
+            raise HTTPException(503, {"code": "model_unavailable"})
+        model = await self.model(model_name)
+        max_sequences = int(self.backend_limits(model).get("max-num-seqs", 1))
+        if not isinstance(tasks, list) or not 2 <= len(tasks) <= min(8, max_sequences):
+            raise HTTPException(422, {"code": "invalid_agent_group_size", "requested": len(tasks) if isinstance(tasks, list) else None, "available": {"max_agents": min(8, max_sequences)}})
+        if context_lengths is not None and (not isinstance(context_lengths, list) or len(context_lengths) != len(tasks)):
+            raise HTTPException(422, "context_lengths must contain one context length for each group agent")
+        if context_lengths is None:
+            lease = await self.acquire(LeaseRequest(owner=owner, kind="agent", model_name=model_name, requested_agents=len(tasks), context_mode="share_remaining", ttl_seconds=int(self.config.get("agent_lease_ttl_seconds", 900))))
+            group_id = lease["lease_id"]
+            lease_ids = [group_id] * len(tasks)
+            grants = [min(int(lease["context_grant_tokens"]), self.default_agent_context(model_name, int(lease["context_grant_tokens"])))] * len(tasks)
+            committed = int(lease["committed_context_tokens"])
+        else:
+            group_id, lease_ids, grants, committed = await self.acquire_custom_group_leases(owner, model_name, context_lengths, int(self.backend_limits(model)["max-model-len"]))
+        results = []
+        try:
+            for index, item in enumerate(tasks):
+                if not isinstance(item, dict) or not isinstance(item.get("task"), str) or not item["task"].strip():
+                    raise HTTPException(422, {"code": "invalid_agent_task", "index": index})
+                result = await self.start_agent(owner, item["task"], item.get("workspace") or workspace or "", grants[index], item.get("files"), item.get("test_command"), None, reasoning_level, "fixed", lease_ids[index], temperature=temperature, model=model_name if model is not None else None)
+                results.append(result)
+            if not hasattr(self, "shared_lease_tasks"):
+                self.shared_lease_tasks = {}
+            monitoring = [(group_id, [item["agent_id"] for item in results])] if context_lengths is None else [(lease_ids[index], [item["agent_id"]]) for index, item in enumerate(results)]
+            for held_id, task_ids in monitoring:
+                monitor = asyncio.create_task(self.release_shared_lease_after_agents(held_id, task_ids))
+                self.shared_lease_tasks[held_id] = monitor
+                monitor.add_done_callback(lambda finished, lease_key=held_id: self.shared_lease_tasks.pop(lease_key, None) if self.shared_lease_tasks.get(lease_key) is finished else None)
+            return {"group_id": group_id, "state": "running", "model": model_name, "context_mode": "share_remaining", "context_grant_tokens_per_agent": grants[0] if context_lengths is None else None, "context_grants_tokens": grants, "committed_context_tokens": committed, "agents": results}
+        except BaseException:
+            for item in results:
+                await self.cancel_agent(item["agent_id"])
+            for held_id in set(lease_ids):
+                with contextlib.suppress(Exception):
+                    await self.release(held_id)
+            raise
+
+    async def release_shared_lease_after_agents(self, lease_id, agent_ids):
+        try:
+            await asyncio.gather(*(self.agent_tasks[agent_id] for agent_id in agent_ids if agent_id in self.agent_tasks), return_exceptions=True)
+        finally:
+            with contextlib.suppress(Exception):
+                lease = self.lease(lease_id)
+                if lease["state"] in ("active", "starting"):
+                    await self.release(lease_id)
+            getattr(self, "agent_reasoning_levels", {}).pop(lease_id, None)
+            getattr(self, "agent_temperatures", {}).pop(lease_id, None)
+            getattr(self, "agent_output_limits", {}).pop(lease_id, None)
+
+    def public_job_state(self, state):
+        return {"queued": "waiting_capacity", "acquiring": "waiting_capacity", "starting": "running", "running": "running", "cancel_requested": "cancelling", "completed": "succeeded", "preempted": "interrupted"}.get(state, state)
+
+    def job_event(self, job_id, state, progress=None):
+        self.event(None, "AGENT_JOB_UPDATED", job_id=job_id, state=self.public_job_state(state), progress=progress)
+
+    async def capture_agent_stream(self, stream, error_tail, output_path=None):
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        while True:
+            chunk = await stream.read(65536)
+            text = decoder.decode(chunk, not chunk)
+            error_tail[0] = (error_tail[0] + text)[-4000:]
+            if isinstance(output_path, list):
+                output_path.append(text)
+            elif output_path is not None:
+                with output_path.open("a", encoding="utf-8") as output:
+                    output.write(text)
+            if not chunk:
+                return
+
+    def agent_unit_root(self):
+        return Path(self.config.get("agent_unit_root") or ROOT / "var" / "agents" / "units")
+
+    async def terminate_agent_process(self, process):
+        if not process or process.returncode is not None:
+            return
+        if isinstance(process, agent_units.UnitProcess):
+            if not getattr(self, "shutting_down", False):
+                await process.terminate()
+            return
+        try:
+            self.signal_process_group(process.pid, signal.SIGTERM)
+            await asyncio.wait_for(process.wait(), timeout=5)
+        except (OSError, asyncio.TimeoutError):
+            if not self.signal_process_group(process.pid, signal.SIGKILL):
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(process.wait(), timeout=5)
+
+    @staticmethod
+    def signal_process_group(pid, sig):
+        try:
+            group = os.getpgid(int(pid))
+            if group == os.getpgrp():
+                return False
+            os.killpg(group, sig)
+            return True
+        except (ProcessLookupError, PermissionError, OSError):
+            return False
+
+    async def run_agent_git_command(self, agent_id, args):
+        process = await asyncio.create_subprocess_exec("git", *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
+        self.agent_processes[agent_id] = process
+        timeout = float(self.config.get("agent_worktree_timeout_seconds", 1800))
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            await self.terminate_agent_process(process)
+            raise TimeoutError(f"Git worktree command timed out after {timeout:g} seconds; terminated checkout process tree") from exc
+        except asyncio.CancelledError:
+            await self.terminate_agent_process(process)
+            raise
+        finally:
+            if self.agent_processes.get(agent_id) is process:
+                self.agent_processes.pop(agent_id, None)
+        if process.returncode != 0:
+            message = (stderr or stdout).decode("utf-8", "replace")[-2000:]
+            raise RuntimeError(message or "Git worktree setup failed")
+
+    async def create_agent_worktree(self, agent_id, repo_root, worktree_path, branch, base="HEAD"):
+        sparse_paths = None
+        sparse_by_workspace = self.config.get("agent_worktree_sparse_paths_by_workspace") or {}
+        for workspace, paths in sparse_by_workspace.items():
+            if str(Path(workspace).resolve()) == str(Path(repo_root).resolve()):
+                if not isinstance(paths, list) or not paths or any(not isinstance(path, str) or not path.strip() or Path(path).is_absolute() or ".." in Path(path).parts for path in paths):
+                    raise RuntimeError("Configured sparse worktree paths must be nonempty relative paths")
+                sparse_paths = paths
+                break
+        add_args = ["-C", repo_root, "worktree", "add"]
+        if sparse_paths:
+            add_args.append("--no-checkout")
+        add_args.extend(["-b", branch, str(worktree_path), base])
+        await self.run_agent_git_command(agent_id, add_args)
+        if sparse_paths:
+            await self.run_agent_git_command(agent_id, ["-C", str(worktree_path), "sparse-checkout", "init", "--cone"])
+            await self.run_agent_git_command(agent_id, ["-C", str(worktree_path), "sparse-checkout", "set", "--cone", "--", *sparse_paths])
+            await self.run_agent_git_command(agent_id, ["-C", str(worktree_path), "checkout", "HEAD"])
+
+    def stop_orphan_agent_process(self, pid, agent_id):
+        if not pid or int(pid) <= 0:
+            return False
+        try:
+            command_line = Path(f"/proc/{int(pid)}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+            if agent_id not in command_line or not ("opencode" in command_line.lower() and "--title" in command_line or "codex-broker-check" in command_line):
+                return False
+            return self.signal_process_group(int(pid), signal.SIGKILL)
+        except (OSError, ValueError):
+            return False
+
+    async def run_agent(self, agent_id, task_prompt, repo_root, model_name, context_length, selected_files, test_command, reasoning_level, context_mode="fixed", shared_lease_id=None, temperature=None, adopt=None, base_ref=None):
+        lease_id = None
+        detached = False
+        process = None
+        worktree_path = None
+        branch = None
+        capture_tasks = []
+        error_tail = [""]
+        lease_ttl = int(self.config.get("agent_lease_ttl_seconds", 300))
+        queued_at = time.monotonic()
+        try:
+            use_units = adopt is not None or self.config.get("agent_runtime") == "systemd"
+            if adopt is None:
+                self.update_agent_job(agent_id, state="acquiring", progress="requesting GPU lease")
+                if shared_lease_id:
+                    lease = self.lease(shared_lease_id)
+                    if lease["state"] != "active" or lease["model_name"] != model_name:
+                        raise HTTPException(409, "Shared group lease is not active for this model")
+                else:
+                    while True:
+                        changed = self.capacity_changed
+                        head = self.db.execute("SELECT id FROM agent_jobs WHERE COALESCE(owner,'')!='Codex cloud' AND state IN ('queued','acquiring') AND lease_id IS NULL ORDER BY created,id LIMIT 1").fetchone()
+                        if head and head["id"] != agent_id:
+                            self.update_agent_job(agent_id, state="queued", progress="waiting for earlier agent")
+                            try:
+                                await asyncio.wait_for(changed.wait(), timeout=float(self.config.get("agent_queue_retry_seconds", 5)))
+                            except asyncio.TimeoutError:
+                                pass
+                            self.update_agent_job(agent_id, state="acquiring", progress="retrying GPU lease")
+                            continue
+                        try:
+                            lease = await self.acquire(LeaseRequest(owner=f"Codex agent {agent_id[:8]}", kind="agent", model_name=model_name, requested_agents=1, context_length=context_length if context_mode == "fixed" else None, context_mode=context_mode, ttl_seconds=lease_ttl))
+                            break
+                        except HTTPException as exc:
+                            detail = exc.detail if isinstance(exc.detail, dict) else {}
+                            retryable = retryable_acquisition_error(exc)
+                            queue_limit = float(self.config.get("agent_max_queue_wait_seconds", 21600))
+                            if not self.uses_docker() or not retryable or time.monotonic() - queued_at >= queue_limit:
+                                raise
+                            progress = detail.get("reason") or "waiting_for_broker_capacity"
+                            self.update_agent_job(agent_id, state="queued", progress=f"waiting for broker capacity: {progress}")
+                            try:
+                                await asyncio.wait_for(changed.wait(), timeout=min(float(self.config.get("agent_queue_retry_seconds", 5)), max(0.5, queue_limit - (time.monotonic() - queued_at))))
+                            except asyncio.TimeoutError:
+                                pass
+                            self.update_agent_job(agent_id, state="acquiring", progress="retrying GPU lease")
+                lease_id = shared_lease_id or lease["lease_id"]
+                context_length = int(context_length if shared_lease_id else (lease.get("context_grant_tokens") or lease.get("context_length") or context_length))
+                if context_mode == "remaining" and not shared_lease_id:
+                    context_length = min(context_length, self.default_agent_context(model_name, context_length))
+                self.update_agent_job(agent_id, context_length=context_length)
+                if not hasattr(self, "agent_reasoning_levels"):
+                    self.agent_reasoning_levels = {}
+                self.agent_reasoning_levels[lease_id] = reasoning_level
+                if temperature is not None:
+                    if not hasattr(self, "agent_temperatures"):
+                        self.agent_temperatures = {}
+                    self.agent_temperatures[lease_id] = temperature
+                self.agent_leases[agent_id] = lease_id
+                worktree_path = Path(self.config.get("agent_worktree_root") or ROOT / "var" / "agents" / "worktrees") / agent_id
+                worktree_path.parent.mkdir(parents=True, exist_ok=True)
+                branch = f"codex-agent-{agent_id}"
+                self.update_agent_job(agent_id, lease_id=lease_id, state="starting", progress="creating isolated git worktree", worktree_path=str(worktree_path), branch=branch)
+                await self.create_agent_worktree(agent_id, repo_root, worktree_path, branch, base_ref or "HEAD")
+                executable = self.config.get("opencode_executable") or shutil.which("opencode")
+                if not executable or not Path(executable).is_file():
+                    raise RuntimeError("OpenCode executable is unavailable")
+                output_path = []
+                output_limit = default_output_tokens(self.config.get("default_inference_output_tokens", 16384), context_length)
+                if not hasattr(self, "agent_output_limits"):
+                    self.agent_output_limits = {}
+                self.agent_output_limits[lease_id] = output_limit
+                base_url = f"{self.config['public_url'].rstrip('/')}/v1/leases/{lease_id}"
+                ask_mode = task_prompt.startswith("[ask] ")
+                task_text = task_prompt[6:].strip() if ask_mode else task_prompt
+                label = self.model_label(model_name)
+                global_config_path = Path.home() / ".config" / "opencode" / "opencode.json"
+                global_config = json.loads(global_config_path.read_text(encoding="utf-8-sig")) if global_config_path.exists() else {}
+                primary_web = web_server(global_config.get("mcp"), self.config.get("agent_web_mcp", "exa"), self.config.get("agent_web_tools", ["web_search_exa", "web_fetch_exa"]), self.config.get("agent_web_deny", ["agent_*"]))
+                fallback_web = web_server(global_config.get("mcp"), self.config.get("agent_web_fallback_mcp", "searxng"), self.config.get("agent_web_fallback_tools", ["searxng_web_search", "web_url_read"]), ())
+                web = [server for server in (primary_web, fallback_web) if server]
+                web_hint = f" For current information on the internet use the web tools ({', '.join(tool for server in web for tool in server['tools'])}); do not fetch search engines with curl." if web else ""
+                if primary_web and fallback_web:
+                    web_hint += f" Prefer {primary_web['tools'][0]}; when it fails or is rate-limited, use {fallback_web['tools'][0]}."
+                instructions = f"You are a local {label} coding subagent in an isolated Git worktree. Complete only the assigned task. Do not launch another agent or GPU process. Give a concise summary of changes and checks.{web_hint} Task: " + task_text
+                args = [executable, "run", "--standalone", "--format", "json", "--model", f"local-broker/{model_name}", "--agent", "broker-worker", "--title", agent_id]
+                for value in selected_files:
+                    args.extend(["--file", str(worktree_path / value)])
+                args.extend(["--", instructions])
+                agent_env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+                agent_env["XDG_CONFIG_HOME"] = str(clean_config_home(self.config.get("agent_config_home") or ROOT / "var" / "agents" / "config-home"))
+                agent_env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
+                agent_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(agent_config(base_url, model_name, context_length, output_limit, ask_mode, (), web=web, display_name=self.model_label(model_name, True)))
+                spec = {"lease_id": lease_id, "label": label, "worktree_path": str(worktree_path), "branch": branch, "model_name": model_name, "context_length": context_length, "reasoning_level": reasoning_level, "temperature": temperature, "output_limit": output_limit, "shared_lease_id": shared_lease_id, "test_command": test_command, "repo_root": repo_root, "started_at": time.time()}
+            else:
+                spec = adopt
+                lease_id = spec["lease_id"]
+                label = spec["label"]
+                worktree_path = Path(spec["worktree_path"])
+                branch = spec["branch"]
+                context_length = spec["context_length"]
+                shared_lease_id = spec.get("shared_lease_id")
+                test_command = spec.get("test_command")
+                self.agent_reasoning_levels = getattr(self, "agent_reasoning_levels", {})
+                self.agent_reasoning_levels[lease_id] = spec.get("reasoning_level")
+                if spec.get("temperature") is not None:
+                    self.__dict__.setdefault("agent_temperatures", {})[lease_id] = spec["temperature"]
+                self.__dict__.setdefault("agent_output_limits", {})[lease_id] = spec["output_limit"]
+                self.agent_leases[agent_id] = lease_id
+                self.update_agent_job(agent_id, progress=f"OpenCode {label} agent adopted after broker restart")
+            if use_units:
+                if adopt is None:
+                    process = await agent_units.launch_unit(agent_id, self.agent_unit_root(), args, str(worktree_path), agent_env, float(self.config.get("agent_max_runtime_seconds", 21600)))
+                    self.update_agent_job(agent_id, pid=process.pid, state="running", progress=f"OpenCode {label} agent running", unit=process.unit, spec=json.dumps(spec))
+                else:
+                    process = agent_units.attach_unit(agent_id, self.agent_unit_root())
+                self.agent_processes[agent_id] = process
+                detached = True
+                max_runtime = float(self.config.get("agent_max_runtime_seconds", 21600))
+                renew_interval = float(self.config.get("agent_renew_interval_seconds", 120))
+                last_renew = 0.0
+                while await process.poll() is None:
+                    if time.time() - float(spec["started_at"]) > max_runtime:
+                        raise TimeoutError("Agent runtime limit reached")
+                    if time.monotonic() - last_renew >= renew_interval:
+                        await self.renew(lease_id, lease_ttl)
+                        last_renew = time.monotonic()
+                    await asyncio.sleep(2)
+                return_code = process.returncode
+                out_text, err_text = process.output()
+                output_path = [out_text]
+                error_tail[0] = (out_text + err_text)[-4000:]
+                detached = False
+            else:
+                process = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, cwd=str(worktree_path), env=agent_env, start_new_session=True)
+                self.agent_processes[agent_id] = process
+                self.update_agent_job(agent_id, pid=process.pid, state="running", progress=f"OpenCode {label} agent running")
+                capture_tasks = [asyncio.create_task(self.capture_agent_stream(process.stdout, error_tail, output_path)), asyncio.create_task(self.capture_agent_stream(process.stderr, error_tail))]
+                waiter = asyncio.create_task(process.wait())
+                max_runtime = float(self.config.get("agent_max_runtime_seconds", 21600))
+                started = time.monotonic()
+                while not waiter.done():
+                    remaining = max_runtime - (time.monotonic() - started)
+                    if remaining <= 0:
+                        raise TimeoutError("Agent runtime limit reached")
+                    done, _ = await asyncio.wait({waiter}, timeout=min(float(self.config.get("agent_renew_interval_seconds", 120)), remaining))
+                    if done:
+                        break
+                    await self.renew(lease_id, lease_ttl)
+                return_code = await waiter
+                await asyncio.gather(*capture_tasks)
+            result, event_error = parse_events("".join(output_path))
+            row = self.lease(lease_id)
+            test_error = None
+            if return_code == 0 and result and not event_error and test_command and row["state"] == "active":
+                if self.test_slots.locked() and not shared_lease_id:
+                    with contextlib.suppress(Exception):
+                        await self.release(lease_id)
+                await self.test_slots.acquire()
+                try:
+                    check = await asyncio.create_subprocess_exec("bash", "-c", test_command, "codex-broker-check", agent_id, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, cwd=str(worktree_path), start_new_session=True)
+                except BaseException:
+                    self.test_slots.release()
+                    raise
+                process = check
+                self.agent_processes[agent_id] = check
+                try:
+                    self.update_agent_job(agent_id, pid=check.pid)
+                    check_stdout, check_stderr = await asyncio.wait_for(check.communicate(), timeout=300)
+                    output = (check_stdout + check_stderr).decode("utf-8", "replace")[-1500:]
+                    test_error = f"Final test failed (exit {check.returncode}): {output}" if check.returncode else None
+                    result += f"\n\nFinal test: {'passed' if check.returncode == 0 else 'failed'} — {test_command}"
+                except asyncio.TimeoutError:
+                    await self.terminate_agent_process(check)
+                    test_error = "Final test timed out after 300 seconds"
+                finally:
+                    self.test_slots.release()
+            if self.agent_job(agent_id)["state"] == "cancel_requested":
+                self.update_agent_job(agent_id, state="cancelled", progress="cancelled", result=result, error=None)
+            elif return_code == 0 and result and not test_error and not event_error:
+                self.update_agent_job(agent_id, state="completed", progress=f"OpenCode {label} agent finished", result=result, error=None)
+            elif row["state"] in ("evicting", "evicted"):
+                self.update_agent_job(agent_id, state="preempted", progress="owner preempted this agent", result="GPU lease was force-preempted by the owner. Stop this task and continue without the local GPU.\n\n" + result)
+            else:
+                reason = event_error or ("OpenCode produced no answer" if not result else error_tail[0] or f"OpenCode exit code {return_code}")
+                reason = test_error or reason
+                self.update_agent_job(agent_id, state="failed", progress=f"OpenCode {label} agent exited with an error", result=result, error=reason[:1000])
+        except asyncio.CancelledError:
+            if detached and getattr(self, "shutting_down", False):
+                raise
+            await self.terminate_agent_process(process)
+            row = self.lease(lease_id) if lease_id else None
+            state = "preempted" if row and row["state"] in ("evicting", "evicted") else "failed" if row and row["state"] in ("expiring", "expired") else "cancelled"
+            message = "GPU lease expired before this agent finished" if state == "failed" else state
+            self.update_agent_job(agent_id, state=state, progress=message, error=message if state == "failed" else None)
+            raise
+        except BaseException as exc:
+            await self.terminate_agent_process(process)
+            self.update_agent_job(agent_id, state="failed", progress="OpenCode agent failed", error=str(exc)[:10000])
+        finally:
+            if detached and getattr(self, "shutting_down", False):
+                self.agent_processes.pop(agent_id, None)
+                self.agent_tasks.pop(agent_id, None)
+            else:
+                for task in capture_tasks:
+                    if not task.done():
+                        task.cancel()
+                if capture_tasks:
+                    await asyncio.gather(*capture_tasks, return_exceptions=True)
+                self.agent_processes.pop(agent_id, None)
+                self.agent_leases.pop(agent_id, None)
+                if lease_id and not shared_lease_id:
+                    getattr(self, "agent_reasoning_levels", {}).pop(lease_id, None)
+                    getattr(self, "agent_temperatures", {}).pop(lease_id, None)
+                    getattr(self, "agent_output_limits", {}).pop(lease_id, None)
+                if lease_id and not shared_lease_id:
+                    with contextlib.suppress(Exception):
+                        row = self.lease(lease_id)
+                        if row["state"] in ("active", "starting"):
+                            await self.release(lease_id)
+                with contextlib.suppress(Exception):
+                    self.write_agent_report(agent_id, worktree_path, repo_root, branch, selected_files)
+                if worktree_path and worktree_path.is_dir() and branch:
+                    with contextlib.suppress(Exception):
+                        status = subprocess.run(["git", "-C", str(worktree_path), "status", "--porcelain"], capture_output=True, text=True, timeout=30)
+                        if status.returncode == 0 and not status.stdout.strip():
+                            removed = subprocess.run(["git", "-C", repo_root, "worktree", "remove", str(worktree_path)], capture_output=True, text=True, timeout=60)
+                            if removed.returncode == 0:
+                                subprocess.run(["git", "-C", repo_root, "branch", "-d", branch], capture_output=True, text=True, timeout=10)
+                                self.update_agent_job(agent_id, worktree_path=None, branch=None)
+                self.agent_tasks.pop(agent_id, None)
+
+    def cloud_settings(self):
+        cloud = self.config.get("cloud_agents")
+        if not cloud or not cloud.get("enabled", True):
+            raise HTTPException(503, "Cloud agents are not configured")
+        return cloud
+
+    def cloud_api_key(self, cloud):
+        try:
+            entries = json.loads(Path(cloud["credentials_file"]).read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, KeyError) as exc:
+            raise HTTPException(503, "Cloud agent credentials are unavailable") from exc
+        for entry in entries:
+            if entry.get("integrationID") == cloud["provider"] and entry.get("active") and (entry.get("value") or {}).get("key"):
+                return entry["value"]["key"]
+        raise HTTPException(503, "Cloud agent API key is unavailable")
+
+    async def start_cloud_agent(self, owner, task_prompt, workspace, files=None, test_command=None, idempotency_key=None, worktree=False):
+        cloud = self.cloud_settings()
+        self.cloud_api_key(cloud)
+        if test_command is not None and (not test_command.strip() or len(test_command) > 500 or "\n" in test_command or "\r" in test_command):
+            raise HTTPException(422, "test_command must be a single nonempty command of at most 500 characters")
+        root = Path(workspace).resolve()
+        allowed = [Path(value).resolve() for value in self.config.get("allowed_workspace_roots", [])]
+        if not root.is_dir() or not any(root == value or root.is_relative_to(value) for value in allowed):
+            raise HTTPException(422, "Workspace is outside the configured agent roots")
+        repo_root = str(root)
+        if worktree:
+            try:
+                git_root = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=8)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise HTTPException(422, "Agent workspace must be an available Git repository") from exc
+            if git_root.returncode != 0 or not git_root.stdout.strip():
+                raise HTTPException(422, "Worktree isolation requires the workspace to be a Git repository")
+            repo_root = str(Path(git_root.stdout.strip()).resolve())
+        files_root = Path(repo_root) if worktree else root
+        selected_files = []
+        for value in files or []:
+            candidate = (root / value).resolve()
+            if not candidate.is_file() or not candidate.is_relative_to(files_root):
+                raise HTTPException(422, f"Agent file must exist inside the workspace: {value}")
+            selected_files.append(str(candidate.relative_to(files_root)))
+        if len(selected_files) > 20:
+            raise HTTPException(422, "At most 20 agent files may be supplied")
+        idempotency_key = str(idempotency_key or uuid.uuid4().hex).strip()
+        if not idempotency_key or len(idempotency_key) > 200:
+            raise HTTPException(422, "idempotency_key must contain 1 to 200 characters")
+        request_hash = hashlib.sha256(json.dumps({"owner": owner, "backend": "cloud", "worktree": bool(worktree), "task": task_prompt.strip(), "workspace": repo_root, "files": selected_files, "test_command": test_command.strip() if test_command else None}, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        if worktree:
+            worktree_root = Path(self.config.get("agent_worktree_root") or ROOT / "var" / "agents" / "worktrees")
+            worktree_root.mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(self.check_agent_storage, worktree_root, False)
+        now = time.time()
+        async with self.lock:
+            existing = self.db.execute("SELECT * FROM agent_jobs WHERE idempotency_key=?", (idempotency_key,)).fetchone()
+            if existing:
+                row = dict(existing)
+                if row.get("request_hash") != request_hash:
+                    raise HTTPException(409, {"code": "idempotency_key_reused", "requested": {"idempotency_key": idempotency_key}, "available": {"job_id": row["id"]}, "limiting_factor": "idempotency_key", "retryable": False, "alternatives": [{"action": "use_a_new_idempotency_key"}]})
+                return {"agent_id": row["id"], "job_id": row["id"], "state": self.public_job_state(row["state"]), "idempotency_key": idempotency_key, "deduplicated": True, "backend": "cloud", "model": cloud["model"]}
+            agent_id = uuid.uuid4().hex
+            context = int(cloud.get("context_tokens", 1048576))
+            self.db.execute("INSERT INTO agent_jobs(id,owner,workspace,state,created,updated,idempotency_key,request_hash,context_length,task_summary,context_mode,progress) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (agent_id, owner, repo_root, "queued", now, now, idempotency_key, request_hash, context, "[cloud] " + task_prompt.strip()[:232], "fixed", "waiting for cloud slot"))
+        if not hasattr(self, "cloud_slots"):
+            self.cloud_slots = asyncio.Semaphore(int(cloud.get("max_parallel", 20)))
+        self.cloud_tasks[agent_id] = asyncio.create_task(self.run_cloud_agent(agent_id, task_prompt.strip(), repo_root, selected_files, test_command.strip() if test_command else None, bool(worktree)))
+        self.job_event(agent_id, "queued", "accepted")
+        return {"agent_id": agent_id, "job_id": agent_id, "state": "queued", "idempotency_key": idempotency_key, "deduplicated": False, "backend": "cloud", "model": cloud["model"], "workspace": repo_root, "task": task_prompt.strip()[:240], "constraints": {"max_input_files": 20, "uses_isolated_worktree": bool(worktree), "max_parallel": int(cloud.get("max_parallel", 20))}}
+
+    async def run_cloud_agent(self, agent_id, task_prompt, repo_root, selected_files, test_command, use_worktree):
+        process = None
+        worktree_path = None
+        branch = None
+        capture_tasks = []
+        error_tail = [""]
+        try:
+            cloud = self.cloud_settings()
+            async with self.cloud_slots:
+                self.update_agent_job(agent_id, state="starting", progress="cloud slot acquired")
+                api_key = self.cloud_api_key(cloud)
+                if use_worktree:
+                    worktree_path = Path(self.config.get("agent_worktree_root") or ROOT / "var" / "agents" / "worktrees") / agent_id
+                    worktree_path.parent.mkdir(parents=True, exist_ok=True)
+                    branch = f"cloud-agent-{agent_id}"
+                    self.update_agent_job(agent_id, state="starting", progress="creating isolated git worktree", worktree_path=str(worktree_path), branch=branch)
+                    await self.create_agent_worktree(agent_id, repo_root, worktree_path, branch)
+                    run_dir = worktree_path
+                else:
+                    self.update_agent_job(agent_id, state="starting", progress="starting OpenCode in the workspace")
+                    run_dir = Path(repo_root)
+                executable = self.config.get("opencode_executable") or shutil.which("opencode")
+                if not executable or not Path(executable).is_file():
+                    raise RuntimeError("OpenCode executable is unavailable")
+                output_path = []
+                ask_mode = task_prompt.startswith("[ask] ")
+                task_text = task_prompt[6:].strip() if ask_mode else task_prompt
+                instructions = f"You are a fast cloud coding subagent ({cloud['model']}) working in {'an isolated Git worktree' if use_worktree else 'the shared project directory; other agents may edit it at the same time, so touch only what your task needs'}. Complete only the assigned task. Do not launch another agent. Give a concise summary of changes and checks. Task: " + task_text
+                args = [executable, "run", "--standalone", "--format", "json", "--model", f"{cloud['provider']}/{cloud['model']}", "--agent", "cloud-worker", "--title", agent_id]
+                for value in selected_files:
+                    args.extend(["--file", str(run_dir / value)])
+                args.extend(["--", instructions])
+                agent_env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+                global_config_path = Path.home() / ".config" / "opencode" / "opencode.json"
+                global_config = json.loads(global_config_path.read_text(encoding="utf-8-sig")) if global_config_path.exists() else {}
+                agent_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(cloud_agent_config(cloud, api_key, ask_mode, mcp_servers(global_config.get("mcp"))))
+                process = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, cwd=str(run_dir), env=agent_env, start_new_session=True)
+                self.agent_processes[agent_id] = process
+                self.update_agent_job(agent_id, pid=process.pid, state="running", progress="OpenCode cloud agent running")
+                capture_tasks = [asyncio.create_task(self.capture_agent_stream(process.stdout, error_tail, output_path)), asyncio.create_task(self.capture_agent_stream(process.stderr, error_tail))]
+                waiter = asyncio.create_task(process.wait())
+                max_runtime = float(cloud.get("max_runtime_seconds", 3600))
+                done, _ = await asyncio.wait({waiter}, timeout=max_runtime)
+                if not done:
+                    raise TimeoutError("Agent runtime limit reached")
+                return_code = await waiter
+                await asyncio.gather(*capture_tasks)
+                result, event_error = parse_events("".join(output_path))
+                test_error = None
+                if return_code == 0 and result and not event_error and test_command:
+                    await self.test_slots.acquire()
+                    try:
+                        check = await asyncio.create_subprocess_exec("bash", "-c", test_command, "codex-broker-check", agent_id, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, cwd=str(run_dir), start_new_session=True)
+                    except BaseException:
+                        self.test_slots.release()
+                        raise
+                    process = check
+                    self.agent_processes[agent_id] = check
+                    self.update_agent_job(agent_id, pid=check.pid)
+                    try:
+                        check_stdout, check_stderr = await asyncio.wait_for(check.communicate(), timeout=300)
+                        output = (check_stdout + check_stderr).decode("utf-8", "replace")[-1500:]
+                        test_error = f"Final test failed (exit {check.returncode}): {output}" if check.returncode else None
+                        result += f"\n\nFinal test: {'passed' if check.returncode == 0 else 'failed'} — {test_command}"
+                    except asyncio.TimeoutError:
+                        await self.terminate_agent_process(check)
+                        test_error = "Final test timed out after 300 seconds"
+                    finally:
+                        self.test_slots.release()
+                if self.agent_job(agent_id)["state"] == "cancel_requested":
+                    self.update_agent_job(agent_id, state="cancelled", progress="cancelled", result=result, error=None)
+                elif return_code == 0 and result and not test_error and not event_error:
+                    self.update_agent_job(agent_id, state="completed", progress="OpenCode cloud agent finished", result=result, error=None)
+                else:
+                    reason = test_error or event_error or ("OpenCode produced no answer" if not result else error_tail[0] or f"OpenCode exit code {return_code}")
+                    self.update_agent_job(agent_id, state="failed", progress="OpenCode cloud agent exited with an error", result=result, error=reason[:1000])
+        except asyncio.CancelledError:
+            await self.terminate_agent_process(process)
+            self.update_agent_job(agent_id, state="cancelled", progress="cancelled")
+            raise
+        except BaseException as exc:
+            await self.terminate_agent_process(process)
+            self.update_agent_job(agent_id, state="failed", progress="OpenCode cloud agent failed", error=str(exc)[:10000])
+        finally:
+            for task in capture_tasks:
+                if not task.done():
+                    task.cancel()
+            if capture_tasks:
+                await asyncio.gather(*capture_tasks, return_exceptions=True)
+            self.agent_processes.pop(agent_id, None)
+            if worktree_path and worktree_path.is_dir() and branch:
+                with contextlib.suppress(Exception):
+                    status = subprocess.run(["git", "-C", str(worktree_path), "status", "--porcelain"], capture_output=True, text=True, timeout=30)
+                    if status.returncode == 0 and not status.stdout.strip():
+                        removed = subprocess.run(["git", "-C", repo_root, "worktree", "remove", str(worktree_path)], capture_output=True, text=True, timeout=60)
+                        if removed.returncode == 0:
+                            subprocess.run(["git", "-C", repo_root, "branch", "-d", branch], capture_output=True, text=True, timeout=10)
+                            self.update_agent_job(agent_id, worktree_path=None, branch=None)
+            self.cloud_tasks.pop(agent_id, None)
+
+    async def poll_agent(self, agent_id, wait_seconds=0, full_result=False):
+        if wait_seconds < 0 or wait_seconds > 30:
+            raise HTTPException(422, "wait_seconds must be between 0 and 30")
+        row = self.agent_job(agent_id)
+        terminal = ("completed", "failed", "cancelled", "preempted", "interrupted")
+        deadline = time.monotonic() + wait_seconds
+        while wait_seconds and row["state"] not in terminal and time.monotonic() < deadline:
+            await asyncio.sleep(min(1, deadline - time.monotonic()))
+            row = self.agent_job(agent_id)
+        limit = int(self.config.get("agent_poll_result_chars", 3000))
+        result_text = row["result"]
+        truncated = bool(result_text) and not full_result and len(result_text) > limit
+        if truncated:
+            result_text = result_text[-limit:]
+        return {"job_id": row["id"], "agent_id": row["id"], "state": self.public_job_state(row["state"]), "raw_state": row["state"], "progress": row["progress"], "result": result_text, "result_truncated": truncated, "diff": self.agent_diff(row), "tests": row["result"][row["result"].rindex("Final test:"):][:500] if row["result"] and "Final test:" in row["result"] else None, "report_path": str(self.agent_report_root() / f"{row['id']}.json"), "error": row["error"], "worktree_path": row["worktree_path"], "branch": row["branch"], "owner": row["owner"], "task": row.get("task_summary"), "context_length": row.get("context_length"), "created": row["created"], "updated": row["updated"]}
+
+    def agent_report_root(self):
+        return Path(self.config.get("agent_report_root") or ROOT / "var" / "agents" / "reports")
+
+    def write_agent_report(self, agent_id, worktree_path, repo_root, branch, allowed_files=None):
+        root = self.agent_report_root()
+        root.mkdir(parents=True, exist_ok=True)
+        row = self.agent_job(agent_id)
+        report = {"agent_id": agent_id, "state": self.public_job_state(row["state"]), "raw_state": row["state"], "error": row["error"], "progress": row["progress"], "branch": branch, "worktree_path": str(worktree_path) if worktree_path else None, "workspace": repo_root, "head": None, "commits": None, "diff_stat": None, "patch": None, "tests": None, "last_message": None, "finished": time.time()}
+        result = row.get("result") or ""
+        if "Final test:" in result:
+            report["tests"] = result[result.rindex("Final test:"):][:500]
+        report["last_message"] = result.split("\n\nFinal test:")[0][-2000:] or None
+        if worktree_path and Path(worktree_path).is_dir():
+            def git(*args, timeout=30):
+                done = subprocess.run(["git", "-C", str(worktree_path), *args], capture_output=True, text=True, timeout=timeout)
+                return done.stdout if done.returncode == 0 else None
+            with contextlib.suppress(Exception):
+                report["head"] = (git("rev-parse", "--short", "HEAD") or "").strip() or None
+                report["commits"] = (git("log", "-5", "--format=%h %s") or "").strip() or None
+                git("add", "-A", "-N")
+                report["diff_stat"] = (git("diff", "HEAD", "--stat") or "").strip()[-3000:] or None
+                patch = git("diff", "HEAD", "--binary", timeout=60)
+                if patch:
+                    patch_path = root / f"{agent_id}.patch"
+                    patch_path.write_text(patch)
+                    report["patch"] = str(patch_path)
+                    report["flags"] = report_flags.flags(patch, allowed_files)
+                    report["suspicious"] = bool(report["flags"])
+        events = self.agent_unit_root() / agent_id / "out"
+        with contextlib.suppress(OSError, ValueError):
+            if events.is_file():
+                report.update(run_facts(events.read_text(errors="replace")))
+        temporary = root / f"{agent_id}.json.tmp"
+        temporary.write_text(json.dumps(report, ensure_ascii=False, indent=1))
+        temporary.replace(root / f"{agent_id}.json")
+
+    def agent_diff(self, row):
+        worktree = row.get("worktree_path")
+        if not worktree or not Path(worktree).is_dir():
+            return None
+        try:
+            result = subprocess.run(["git", "-C", worktree, "diff", "--stat"], capture_output=True, text=True, timeout=10)
+            return result.stdout[-4000:] if result.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    async def wait_events(self, after_cursor=0, wait_seconds=20):
+        if after_cursor < 0 or wait_seconds < 0 or wait_seconds > 30:
+            raise HTTPException(422, "after_cursor must be nonnegative and wait_seconds must be between 0 and 30")
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            events = self.events_since(None, after_cursor)
+            if events or time.monotonic() >= deadline:
+                return {"events": events, "cursor": events[-1]["id"] if events else after_cursor}
+            await asyncio.sleep(min(0.2, deadline - time.monotonic()))
+
+    async def unload_model(self, force=False, timeout=300):
+        async with self.lock:
+            self._expire_photo_reservation()
+            self._expire_runtime_maintenance()
+            reservation = self._active_full_photo_reservation()
+            if reservation:
+                return {"state": "busy", "unloaded": False, "photo_gpu_reservation": reservation["id"]}
+            if self.draining:
+                return {"state": "busy", "unloaded": False, "drain_owner": self.drain_owner}
+            previous_state = self.model_state
+            self.draining = True
+            self.drain_owner = "unload"
+            self.model_state = "draining"
+        try:
+            if force:
+                rows = self.db.execute("SELECT id FROM agent_jobs WHERE COALESCE(owner,'')!='Codex cloud' AND state NOT IN ('completed','failed','cancelled','preempted','interrupted')").fetchall()
+                for row in rows:
+                    await self.cancel_agent(row["id"])
+                for task in list(batch_manager.tasks.values()):
+                    task.cancel()
+                if batch_manager.tasks:
+                    await asyncio.gather(*list(batch_manager.tasks.values()), return_exceptions=True)
+            deadline = time.monotonic() + max(0, timeout) if not force else time.monotonic()
+            while True:
+                rows = self.db.execute("SELECT id FROM agent_jobs WHERE COALESCE(owner,'')!='Codex cloud' AND state NOT IN ('completed','failed','cancelled','preempted','interrupted')").fetchall()
+                leases = self.active_leases()
+                if not rows and not leases and not self.calls and not batch_manager.tasks:
+                    break
+                if time.monotonic() >= deadline:
+                    return {"state": "busy", "unloaded": False, "active_jobs": [row["id"] for row in rows], "active_leases": [lease["id"] for lease in leases], "active_batches": list(batch_manager.tasks), "active_requests": len(self.calls)}
+                await asyncio.sleep(0.2)
+            if not self.configured_models() or not self.uses_docker():
+                self.model_state = "idle"
+                return {"state": "idle", "unloaded": True}
+            probe = getattr(self, "startup_probe_task", None)
+            if probe and not probe.done():
+                probe.cancel()
+                await asyncio.gather(probe, return_exceptions=True)
+            async with self.model_start_lock:
+                await self.unload_all_models()
+                self.model_state = "idle"
+            self.last_model_activity = time.monotonic()
+            self.revise_budget()
+            return {"state": "idle", "unloaded": True, "force": force}
+        finally:
+            async with self.lock:
+                if self.drain_owner == "unload":
+                    self.draining = False
+                    self.drain_owner = None
+                    if self.model_state == "draining":
+                        self.model_state = previous_state
+                    elif self.model_state == "unloading":
+                        self.model_state = "ready" if self.model_ready else "error"
+
+    async def cancel_agent(self, agent_id):
+        row = self.agent_job(agent_id)
+        if row["state"] in ("completed", "failed", "cancelled", "preempted", "interrupted"):
+            return {"agent_id": agent_id, "state": row["state"]}
+        self.update_agent_job(agent_id, state="cancel_requested", progress="cancelling")
+        lease_id = row["lease_id"]
+        if lease_id:
+            for request_task, call in list(self.calls.items()):
+                if call["lease_id"] == lease_id:
+                    request_task.cancel()
+        await self.terminate_agent_process(self.agent_processes.get(agent_id))
+        deadline = time.monotonic() + 20
+        while lease_id and any(call["lease_id"] == lease_id for call in self.calls.values()) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        task = self.agent_tasks.get(agent_id) or self.cloud_tasks.get(agent_id)
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        return {"agent_id": agent_id, "state": self.agent_job(agent_id)["state"]}
+
+
+if __name__ != "__main__":
+    os.environ.setdefault("GPU_BROKER_DB", "")
+broker = Broker(CONFIG)
+batch_manager = BatchManager(broker, LeaseRequest)
+job_queue = GpuQueue(broker, CONFIG)
+def hardware_facts():
+    try:
+        machine = broker.probe_machine()
+    except Exception:
+        machine = {"gpus": [{"index": gpu, "name": "GPU", "memory_mb": None} for gpu in broker.gpu_indices], "ram": {}}
+    name = broker.primary_model_name() or "the configured model"
+    spec = ((CONFIG.get("container_runtime") or {}).get("models") or {}).get(name) or {}
+    gpus = broker.model_gpus(name) if spec else list(broker.gpu_indices)
+    where = "all cards" if set(gpus) >= set(broker.gpu_indices) else "GPU " + ", ".join(map(str, gpus))
+    return {"machine": inventory.summary_text(machine), "model": name, "label": spec.get("display_name") or name, "backend": spec.get("backend") or "its engine",
+            "where": where, "seats": spec.get("max_concurrency") or "several", "context": spec.get("max_context_tokens") or "the model limit", "agent_window": broker.default_agent_context(name) if spec.get("max_context_tokens") else "a share of the pool"}
+
+
+HARDWARE = hardware_facts()
+MCP_INSTRUCTIONS = (
+    f"Local GPU broker of the owner's machine ({HARDWARE['machine']}). Clients should address the model by the stable alias `local` (GET /v1/models lists it with resolves_to, display_name, backend and context_length, the largest window one session can get); the broker maps it to whatever model runs on the cards, so a new engine or model needs no client changes. It serves {HARDWARE['model']} by default: {HARDWARE['label']} "
+    f"on {HARDWARE['backend']}, {HARDWARE['where']}, up to {HARDWARE['seats']} requests decoded at once. "
+    "Call gpu_status or read broker://live for speed and the usable context pool. All seats are shared; when all are busy, new requests wait in order (nothing is lost). Repeated prefixes"
+    " come from the prompt cache, so reuse the same system prompt and history across turns. Call gpu_status first; it shows "
+    "whether the model is loaded, starting or idle and, per card, which model occupies it and who reserved it (a cold start "
+    "takes minutes and requests wait for it). Use gpu_agent_start or gpu_agents_start for coding agents (OpenCode in a Git "
+    "worktree), gpu_batch_submit for independent prompts, cloud_agent_start only when the user asks for cloud agents. "
+    "Reasoning: reasoning_level off, low, medium or xhigh (high and max are aliases of xhigh; the default is medium). Off "
+    "disables thinking; low, medium and xhigh pass the model's own effort levels low, high and xhigh (medium is high) and the"
+    " broker does not cap thinking separately. On the OpenAI-compatible endpoint /v1/chat/completions send reasoning_effort (none, low, "
+    "medium, high, xhigh, max) or reasoning_level; chat_template_kwargs.enable_thinking is overridden by the broker. "
+    "Sampling: leave temperature unset; the engine then uses the model's recommended sampling (Qwen4: with thinking temperature 1.0, top_p 0.95, top_k 20; with reasoning_level off 0.7, top_p 0.8, presence_penalty 1.5). "
+    "gpu_agent_start, gpu_agents_start and each gpu_batch_submit item accept temperature from 0 to 2 only to override it (0 is greedy and makes reasoning loop until the output limit); for agents it overrides what OpenCode sends. Context is one shared pool per loaded model (measured at start; the broker "
+    f"hands out 95 percent); gpu_status context_grants shows what is free. Agents get a window of {HARDWARE['agent_window']} tokens by default, one seat's share of the pool (pass "
+    f"context_length up to {HARDWARE['context']} for more). A request whose prompt plus 4096 tokens of reply exceeds its window or the pool "
+    "gets HTTP 400 context_length_exceeded (OpenAI format), so OpenCode and other clients compact and retry; when only the "
+    "reply does not fit its window, max_tokens is lowered to the room left (at least 4096). When the pool or seats are busy, "
+    "the request waits for room (up to 15 minutes, then HTTP 409). n>1 and "
+    "strict tool schemas are rejected; /v1/responses is not served. Tools that "
+    "manage their own reservation (see the exceptions below) reserve GPU cards with gpu_reserve (some cards or all; disjoint "
+    "reservations may run at once): it unloads the models on those cards and is refused while work runs on them; while a card is reserved, requests for a model on it wait"
+    " or get a retryable 409, and a model on other cards keeps working. Renew with gpu_reservation_renew and give cards "
+    "back with gpu_release. Do not unload models, reserve cards for others or cancel jobs you did not start. "
+    "Settings per task type, task templates (prompt agent_task, forms F1-F5) and acceptance rules for local agents are in the resources broker://guidance/levels and broker://guidance/acceptance; measured speed, seats and pool in broker://live."
+)
+MCP_INSTRUCTIONS += (
+    " GPU job queue: any non-LLM GPU work (training, evaluation, video, image or 3D generation, your own model servers) goes "
+    "through the queue, not through gpu_reserve: submit a shell command with the gpuq CLI (it records the Claude session id and"
+    " directory itself) or gpu_queue_submit, and it runs in a systemd user unit with CUDA_VISIBLE_DEVICES set when its cards are"
+    " free. Classes: now (the owner said it is urgent; preempts background jobs), normal (the owner waits for the result; the "
+    "default), background (an idea worth running only when nothing else needs the cards; it starts after the LLM has been idle"
+    " for 10 minutes and is preempted, SIGTERM then SIGKILL after its grace, and requeued, when an LLM request or a now job "
+    "needs the cards; it must resume from GPUQ_CHECKPOINT_DIR). Cards used by a process outside the broker (over the foreign memory limits in gpu_queue settings) are not handed out."
+    " When the job ends the cards stay held for the same session for hold_seconds (180 by default) so a quick follow-up starts"
+    " at once; jobs of other sessions with an equal or higher class and any LLM request end the hold. To get the result back "
+    "into the session run `gpuq wait <id>` as a background command (wake resume or auto, which restart the session by itself, is "
+    "off by default and untested). Prefer the gpuq CLI to gpu_queue_submit: the tool cannot see the Claude session, so there "
+    "is no hold and no wake. All gpuq options go before `--`; pass a compound command or one using $GPUQ_* as one single-quoted "
+    "string. --max is a hard kill per attempt (default 1h; a bare number is seconds), so always set it. A now job preempts "
+    "background jobs and a normal job preempts background jobs too; a normal job never preempts another normal job. If the "
+    "queue is unreachable do not fall back to gpu_reserve: tell the owner. Commands that already take their own broker reservation (soul run.sh and bin/gpu.sh, PIL "
+    "probe_run.sh and canary_run.sh, assetgen, trellis_run.py, studio, NInfer and strata scripts) are run as before and not "
+    "wrapped in a queue job; the queue sees their reservation and waits. A job may write a short summary to GPUQ_RESULT_FILE. gpu_queue_status shows cards, running and queued jobs "
+    "with the reason each waits."
+)
+import guidance
+
+GUIDANCE_DIR = CONFIG_PATH if CONFIG_PATH.is_dir() else ROOT / "config"
+
+
+def current_guidance():
+    return guidance.load(GUIDANCE_DIR)
+
+
+mcp = FastMCP(
+    "Codex local AI agents",
+    instructions=MCP_INSTRUCTIONS,
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[
+            "127.0.0.1:*",
+            "localhost:*",
+            "[::1]:*",
+            *[f"{host}:*" for host in [*CONFIG.get("lan_hosts", []), *CONFIG.get("remote_hosts", [])]],
+        ],
+        allowed_origins=[
+            "http://127.0.0.1:*",
+            "http://localhost:*",
+            "http://[::1]:*",
+            *[f"http://{host}:*" for host in [*CONFIG.get("lan_hosts", []), *CONFIG.get("remote_hosts", [])]],
+        ],
+    ),
+)
+mcp.settings.streamable_http_path = "/"
+
+
+@mcp.resource("broker://guidance/levels")
+def guidance_levels() -> str:
+    """Task type to reasoning level, window and temperature for local agents."""
+    return guidance.levels_text(current_guidance())
+
+
+@mcp.resource("broker://guidance/acceptance")
+def guidance_acceptance() -> str:
+    """How to accept a local agent's work."""
+    return guidance.acceptance_text(current_guidance())
+
+
+@mcp.resource("broker://live")
+def live_numbers() -> str:
+    """Current model, seats, context pool and measured speed."""
+    spec = next(iter(((CONFIG.get("container_runtime") or {}).get("models") or {}).values()), {})
+    return guidance.live_text(broker.metrics.latest(), broker.metrics.summary(24), spec.get("served_model_id") or "unknown", spec.get("max_concurrency"), spec.get("kv_pool_tokens") or spec.get("max_context_tokens"))
+
+
+@mcp.prompt()
+def agent_task(form: str, task: str, files: str = "", test_command: str = "") -> str:
+    """Task text for a local agent in form F1 (full) or F5 (tests first)."""
+    try:
+        return guidance.render_task(current_guidance(), form, task, [item.strip() for item in files.split(",") if item.strip()], test_command or None)
+    except KeyError:
+        raise ValueError(f"unknown form {form!r}; available: {sorted((current_guidance().get('forms') or {}))}")
+
+
+@mcp.tool()
+async def gpu_metrics(hours: float = 24):
+    """Numbers from the broker sampler (every 5 s): latest values and a summary over the last hours (default 24): generation_tps (total tokens per second over busy slots), slots_busy, slot_context_tokens, prompt_cache_hit (share of prompt tokens served from the prompt cache), requests_active, reserved_tokens, agents_running, cache_restore_failures (prompt cache lost, whole prompt recomputed). Use it to compare engine settings before and after, not to poll."""
+    return {"latest": broker.metrics.latest(), "hours": hours, "summary": broker.metrics.summary(hours)}
+
+
+@mcp.tool()
+async def gpu_status():
+    """Show the broker state: the model (its name, engine and cards; backend, image, loaded or idle, max context, active and maximum concurrent sequences), all models with their cards, per-card state (cards: which model occupies each GPU and which reservation holds it), active GPU reservations, context grants, GPU memory, running and queued agents, and active inference requests. Call it before starting local agents; use the live numbers, not ones from documentation."""
+    status = await broker.status()
+    name = broker.primary_model_name()
+    model = next((item for item in status["models"] if item["name"] == name), None)
+    limits = broker.backend_limits(model) if model else {}
+    active = list(broker.inference_reservations.values())
+    reserved_tokens = sum(int(item["reserved_tokens"]) for item in active)
+    active_sequences = sum(int(item["choices"]) for item in active)
+    kv_capacity = None
+    kv_error = None
+    if model and model.get("ready_replicas"):
+        try:
+            kv_capacity = await broker.kv_capacity_tokens(model)
+        except HTTPException as exc:
+            kv_error = exc.detail
+    jobs = [dict(row) for row in broker.db.execute("SELECT id,owner,workspace,lease_id,state,progress,error,context_length,context_mode,task_summary,created,updated FROM agent_jobs WHERE state NOT IN ('completed','succeeded','failed','cancelled','preempted','interrupted') ORDER BY created").fetchall()]
+    capacity = status["capacity_estimate"][0] if status["capacity_estimate"] else None
+    model_state = status.get("model_state", "unknown")
+    if model and model.get("ready_replicas") and model_state == "idle":
+        model_state = "ready"
+    if model and not model.get("replicas") and model_state == "ready":
+        model_state = "idle"
+    agents = []
+    for row in jobs:
+        requests = [item for item in active if item["lease_id"] == row["lease_id"]]
+        agents.append({"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": broker.public_job_state(row["state"]), "context_tokens": row["context_length"], "context_mode": row["context_mode"], "updated": row["updated"], "workspace": row["workspace"], "progress": row["progress"], "error": row["error"], "cpu_state": "running" if row["state"] in ("starting", "running", "acquiring") else row["state"], "active_inference_requests": len(requests), "inference_state": "active" if requests else "idle"})
+    grants = broker.context_grant_snapshot(name, kv_capacity, int((getattr(broker, "backend_snapshots", {}).get(((model or {}).get("container") or {}).get("Id") or name, {}).get("capacity") or {}).get("kv_page_tokens") or 1)) if name else {}
+    return {
+        "service_state": "draining" if broker.draining else model_state,
+        "mcp": {"available": True, "path": "/mcp"},
+        "agent_runner": "opencode",
+        "docker": {"available": status["runtime"]["available"], "runtime": status["runtime"]["distribution"]},
+        "artifacts": status.get("artifacts", {}),
+        "model": {"name": name, "state": model_state, "loaded": bool(model and model.get("ready_replicas")), "backend": status["runtime"].get("backend"), "artifact": broker.container_spec(name)["image"] if name else None, "image": broker.container_spec(name)["image"] if name else None, "max_context_tokens": limits.get("max-model-len"), "active_sequences": active_sequences, "max_sequences": limits.get("max-num-seqs"), "kv_capacity_tokens": kv_capacity, "kv_reserved_tokens": grants.get("committed_grant_tokens", reserved_tokens), "kv_available_tokens": grants.get("available_guaranteed_tokens", max(0, kv_capacity - reserved_tokens) if kv_capacity is not None else None), "context_grants": grants, "kv_measurement": "measured" if kv_capacity is not None else "unknown", "kv_error": kv_error},
+        "available_models": [{"name": item["name"], "backend": item.get("backend"), "loaded": bool(item.get("ready_replicas")), "starting": bool(item.get("replicas")) and not item.get("ready_replicas"), "max_context_tokens": item.get("max_context_tokens"), "gpus": broker.model_gpus(item["name"]), "reserved_gpus": sorted(broker.model_reservation_conflicts(item["name"])), "note": "pick with the model parameter of agent and batch tools or the model field of /v1/chat/completions"} for item in status["models"]],
+        "cards": status.get("cards", broker.card_states(status["models"])),
+        "gpu_reservations": status.get("admission", {}).get("gpu_reservations", []),
+        "gpu": {"name": capacity.get("gpu") if capacity else None, "total_bytes": capacity.get("total_bytes") if capacity else None, "used_bytes": capacity.get("driver_used_bytes") if capacity else None, "external_bytes": capacity.get("external_process_bytes") if capacity else None, "external_reserve_bytes": capacity.get("external_reserve_bytes") if capacity else None, "target_llm_bytes": capacity.get("target_llm_budget_bytes") if capacity else None, "available_llm_bytes": capacity.get("available_llm_budget_bytes") if capacity else None, "measurement": capacity.get("measurement", "unknown") if capacity else "unknown", "sample_age_seconds": capacity.get("sample_age_seconds") if capacity else None, "external_observation_available": status["windows_gpu"].get("available", False), "revision": status["budget_revision"]},
+        "agents": agents,
+        "queue": [{"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": broker.public_job_state(row["state"]), "context_tokens": row["context_length"], "created": row["created"]} for row in jobs if row["state"] in ("queued", "acquiring")],
+        "inference": {"active_requests": len(active), "active_sequences": active_sequences, "reserved_tokens": reserved_tokens},
+        "external_pressure": status["external_growth_pressure"]["active"],
+        "budget_revision": status["budget_revision"],
+        "profile_change_required": status["requires_profile_change"],
+        "runtime_gpu_observation_error": status.get("runtime_gpu_observation_error"),
+    }
+
+
+@mcp.tool()
+async def gpu_agent_start(task: str, workspace: str, context_length: int | None = None, files: list[str] | None = None, test_command: str | None = None, idempotency_key: str | None = None, reasoning_level: str | None = None, context_mode: str | None = None, temperature: float | None = None, model: str | None = None):
+    """Start a local coding agent (OpenCode) in an isolated Git worktree. model defaults to the alias local (see gpu_status for its context limit). context_mode is fixed or remaining; omitted context_length gives the default window, one seat's share of the pool (gpu_status shows the pool). Set reasoning_level to off, low, medium, or xhigh; default is medium, high and max are aliases for xhigh. off disables thinking; low, medium and xhigh select the model's low, high and xhigh reasoning effort (the broker does not cap thinking length). temperature (0 to 2, default 1.0; with off the model's non-thinking 0.7) applies to every model call of the agent. All seats are shared: up to max_concurrency requests (gpu_status) decode at once, the rest wait, so independent agents can run in parallel. Prefix task with [ask] for a read-only answer. Use idempotency_key for safe retries; poll or cancel by job_id."""
+    if not task.strip() or len(task) > 30000:
+        raise HTTPException(422, "task must contain 1 to 30000 characters")
+    return await broker.start_agent("Codex", task, workspace, context_length, files, test_command, idempotency_key, reasoning_level, context_mode, temperature=temperature, model=model)
+
+
+@mcp.tool()
+async def cloud_agent_start(task: str, workspace: str, files: list[str] | None = None, test_command: str | None = None, idempotency_key: str | None = None, worktree: bool = False):
+    """Start a fast cloud coding agent (LithosAI DeepSeek V4.1 Flash Base, high reasoning, no local GPU, 1M context) and return its agent_id immediately. Only call this when the user explicitly asks for cloud or LithosAI agents. For several agents call it once per task; up to 20 run at once and the rest wait with state waiting_capacity. Poll each with gpu_agent_poll(agent_id, wait_seconds=20) until the state is succeeded, failed, cancelled, or interrupted; the final answer is in result. By default the agent edits workspace directly like a native subagent, so give parallel agents disjoint files. Set worktree=true for an isolated Git worktree and branch (workspace must be a Git repository); a worktree with changes is kept and its branch and diff are reported by poll. Prefix task with [ask] for a read-only agent. files lists up to 20 paths to attach, relative to workspace. test_command, one line of at most 500 characters, runs after the agent finishes and fails the job if it exits nonzero. idempotency_key makes retries safe. Write self-contained tasks: the agent sees only the task text and the workspace."""
+    if not task.strip() or len(task) > 30000:
+        raise HTTPException(422, "task must contain 1 to 30000 characters")
+    return await broker.start_cloud_agent("Codex cloud", task, workspace, files, test_command, idempotency_key, worktree)
+
+
+@mcp.tool()
+async def gpu_agents_start(tasks: list[dict], workspace: str | None = None, reasoning_level: str | None = None, context_lengths: list[int] | None = None, temperature: float | None = None, model: str | None = None):
+    """Start coding agents with atomic group context grants on one model (default: the alias local). Omit context_lengths for the default window (one seat's share of the pool) each, or provide one length per agent (2048 up to the model's context_length in gpu_status). Each task may set task, workspace, files, and test_command. reasoning_level (off, low, medium, xhigh; default medium) and temperature (0 to 2, default 1.0; 0.7 with off) apply to all of them. All seats are shared: up to max_concurrency decode at once, the rest wait their turn."""
+    return await broker.start_agents("Codex", tasks, workspace, reasoning_level, context_lengths, temperature, model)
+
+
+@mcp.tool()
+async def gpu_agent_poll(agent_id: str, wait_seconds: int = 20, full_result: bool = False):
+    """Poll a local or cloud coding agent for progress, diff summary, tests, and its current state. Final states: succeeded, failed, cancelled, interrupted. waiting_capacity means the agent is queued for a GPU or cloud slot. result is only the last 3000 characters unless full_result is true. When a local agent ends in any final state, the broker writes <agent_report_root>/<agent_id>.json (state, error, branch, head, recent commits, diff stat, last message, tests, patch path) and, if the worktree has uncommitted changes, <agent_id>.patch next to it; the json appears last, so waiting for that file (report_path in this result) replaces polling."""
+    return await broker.poll_agent(agent_id, wait_seconds, full_result)
+
+
+@mcp.tool()
+async def gpu_agent_cancel(agent_id: str):
+    """Cancel a coding agent, local or cloud, and release its resources. Cancel only agents you started."""
+    return await broker.cancel_agent(agent_id)
+
+
+@mcp.tool()
+async def gpu_job_get(job_id: str, wait_seconds: int = 0):
+    """Get a job's state, progress, worktree diff summary, test result, and errors."""
+    return await broker.poll_agent(job_id, wait_seconds)
+
+
+@mcp.tool()
+async def gpu_wait_events(after_cursor: int = 0, wait_seconds: int = 20):
+    """Wait for job and service events after a cursor; returns the next cursor."""
+    return await broker.wait_events(after_cursor, wait_seconds)
+
+
+@mcp.tool()
+async def gpu_model_unload(force: bool = False, wait_seconds: int = 300):
+    """Gracefully stop new admissions, finish active agent work, and unload the loaded model. Set force only to cancel broker-owned jobs."""
+    if wait_seconds < 0 or wait_seconds > 3600:
+        raise HTTPException(422, "wait_seconds must be between 0 and 3600")
+    return await broker.unload_model(force, wait_seconds)
+
+
+@mcp.tool()
+async def gpu_batch_submit(items: list[dict], idempotency_key: str | None = None):
+    """Submit up to 32 independent inference items without coding worktrees. Each item may set model (default: the alias local), max_tokens up to 32768, reasoning_level to off, low, medium, or xhigh (low, medium and xhigh select the model's low, high and xhigh effort; off disables thinking), and temperature from 0 to 2. The default output budget is default_inference_output_tokens from the broker config, with medium reasoning and temperature 1.0 by default (0.7 with off). All seats are shared: up to max_concurrency items decode at once."""
+    return await batch_manager.submit("Codex", items, idempotency_key)
+
+
+@mcp.tool()
+async def gpu_reserve(owner: str, gpus: list[int] | None = None, ttl_seconds: int = 900, reservation_id: str | None = None, vram_mb: int | None = None, shareable: bool = False, reservation_class: Literal["now", "normal", "background"] = "normal"):
+    """Reserve GPU cards for a tool that manages its own reservation (see the exceptions list in the instructions); ordinary GPU jobs go through gpu_queue_submit instead. gpus lists card indices (gpu_status shows them); omit it for all cards. Models on those cards are unloaded first; the call is refused with 409 gpu_admission_busy while agents, batches or requests run on a model using those cards, or another reservation holds one of them (the answer names the card and holder). Disjoint reservations may be active at once; a model on a free card keeps working. shareable with vram_mb (MiB needed on each card) lets the reservation share a card with other shareable tenants when the memory fits with a margin and the card is nearly idle (QUEUE.md, "Sharing a card"); the default is exclusive. ttl_seconds 15 to 21600; renew before it ends. Pass the same 32-hex reservation_id to retry safely. Returns reservation_id, state, gpus and expires_at. reservation_class: now waits up to two minutes for its cards and preempts lower classes; background holds cards only until someone with priority needs them: the refusal they get lists the holder under preempting, its renew then answers 409 reservation_preempted with release_by, and after that deadline (background_reservation_grace_seconds, default 120) the broker takes the cards back, so a background holder renews at least every grace/2 seconds and stops its GPU work as soon as renew says preempted."""
+    if not owner.strip() or len(owner) > 100:
+        raise HTTPException(422, "owner must contain 1 to 100 characters")
+    if not 15 <= int(ttl_seconds) <= 21600:
+        raise HTTPException(422, "ttl_seconds must be between 15 and 21600")
+    if reservation_id is not None and not re.fullmatch(r"[0-9a-f]{32}", reservation_id):
+        raise HTTPException(422, {"code": "invalid_reservation_id"})
+    if vram_mb is not None and not 1 <= int(vram_mb) <= 1048576:
+        raise HTTPException(422, {"code": "invalid_vram"})
+    share = {"vram_mb": int(vram_mb), "shareable": True} if shareable and vram_mb else ({"vram_mb": int(vram_mb)} if vram_mb else {})
+    if shareable and not vram_mb:
+        raise HTTPException(422, {"code": "invalid_vram", "message": "a shareable reservation must declare vram_mb"})
+    return await broker.reserve_photo_gpu(owner, int(ttl_seconds), reservation_id, gpus=gpus, reservation_class=reservation_class, **share)
+
+
+@mcp.tool()
+async def gpu_reservation_renew(reservation_id: str, ttl_seconds: int = 900):
+    """Extend an active GPU reservation by ttl_seconds (15 to 21600) from now."""
+    if not 15 <= int(ttl_seconds) <= 21600:
+        raise HTTPException(422, "ttl_seconds must be between 15 and 21600")
+    return await broker.renew_photo_gpu(reservation_id, int(ttl_seconds))
+
+
+@mcp.tool()
+async def gpu_release(reservation_id: str, gpus: list[int] | None = None, owner: str | None = None):
+    """Release a GPU reservation. With gpus, give back only those cards and keep the rest; when no card remains, or gpus is omitted, the whole reservation is released. Models on freed cards start again on demand. owner, when given, must match the reservation."""
+    return await broker.release_photo_gpu_cards(reservation_id, gpus, owner)
+
+
+@mcp.tool()
+async def gpu_batch_get(batch_id: str):
+    """Get partial results and individual errors for an inference batch."""
+    return batch_manager.snapshot(batch_id)
+
+
+@mcp.tool()
+async def gpu_batch_retry_failed(batch_id: str, item_ids: list[str] | None = None):
+    """Retry failed or interrupted batch items. Items truncated by their output budget are retried with twice the token budget, up to 32768."""
+    return await batch_manager.retry_failed(batch_id, item_ids)
+
+
+@mcp.tool()
+async def gpu_queue_submit(command: str, cwd: str, job_class: str = "normal", gpus: int = 1, gpu_ids: list[int] | None = None, max_runtime: str = "1h", name: str | None = None, project: str | None = None, session_id: str | None = None, note: str | None = None, preemptible: bool | None = None, grace_seconds: int | None = None, hold_seconds: int | None = None, wake: str = "none", after: str | None = None, env: dict | None = None, idempotency_key: str | None = None, vram: str | None = None, shareable: bool | None = None):
+    """Queue a non-LLM GPU job: a bash command run in cwd (a login shell) when its cards are free. job_class is now, normal or background (see the server instructions). gpus is how many cards (1 up to the number of broker cards); gpu_ids picks exact cards. max_runtime like 30m or 2h is a hard limit. session_id is the Claude session to resume with the result ($CLAUDE_CODE_SESSION_ID; the gpuq CLI fills it). env adds NAME=VALUE pairs; PATH is not inherited here, so give full paths or env.PATH. after makes it wait for another job to succeed. vram (like 3G) is the memory needed on each card; shareable=true with vram lets the job share a card with another shareable tenant when memory fits with a margin and the card is nearly idle; with neither vram nor shareable the broker applies the measured sharing profile of a known generator script (gpu_sharing.profiles), and shareable=false keeps the job exclusive. Returns the job with its id, log_path and result_path."""
+    spec = {"command": command, "cwd": cwd, "class": job_class, "max_runtime": max_runtime, "name": name, "project": project, "session_id": session_id, "note": note, "preemptible": preemptible, "grace": grace_seconds, "hold": hold_seconds, "wake": wake, "after": after, "env": env, "idempotency_key": idempotency_key, "vram": vram, "shareable": shareable}
+    if gpu_ids:
+        spec["gpu_ids"] = gpu_ids
+    else:
+        spec["gpus"] = gpus
+    return await job_queue.submit({key: value for key, value in spec.items() if value is not None})
+
+
+@mcp.tool()
+async def gpu_queue_status():
+    """Cards (free, used by a queue job, held for a follow-up, reserved by someone, or used outside the broker), running jobs, queued jobs in start order with the reason each waits, and the last jobs."""
+    return await job_queue.summary()
+
+
+@mcp.tool()
+async def gpu_queue_job(job_id: str, wait_seconds: int = 0, log_lines: int = 40):
+    """One queue job with result file and log tail; wait_seconds (up to 3600) blocks until it ends."""
+    if wait_seconds:
+        return await job_queue.wait(job_id, wait_seconds)
+    return job_queue.public(job_queue.require(job_id), log_lines=log_lines)
+
+
+@mcp.tool()
+async def gpu_queue_cancel(job_id: str):
+    """Cancel a queue job you submitted: a queued one is dropped, a running one gets SIGTERM and SIGKILL after its grace."""
+    return await job_queue.cancel(job_id)
+
+
+@mcp.tool()
+async def gpu_queue_update(job_id: str, job_class: str | None = None, priority: int | None = None, max_runtime: str | None = None, note: str | None = None, preemptible: bool | None = None):
+    """Change the class, priority (-100..100 inside a class), limit (queued jobs only), note or preemptibility of a queue job."""
+    return await job_queue.change(job_id, {"class": job_class, "priority": priority, "max_runtime": max_runtime, "note": note, "preemptible": preemptible})
+
+
+@asynccontextmanager
+async def lifespan(app):
+    await broker.start()
+    await batch_manager.recover()
+    await job_queue.start()
+    monitor_task = asyncio.create_task(broker.monitor_external())
+    metrics_task = asyncio.create_task(broker.monitor_metrics())
+    try:
+        async with mcp.session_manager.run():
+            yield
+    finally:
+        monitor_task.cancel()
+        metrics_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await monitor_task
+        with contextlib.suppress(asyncio.CancelledError):
+            await metrics_task
+        await job_queue.close()
+        await broker.close()
+
+
+app = FastAPI(title="Codex Local AI Agents", version="0.2.0", lifespan=lifespan)
+app.mount("/mcp", mcp.streamable_http_app())
+
+
+TAILSCALE_NETWORKS = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
+LAN_NETWORKS = ()
+LAN_OPEN_PATHS = frozenset()
+
+
+def apply_network_config(config):
+    global LAN_NETWORKS, LAN_OPEN_PATHS
+    LAN_NETWORKS = tuple(ipaddress.ip_network(net) for net in config.get("lan_networks", []))
+    LAN_OPEN_PATHS = frozenset(config.get("lan_open_paths", ["/healthz", "/v1/status", "/v1/models", "/v1/chat/completions"]))
+
+
+apply_network_config(CONFIG)
+
+
+def client_tier(host):
+    if host == "localhost":
+        return "local"
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    if address.is_loopback or any(address in network for network in TAILSCALE_NETWORKS):
+        return "local"
+    if any(address in network for network in LAN_NETWORKS):
+        return "lan"
+    return None
+
+
+def trusted_client(host):
+    return client_tier(host) is not None
+
+
+def lan_path_allowed(path):
+    return path in LAN_OPEN_PATHS
+
+
+class TrustedNetworkMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            client = scope.get("client")
+            tier = client_tier(client[0]) if client else "local"
+            if tier is None:
+                response = JSONResponse({"detail": "Loopback, Tailscale and configured LAN access only"}, status_code=403)
+                await response(scope, receive, send)
+                return
+            if tier == "lan" and not lan_path_allowed(scope.get("path", "")):
+                response = JSONResponse({"detail": "This endpoint can run commands and is open to loopback and Tailscale only; the home network may use /v1/chat/completions, /v1/models, /v1/status and /healthz"}, status_code=403)
+                await response(scope, receive, send)
+                return
+            state = scope.setdefault("state", {})
+            event = asyncio.Event()
+            state["codex_client_disconnect_event"] = event
+
+            async def receive_with_disconnect_event():
+                message = await receive()
+                if message.get("type") == "http.disconnect":
+                    event.set()
+                return message
+
+            await self.app(scope, receive_with_disconnect_event, send)
+            return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(TrustedNetworkMiddleware)
+
+
+@app.get("/healthz")
+async def health():
+    return {"status": "ok", "pid": os.getpid()}
+
+
+@app.get("/v1/status")
+async def status():
+    return await broker.status()
+
+
+@app.post("/v1/config/reload")
+async def config_reload():
+    try:
+        result = config_loader.reload_into(CONFIG, CONFIG_PATH)
+        job_queue.reload_rules(CONFIG)
+        if "agent_test_concurrency" in result["changed"]:
+            broker.__dict__.pop("_test_slots", None)
+    except config_loader.ConfigError as exc:
+        raise HTTPException(422, {"code": "invalid_config", "problems": exc.problems, "message": "The running configuration was not changed"}) from exc
+    apply_network_config(CONFIG)
+    broker.model_cache = {}
+    return result
+
+
+@app.get("/v1/metrics")
+async def metrics_summary(hours: float = 24):
+    return {"latest": broker.metrics.latest(), "hours": hours, "summary": broker.metrics.summary(hours)}
+
+
+@app.get("/v1/docs")
+async def docs_view():
+    data = current_guidance()
+    return {"markdown": guidance.markdown(data), "guidance": data}
+
+
+@app.get("/v1/resources")
+async def resources_view(requester: str | None = None):
+    if requester is not None and requester not in ("now", "normal", "background", "llm"):
+        raise HTTPException(422, {"code": "invalid_requester", "allowed": ["now", "normal", "background", "llm"]})
+    return job_queue.resources(requester)
+
+
+@app.get("/v1/machine")
+async def machine_view():
+    machine = await asyncio.to_thread(broker.probe_machine)
+    models = {name: broker.model_requirement_problems(name, machine) for name in broker.configured_models()}
+    return {"summary": inventory.summary_text(machine), "machine": machine, "managed_gpus": list(broker.gpu_indices), "models": {name: {"gpus": broker.model_gpus(name), "fits": not problems, "problems": problems} for name, problems in models.items()}}
+
+
+@app.post("/v1/runtime-maintenance")
+async def runtime_maintenance_acquire(spec: RuntimeMaintenanceRequest):
+    return await broker.acquire_runtime_maintenance(spec.owner, spec.maintenance_id, spec.ttl_seconds)
+
+
+@app.post("/v1/runtime-maintenance/{maintenance_id}/renew")
+async def runtime_maintenance_renew(maintenance_id: str, spec: RuntimeMaintenanceRenewal):
+    if not re.fullmatch(r"[0-9a-f]{32}", maintenance_id):
+        raise HTTPException(422, {"code": "invalid_runtime_maintenance_id"})
+    return await broker.renew_runtime_maintenance(maintenance_id, spec.ttl_seconds)
+
+
+@app.delete("/v1/runtime-maintenance/{maintenance_id}")
+async def runtime_maintenance_release(maintenance_id: str):
+    if not re.fullmatch(r"[0-9a-f]{32}", maintenance_id):
+        raise HTTPException(422, {"code": "invalid_runtime_maintenance_id"})
+    return await broker.release_runtime_maintenance(maintenance_id)
+
+
+@app.post("/v1/leases")
+async def acquire(spec: LeaseRequest):
+    try:
+        return await broker.acquire(spec)
+    except (DockerRuntimeError, OSError, TimeoutError) as exc:
+        print(f"Lease acquisition runtime failure: {type(exc).__name__}: {str(exc)[:1000]}", file=sys.stderr, flush=True)
+        broker.model_state = "idle"
+        raise HTTPException(503, {"code": "runtime_unavailable", "reason": "docker_control_unavailable", "requested": {"operation": "agent_start"}, "available": {"runtime": "temporarily_unavailable"}, "limiting_factor": "docker_control", "retryable": True, "alternatives": [{"action": "retry_after_runtime_recovers"}]}) from exc
+
+
+@app.post("/v1/lease-requests/{request_id}/cancel")
+async def cancel_lease_request(request_id: str, spec: LeaseRequest):
+    return await broker.cancel_lease_request(request_id, spec)
+
+
+@app.post("/v1/leases/{lease_id}/renew")
+async def renew(lease_id: str, spec: Renewal):
+    return await broker.renew(lease_id, spec.ttl_seconds)
+
+
+@app.delete("/v1/leases/{lease_id}")
+async def release(lease_id: str):
+    return await broker.release(lease_id)
+
+
+@app.get("/v1/leases/{lease_id}/events")
+async def lease_events(lease_id: str, after: int = 0):
+    broker.lease(lease_id)
+    return {"events": broker.events_since(lease_id, after)}
+
+
+@app.exception_handler(StarletteHTTPException)
+async def openai_error_handler(request, exc):
+    if isinstance(exc.detail, dict) and isinstance(exc.detail.get("error"), dict):
+        return JSONResponse(exc.detail, status_code=exc.status_code, headers=getattr(exc, "headers", None))
+    return await http_exception_handler(request, exc)
+
+
+@app.post("/v1/leases/{lease_id}/chat/completions")
+async def chat_completions(lease_id: str, body: dict, request: Request):
+    return await broker.proxy(lease_id, body, request)
+
+
+@app.get("/v1/models")
+async def local_models():
+    names = broker.config.get("codex_model_names", [])
+    entries = [{"id": alias, "object": "model", "created": 0, "owned_by": "local-broker", "resolves_to": target, **broker.model_public_info(target)} for alias, target in (broker.config.get("model_aliases") or {}).items() if target in names]
+    entries += [{"id": name, "object": "model", "created": 0, "owned_by": "local-broker", **broker.model_public_info(name)} for name in names]
+    return {"object": "list", "data": entries}
+
+
+@app.post("/v1/chat/completions")
+async def local_chat_completions(body: dict, request: Request):
+    model_name = broker.canonical_model(body.get("model"))
+    if isinstance(model_name, str):
+        body["model"] = model_name
+    effort = body.get("reasoning_level", body.get("reasoning_effort"))
+    if effort == "none":
+        effort = "off"
+    body["reasoning_level"] = normalize_reasoning_level(effort, (((broker.config.get("container_runtime") or {}).get("models") or {}).get(model_name) or {}).get("default_reasoning_level", broker.config.get("default_reasoning_level", "medium")))
+    owner = "OpenCode owner" if request is not None and request.headers.get("x-broker-seat", "").lower() == "owner" else "OpenAI-compatible client"
+    lease_request = LeaseRequest(owner=owner, kind="agent", model_name=model_name, context_mode="remaining", ttl_seconds=1800)
+    if not body.get("stream"):
+        lease = await broker.acquire_waiting(lease_request)
+        return await run_with_lease(lease["lease_id"], body, request)
+    task = asyncio.ensure_future(broker.acquire_waiting(lease_request))
+    await asyncio.wait({task}, timeout=2.0)
+    if task.done():
+        lease = task.result()
+        return await run_with_lease(lease["lease_id"], body, request)
+
+    def sse(payload):
+        return ("data: " + json.dumps(payload, ensure_ascii=False) + "\n\n").encode("utf-8")
+
+    def progress(text):
+        return (": " + text.strip().replace("\n", " ") + "\n\n").encode("utf-8")
+
+    def error_frame(exc):
+        detail = exc.detail
+        if isinstance(detail, dict) and isinstance(detail.get("error"), dict):
+            return sse({"error": detail["error"]})
+        message = detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False)
+        code = detail.get("code") or detail.get("reason") if isinstance(detail, dict) else None
+        return sse({"error": {"message": message, "type": "server_error" if exc.status_code >= 500 else "invalid_request_error", "code": str(code or exc.status_code)}})
+
+    async def loading_stream():
+        started = time.monotonic()
+        lease_id = None
+        try:
+            yield progress(f"[broker] Loading model {model_name} onto the GPUs. A cold start can take up to 5 minutes; the request is not lost.\n")
+            while not task.done():
+                await asyncio.wait({task}, timeout=10)
+                if not task.done():
+                    elapsed = int(time.monotonic() - started)
+                    yield progress(f"[broker] loading… {elapsed // 60}:{elapsed % 60:02d}, state: {broker.model_state}\n")
+            try:
+                lease_id = task.result()["lease_id"]
+                elapsed = int(time.monotonic() - started)
+                yield progress(f"[broker] model ready after {elapsed // 60}:{elapsed % 60:02d}, generating the answer.")
+                response = await broker.proxy(lease_id, body, request)
+            except HTTPException as exc:
+                yield error_frame(exc)
+                yield b"data: [DONE]\n\n"
+                return
+            if isinstance(response, StreamingResponse):
+                async for chunk in response.body_iterator:
+                    yield chunk
+            else:
+                raw = bytes(response.body)
+                try:
+                    payload = json.loads(raw)
+                except ValueError:
+                    payload = None
+                if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+                    yield sse({"error": payload["error"]})
+                else:
+                    yield sse({"error": {"message": raw.decode("utf-8", "replace")[:1000], "type": "server_error" if response.status_code >= 500 else "invalid_request_error", "code": str(response.status_code)}})
+                yield b"data: [DONE]\n\n"
+        finally:
+            if lease_id is not None:
+                await asyncio.shield(broker.release(lease_id))
+            elif task.done():
+                if not task.cancelled() and task.exception() is None:
+                    await asyncio.shield(broker.release(task.result()["lease_id"]))
+            else:
+                task.add_done_callback(lambda finished: finished.cancelled() or finished.exception() or asyncio.ensure_future(broker.release(finished.result()["lease_id"])))
+
+    return StreamingResponse(loading_stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+async def run_with_lease(lease_id, body, request):
+    try:
+        response = await broker.proxy(lease_id, body, request)
+        if isinstance(response, StreamingResponse):
+            upstream_iterator = response.body_iterator
+
+            async def stream():
+                try:
+                    async for chunk in upstream_iterator:
+                        yield chunk
+                finally:
+                    await asyncio.shield(broker.release(lease_id))
+
+            response.body_iterator = stream()
+            return response
+        await broker.release(lease_id)
+        return response
+    except BaseException:
+        await asyncio.shield(broker.release(lease_id))
+        raise
+
+
+@app.post("/v1/batches")
+async def batch_submit(body: dict):
+    items = body.get("items")
+    if not isinstance(items, list):
+        raise HTTPException(422, {"code": "invalid_batch_items"})
+    return await batch_manager.submit("HTTP", items, body.get("idempotency_key"))
+
+
+@app.get("/v1/batches/{batch_id}")
+async def batch_get(batch_id: str):
+    return batch_manager.snapshot(batch_id)
+
+
+@app.post("/v1/batches/{batch_id}/retry")
+async def batch_retry(batch_id: str, body: dict):
+    item_ids = body.get("item_ids")
+    if item_ids is not None and (not isinstance(item_ids, list) or any(not isinstance(item_id, str) for item_id in item_ids)):
+        raise HTTPException(422, {"code": "invalid_batch_item_ids"})
+    return await batch_manager.retry_failed(batch_id, item_ids)
+
+
+@app.post("/v1/queue/jobs")
+async def queue_submit(body: dict):
+    return await job_queue.submit(body)
+
+
+@app.get("/v1/queue")
+async def queue_summary():
+    return await job_queue.summary()
+
+
+@app.get("/v1/queue/jobs")
+async def queue_list(state: str = "active", limit: int = 50, project: str | None = None, session_id: str | None = None):
+    return job_queue.list_jobs(state, max(1, min(limit, 500)), project, session_id)
+
+
+@app.get("/v1/queue/jobs/{job_id}")
+async def queue_job(job_id: str, wait_seconds: int = 0, log_lines: int = 0):
+    if wait_seconds:
+        return await job_queue.wait(job_id, wait_seconds)
+    return job_queue.public(job_queue.require(job_id), log_lines=max(0, min(log_lines, 2000)))
+
+
+@app.post("/v1/queue/jobs/{job_id}")
+async def queue_change(job_id: str, body: dict):
+    return await job_queue.change(job_id, body)
+
+
+@app.post("/v1/queue/jobs/{job_id}/cancel")
+async def queue_cancel(job_id: str):
+    return await job_queue.cancel(job_id)
+
+
+@app.post("/v1/queue/holds/release")
+async def queue_release_hold(body: dict):
+    session_id = body.get("session_id")
+    if not session_id:
+        raise HTTPException(422, {"code": "session_id_required"})
+    return await job_queue.release_session_hold(session_id)
+
+
+@app.get("/v1/queue/events")
+async def queue_events(after: int = 0, job_id: str | None = None):
+    return job_queue.events_since(after, job_id)
+
+
+@app.get("/v1/events")
+async def events(after_cursor: int = 0, wait_seconds: int = 20):
+    return await broker.wait_events(after_cursor, wait_seconds)
+
+
+@app.get("/v1/agent-jobs/{job_id}")
+async def agent_job(job_id: str, wait_seconds: int = 0, full_result: bool = False):
+    return await broker.poll_agent(job_id, wait_seconds, full_result)
+
+
+class AgentStartRequest(BaseModel):
+    task: str = Field(min_length=1, max_length=30000)
+    workspace: str
+    context_length: int | None = None
+    files: list[str] | None = None
+    test_command: str | None = None
+    idempotency_key: str | None = None
+    reasoning_level: str | None = None
+    context_mode: str | None = None
+    temperature: float | None = None
+    model: str | None = None
+    owner: str = Field(default="Codex", min_length=1, max_length=100)
+    base_ref: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+@app.post("/v1/agent-jobs")
+async def agent_job_start(spec: AgentStartRequest):
+    if not spec.task.strip():
+        raise HTTPException(422, "task must contain 1 to 30000 characters")
+    return await broker.start_agent(spec.owner, spec.task, spec.workspace, spec.context_length, spec.files, spec.test_command, spec.idempotency_key, spec.reasoning_level, spec.context_mode, temperature=spec.temperature, model=spec.model, base_ref=spec.base_ref)
+
+
+@app.post("/v1/agent-jobs/{job_id}/cancel")
+async def agent_job_cancel(job_id: str):
+    return await broker.cancel_agent(job_id)
+
+
+@app.post("/v1/model/unload")
+async def model_unload(body: dict):
+    wait_seconds = int(body.get("wait_seconds", 300))
+    if wait_seconds < 0 or wait_seconds > 3600:
+        raise HTTPException(422, "wait_seconds must be between 0 and 3600")
+    return await broker.unload_model(bool(body.get("force", False)), wait_seconds)
+
+
+@app.post("/v1/photo-gpu-reservations")
+@app.post("/v1/gpu-reservations")
+async def photo_gpu_reservation(spec: PhotoReservationRequest, request: Request):
+    reservation = None
+    try:
+        if await request.is_disconnected():
+            raise HTTPException(499, {"code": "photo_gpu_request_disconnected"})
+        reservation = await broker.reserve_photo_gpu(spec.owner, spec.ttl_seconds, spec.reservation_id,
+                                                     spec.min_available_ram_gb, spec.ram_wait_seconds, gpus=spec.gpus,
+                                                     vram_mb=spec.vram_mb, shareable=spec.shareable, reservation_class=spec.reservation_class)
+        if await request.is_disconnected():
+            raise HTTPException(499, {"code": "photo_gpu_request_disconnected"})
+        broker.event(None, "GPU_RESERVATION", reservation_id=reservation["reservation_id"], owner=spec.owner, state="active", gpus=reservation.get("gpus"))
+        return reservation
+    except BaseException:
+        if reservation is not None:
+            await asyncio.shield(broker.release_photo_gpu(reservation["reservation_id"], failed=True))
+        raise
+
+
+def parse_gpu_query(value):
+    if value is None:
+        return None
+    try:
+        return [int(item) for item in value.split(",") if item.strip()]
+    except ValueError as exc:
+        raise HTTPException(422, {"code": "invalid_gpus", "requested": {"gpus": value}}) from exc
+
+
+@app.get("/v1/photo-gpu-reservations/current")
+@app.get("/v1/gpu-reservations/current")
+async def photo_gpu_reservation_current(gpus: str | None = None):
+    return broker.current_gpu_reservations(parse_gpu_query(gpus))
+
+
+@app.post("/v1/photo-gpu-reservations/{reservation_id}/renew")
+@app.post("/v1/gpu-reservations/{reservation_id}/renew")
+async def photo_gpu_reservation_renew(reservation_id: str, spec: Renewal):
+    return await broker.renew_photo_gpu(reservation_id, spec.ttl_seconds)
+
+
+@app.post("/v1/photo-gpu-reservations/{reservation_id}/release")
+@app.post("/v1/gpu-reservations/{reservation_id}/release")
+async def photo_gpu_reservation_partial_release(reservation_id: str, spec: PhotoReservationPartialRelease | None = None):
+    spec = spec or PhotoReservationPartialRelease()
+    result = await broker.release_photo_gpu_cards(reservation_id, spec.gpus, spec.owner)
+    broker.event(None, "GPU_RESERVATION", reservation_id=reservation_id, state="released", gpus=spec.gpus)
+    return result
+
+
+@app.delete("/v1/photo-gpu-reservations/{reservation_id}")
+@app.delete("/v1/gpu-reservations/{reservation_id}")
+async def photo_gpu_reservation_release(reservation_id: str, spec: PhotoReservationReleaseRequest | None = None):
+    result = await broker.release_photo_gpu(reservation_id, owner=spec.owner if spec is not None else None)
+    broker.event(None, "GPU_RESERVATION", reservation_id=reservation_id, state="released")
+    return result
+
+
+@app.api_route("/v1/leases/{lease_id}/comfyui/{path:path}", methods=["GET", "POST", "DELETE"], include_in_schema=False)
+async def unsupported_video_proxy(lease_id: str, path: str):
+    raise HTTPException(501, {"code": "unsupported_operation", "operation": "video", "message": "This broker serves coding agents only."})
+
+
+@app.api_route("/v1/video-queue/{owner}", methods=["GET", "POST", "DELETE"], include_in_schema=False)
+async def unsupported_video_queue(owner: str):
+    raise HTTPException(501, {"code": "unsupported_operation", "operation": "video_queue", "message": "This broker serves coding agents only."})
+
+
+@app.get("/v1/agents/{lease_id}/models")
+async def agent_models(lease_id: str):
+    row = broker.lease(lease_id)
+    if row["kind"] != "agent" or row["state"] != "active":
+        raise HTTPException(409, "GPU lease is not active for inference")
+    return {"object": "list", "data": [{"id": row["model_name"], "object": "model", "created": 0, "owned_by": "local-broker"}]}
+
+
+@app.post("/v1/agents/{lease_id}/responses")
+async def agent_responses(lease_id: str, body: dict, request: Request):
+    return await broker.proxy(lease_id, body, request, "responses")
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host=CONFIG.get("host", "127.0.0.1"), port=int(CONFIG.get("port", 8096)), access_log=False, log_level="error", timeout_graceful_shutdown=30)

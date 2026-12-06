@@ -1,0 +1,57 @@
+host = "0.0.0.0"
+port = 8096
+lan_networks = []
+lan_hosts = []
+public_url = "http://127.0.0.1:8096"
+runtime_backend = "docker"
+interactive_owners = []
+state_dir = "var"
+models_root = "../models"
+lan_open_paths = ["/healthz", "/v1/status", "/v1/models", "/v1/chat/completions"]
+model_start_timeout_seconds = 1200
+max_agent_leases = 64
+external_process_memory_mb = 64
+external_engine_utilization_percent = 5
+external_reserve_fraction = 0.3
+allowed_workspace_roots = ["~"]
+agent_lease_ttl_seconds = 900
+agent_renew_interval_seconds = 120
+agent_max_runtime_seconds = 21600
+agent_max_queue_wait_seconds = 21600
+agent_queue_retry_seconds = 5
+default_inference_output_tokens = 32768
+default_reasoning_level = "medium"
+container_stop_timeout_seconds = 60
+gpu_release_timeout_seconds = 45
+gpu_release_tolerance_bytes = 536870912
+external_high_pressure_fraction = 0.5
+external_monitor_interval_seconds = 1
+external_attribution_interval_seconds = 5
+model_idle_unload_seconds = 3600
+docker_command_timeout_seconds = 300
+agent_worktree_timeout_seconds = 900
+gpu_indices = "auto"
+agent_runtime = "systemd"
+system_disk_min_free_bytes = 21474836480
+agent_test_concurrency = 2
+agent_dirty_worktrees_max = 8
+agent_dirty_worktrees_max_bytes = 8589934592
+
+[agent_worktree_sparse_paths_by_workspace]
+
+[cloud_agents]
+enabled = false
+
+[gpu_sharing]
+use_measured_peak = true
+
+[gpu_sharing.profiles]
+
+[container_runtime]
+executable = "/usr/bin/docker"
+managed_label = "io.codex.gpu-broker.managed"
+distribution = "native"
+
+[resources.yield.now]
+normal = "preempt"
+background = "preempt"

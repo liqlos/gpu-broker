@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import uuid
+import urllib.request
+
+BROKER = os.environ.get("GPUQ_BROKER", "http://127.0.0.1:8096")
+FINAL = ("succeeded", "failed", "timed_out", "cancelled")
+EXIT = {"succeeded": 0, "failed": 1, "timed_out": 2, "cancelled": 3}
+PASS_ENV = ("PATH", "VIRTUAL_ENV", "PYTHONPATH", "HF_HOME", "HF_HUB_CACHE", "TRANSFORMERS_CACHE", "TORCH_HOME", "CONDA_PREFIX", "LD_LIBRARY_PATH")
+
+
+class Unreachable(Exception):
+    pass
+
+
+def call(method, path, body=None, timeout=60, soft=False):
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(BROKER + path, data=data, method=method, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read() or b"null")
+    except urllib.error.HTTPError as exc:
+        if soft and exc.code >= 500:
+            raise Unreachable(f"HTTP {exc.code}")
+        raw = exc.read().decode("utf-8", "replace")
+        try:
+            detail = json.loads(raw).get("detail", raw)
+        except ValueError:
+            detail = raw
+        if exc.code == 404:
+            print("gpuq: not found (unknown job id?)", file=sys.stderr)
+            sys.exit(5)
+        print(f"gpuq: broker said HTTP {exc.code}: {json.dumps(detail, ensure_ascii=False) if not isinstance(detail, str) else detail}", file=sys.stderr)
+        sys.exit(5)
+    except (urllib.error.URLError, ConnectionError, TimeoutError) as exc:
+        if soft:
+            raise Unreachable(str(getattr(exc, "reason", exc)))
+        print(f"gpuq: broker at {BROKER} is not reachable: {getattr(exc, 'reason', exc)}", file=sys.stderr)
+        sys.exit(5)
+
+
+def stamp(value):
+    return time.strftime("%H:%M:%S", time.localtime(value)) if value else "-"
+
+
+def span(seconds):
+    if seconds is None:
+        return "-"
+    seconds = int(seconds)
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours}h{minutes:02d}m" if hours else f"{minutes}m{secs:02d}s"
+
+
+def project_name(cwd):
+    try:
+        top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        top = ""
+    return os.path.basename(top or cwd)
+
+
+def line(job):
+    cards = ",".join(map(str, job.get("cards") or [])) or (",".join(map(str, job.get("gpu_ids") or [])) or f"{job['gpus']}x")
+    extra = job.get("reason") or ""
+    if job["state"] in ("running", "preempting", "cancelling"):
+        extra = f"ran {span(job.get('ran_seconds'))} of {span(job['max_seconds'])}" + (f"; {job['reason']}" if job.get("reason") else "")
+    elif job["state"] in FINAL:
+        extra = (f"exit {job['exit_code']} " if job.get("exit_code") is not None else "") + f"ran {span(job.get('ran_seconds'))}" + (f"; {job['reason']}" if job.get("reason") else "")
+    elif job["state"] == "queued":
+        extra = f"waiting {span(job.get('queued_seconds'))}: {extra}"
+    return f"{job['id']}  {job['state']:<10} {job['class']:<10} gpu {cards:<4} {job['project'][:18]:<18} {job['name'][:28]:<28} {extra}"
+
+
+def show(job, log=True):
+    print(line(job))
+    for key in ("command", "cwd", "note", "log_path", "result_path", "checkpoint_dir"):
+        if job.get(key):
+            print(f"  {key}: {job[key]}")
+    if job.get("vram_mb") or job.get("shareable"):
+        print(f"  vram: {job.get('vram_mb')} MiB, shareable: {'yes' if job.get('shareable') else 'no'}")
+    profile = job.get("share_profile")
+    if profile:
+        print(f"  sharing profile: {', '.join(profile['scripts'])} -> " + (f"--vram {profile['vram_mb']}M --shareable" if profile["shareable"] else "exclusive"))
+    if job.get("result"):
+        print("  result:\n" + "\n".join("    " + row for row in job["result"].splitlines()))
+    if log and job.get("log_tail"):
+        print("  log tail:\n" + "\n".join("    " + row for row in job["log_tail"].splitlines()))
+
+
+def cmd_submit(args):
+    command = args.command
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        sys.exit("gpuq submit: give the command after --")
+    text = command[0] if len(command) == 1 else " ".join(shlex.quote(part) for part in command)
+    cwd = os.path.abspath(args.cwd or os.getcwd())
+    env = {key: os.environ[key] for key in PASS_ENV if key in os.environ}
+    for item in args.env or []:
+        if "=" not in item:
+            sys.exit(f"gpuq submit: --env needs NAME=VALUE, got {item}")
+        key, value = item.split("=", 1)
+        env[key] = value
+    body = {"command": text, "cwd": cwd, "env": env, "class": args.cls, "project": args.project or project_name(cwd),
+            "name": args.name, "max_runtime": args.max, "grace": args.grace, "hold": args.hold, "wake": args.wake,
+            "after": args.after, "note": args.note, "priority": args.priority, "idempotency_key": args.key,
+            "session_id": os.environ.get("CLAUDE_CODE_SESSION_ID"), "host_session_id": os.environ.get("CLAUDE_CODE_HOST_SESSION_ID"),
+            "session_cwd": os.getcwd()}
+    if args.preemptible is not None:
+        body["preemptible"] = args.preemptible == "yes"
+    if args.vram:
+        body["vram"] = args.vram
+    if args.exclusive:
+        if args.shareable:
+            sys.exit("gpuq submit: --exclusive and --shareable exclude each other")
+        body["shareable"] = False
+    if args.shareable:
+        if not args.vram:
+            sys.exit("gpuq submit: --shareable needs --vram, the memory the job needs on each card")
+        body["shareable"] = True
+    if args.cards:
+        try:
+            body["gpu_ids"] = [int(part) for part in args.cards.split(",") if part.strip() != ""]
+        except ValueError:
+            sys.exit(f"gpuq submit: --cards needs numbers like 1 or 0,1, got {args.cards}")
+    else:
+        body["gpus"] = args.gpus
+    body = {key: value for key, value in body.items() if value is not None}
+    body.setdefault("idempotency_key", uuid.uuid4().hex)
+    job = None
+    for attempt in range(4):
+        try:
+            job = call("POST", "/v1/queue/jobs", body, soft=True)
+            break
+        except Unreachable as exc:
+            if attempt == 3:
+                print(f"gpuq: broker did not answer ({exc}); the job may or may not be queued, check gpuq ls", file=sys.stderr)
+                sys.exit(5)
+            time.sleep(3)
+    print(line(job))
+    print(f"  log: {job['log_path']}")
+    print(f"  wait for it: gpuq wait {job['id']}")
+    if args.wait:
+        return cmd_wait(argparse.Namespace(job=job["id"], timeout=args.wait_timeout, quiet=False))
+    return 0
+
+
+def cmd_wait(args):
+    deadline = time.monotonic() + args.timeout if args.timeout else None
+    last_state = None
+    lost_since = None
+    while True:
+        remaining = 25 if deadline is None else max(1, min(25, int(deadline - time.monotonic())))
+        try:
+            job = call("GET", f"/v1/queue/jobs/{args.job}?wait_seconds={remaining}", timeout=remaining + 30, soft=True)
+            lost_since = None
+        except Unreachable as exc:
+            lost_since = lost_since or time.monotonic()
+            if time.monotonic() - lost_since > 1800:
+                print(f"gpuq wait: broker unreachable for 30 minutes ({exc}); the job keeps its state, check later with gpuq show {args.job}", file=sys.stderr)
+                sys.exit(5)
+            time.sleep(5)
+            continue
+        if job["state"] != last_state and not args.quiet and job["state"] not in FINAL:
+            print(line(job), flush=True)
+            last_state = job["state"]
+        if job["state"] in FINAL:
+            show(job)
+            return EXIT[job["state"]]
+        if deadline is not None and time.monotonic() >= deadline:
+            print("gpuq wait: timeout, job still " + job["state"])
+            return 4
+
+
+def cmd_ls(args):
+    path = "/v1/queue/jobs?state=" + ("all" if args.all else "active") + f"&limit={args.limit}"
+    if args.project:
+        path += "&project=" + urllib.parse.quote(args.project, safe="")
+    jobs = call("GET", path)
+    if not jobs:
+        print("no jobs" if args.all else "no queued or running jobs (gpuq ls --all for history)")
+    for job in jobs:
+        print(line(job))
+    return 0
+
+
+def cmd_status(args):
+    summary = call("GET", "/v1/queue")
+    for card in summary["cards"]:
+        state = card["state"]
+        detail = ""
+        if state == "queue" and card.get("job_id"):
+            detail = f"job {card['job_id']} ({card['class']}), ends by {stamp(card.get('ends_by'))}"
+        elif state == "queue":
+            detail = f"held for a follow-up until {stamp(card.get('until'))}"
+        elif state == "reserved":
+            detail = f"by {card.get('owner')} until {stamp(card.get('expires_at'))}"
+        elif state == "foreign":
+            detail = ", ".join(f"{item['name']} {item['mb']} MiB" for item in card.get("processes", []))
+        print(f"GPU{card['gpu']}: {state} {detail}")
+    if summary["running"]:
+        print("running:")
+        for job in summary["running"]:
+            print("  " + line(job))
+    if summary["queued"]:
+        print("queued (in start order):")
+        for job in summary["queued"]:
+            print("  " + line(job))
+    if not summary["running"] and not summary["queued"]:
+        print("queue is empty")
+    return 0
+
+
+def cmd_show(args):
+    show(call("GET", f"/v1/queue/jobs/{args.job}?log_lines={args.lines}"))
+    return 0
+
+
+def cmd_log(args):
+    if not args.follow:
+        job = call("GET", f"/v1/queue/jobs/{args.job}?log_lines={args.lines}")
+        print(job.get("log_tail") or "")
+        return 0
+    job = call("GET", f"/v1/queue/jobs/{args.job}")
+    os.execvp("tail", ["tail", "-n", str(args.lines), "-F", job["log_path"]])
+
+
+def cmd_cancel(args):
+    print(line(call("POST", f"/v1/queue/jobs/{args.job}/cancel", {})))
+    return 0
+
+
+def cmd_set(args):
+    body = {"class": args.cls, "priority": args.priority, "max_runtime": args.max, "note": args.note}
+    if args.preemptible is not None:
+        body["preemptible"] = args.preemptible == "yes"
+    print(line(call("POST", f"/v1/queue/jobs/{args.job}", {key: value for key, value in body.items() if value is not None})))
+    return 0
+
+
+def cmd_done(args):
+    session = args.session or os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if not session:
+        sys.exit("gpuq done: no CLAUDE_CODE_SESSION_ID here; pass --session")
+    result = call("POST", "/v1/queue/holds/release", {"session_id": session})
+    print("cards released" if result.get("released") else "this session held no cards")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="gpuq", description="GPU job queue of the homelab broker: submit a command, it runs when the cards are free.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("submit", help="queue a command", description="Queue a command. It runs in a systemd user unit with CUDA_VISIBLE_DEVICES set to the cards it got.")
+    p.add_argument("--class", dest="cls", choices=["now", "normal", "background"], default="normal", help="now: the owner said urgent, preempts background; normal: the owner waits for it (default); background: run only when nothing else needs the cards, preempted by anything")
+    p.add_argument("--gpus", type=int, default=1, help="how many cards (default 1, up to the number the broker manages); the queue picks which")
+    p.add_argument("--cards", help="exact cards instead, e.g. 1 or 0,1")
+    p.add_argument("--max", default="1h", help="hard runtime limit, e.g. 30m, 2h, 1h30m (default 1h)")
+    p.add_argument("--name")
+    p.add_argument("--project", help="defaults to the git repository name of the directory")
+    p.add_argument("--cwd", help="working directory (default: current)")
+    p.add_argument("--env", action="append", help="NAME=VALUE, repeatable; PATH, VIRTUAL_ENV, PYTHONPATH, the HF/torch caches, CONDA_PREFIX and LD_LIBRARY_PATH are passed by default")
+    p.add_argument("--preemptible", choices=["yes", "no"], help="default yes for background, no otherwise")
+    p.add_argument("--vram", help="memory the job needs on each card, e.g. 3G or 2500M; required with --shareable. Without --vram, --shareable and --exclusive the broker applies the measured sharing profile of a known generator script (gpu_sharing.profiles in config/broker.toml)")
+    p.add_argument("--exclusive", action="store_true", help="keep the card for this job alone and skip the generator's sharing profile")
+    p.add_argument("--shareable", action="store_true", help="agree to share a card with another shareable tenant when the memory fits with a margin and the card is nearly idle (or the newcomer declares at most 2560 MiB); a job that uses much more than --vram loses sharing and, on a nearly full shared card, is preempted and requeued (docs/QUEUE.md, 'Sharing a card')")
+    p.add_argument("--grace", help="seconds between SIGTERM and SIGKILL when preempted or cancelled (default 60)")
+    p.add_argument("--hold", help="keep the cards for this session this long after the job ends, for a quick follow-up (default 180 s; 0 to release at once)")
+    p.add_argument("--wake", choices=["none", "auto", "resume"], help="none (default): the session learns the result through gpuq wait; auto: resume this Claude session with the result when nobody runs gpuq wait; resume: always. Resuming needs a logged-in standalone claude CLI and is not tested end to end")
+    p.add_argument("--after", help="start only after this job succeeded")
+    p.add_argument("--note", help="what to do with the result; shown to the session when it is woken")
+    p.add_argument("--priority", type=int, help="-100..100, order inside a class")
+    p.add_argument("--key", help="idempotency key: the same key returns the same job")
+    p.add_argument("--wait", action="store_true", help="block until the job ends (in Claude run the whole submit as a background command; the job id is the first output line)")
+    p.add_argument("--wait-timeout", type=int, default=0)
+    p.add_argument("command", nargs=argparse.REMAINDER, help="after --; a single argument is run as shell text, several arguments are quoted and joined. Put every gpuq option before --. Pass a compound command (&&, pipes, redirects) or one that uses $GPUQ_CHECKPOINT_DIR as ONE single-quoted string, otherwise your own shell expands it first")
+    p.set_defaults(func=cmd_submit)
+    p = sub.add_parser("wait", help="block until a job ends; exit code 0 ok, 1 failed, 2 timed out, 3 cancelled, 4 still running at --timeout, 5 broker error")
+    p.add_argument("job")
+    p.add_argument("--timeout", type=int, default=0)
+    p.add_argument("--quiet", action="store_true")
+    p.set_defaults(func=cmd_wait)
+    p = sub.add_parser("ls", help="list queued and running jobs")
+    p.add_argument("--all", action="store_true")
+    p.add_argument("--project")
+    p.add_argument("--limit", type=int, default=30)
+    p.set_defaults(func=cmd_ls)
+    p = sub.add_parser("status", help="cards, running and queued jobs with the reason each waits")
+    p.set_defaults(func=cmd_status)
+    p = sub.add_parser("show", help="one job with result and log tail")
+    p.add_argument("job")
+    p.add_argument("--lines", type=int, default=30)
+    p.set_defaults(func=cmd_show)
+    p = sub.add_parser("log", help="log of a job")
+    p.add_argument("job")
+    p.add_argument("-n", "--lines", type=int, default=100)
+    p.add_argument("-f", "--follow", action="store_true")
+    p.set_defaults(func=cmd_log)
+    p = sub.add_parser("cancel", help="cancel a job (running ones get SIGTERM, then SIGKILL after the grace)")
+    p.add_argument("job")
+    p.set_defaults(func=cmd_cancel)
+    p = sub.add_parser("set", help="change class, priority, limit or note")
+    p.add_argument("job")
+    p.add_argument("--class", dest="cls", choices=["now", "normal", "background"])
+    p.add_argument("--priority", type=int)
+    p.add_argument("--max")
+    p.add_argument("--note")
+    p.add_argument("--preemptible", choices=["yes", "no"])
+    p.set_defaults(func=cmd_set)
+    p = sub.add_parser("done", help="give back cards held for this session's follow-up")
+    p.add_argument("--session")
+    p.set_defaults(func=cmd_done)
+    args = parser.parse_args()
+    sys.exit(args.func(args) or 0)
+
+
+if __name__ == "__main__":
+    main()

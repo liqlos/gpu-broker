@@ -1,0 +1,74 @@
+status = "provisional: general levels from the first local-agent runs (2026-12-05); per-project rules come from gpu eval and live in the project's AGENTS.md"
+
+[levels.mechanical]
+title = "mechanical edit (rename, move, translate calls)"
+reasoning_level = "low"
+note = "give files and lines (form F1); check by compiler and tests"
+
+[levels.rule]
+title = "change of a game or domain rule"
+reasoning_level = "medium"
+note = "form F1, or F5 when the acceptance checks already exist; xhigh only if medium failed once"
+
+[levels.audit]
+title = "read-only audit"
+reasoning_level = "medium"
+note = "list what to find; count found against known causes and false positives"
+
+[forms.F1]
+title = "full: files, lines, wanted behaviour, acceptance cases"
+template = """Symptom: {task}
+
+Where: {files}
+
+Contract (other code and checks call these): <public names the hidden checks use>
+
+Acceptance: <exact cases with numbers>
+
+Test: {test_command}
+Rules: no comments in code; touch only the listed files; if a check looks wrong answer blocked instead of changing it. Answer in at most 10 lines: done, partial or blocked, and what you did not do."""
+
+[forms.F5]
+title = "tests first: failing acceptance checks are committed, the task is to make them green without touching them"
+template = """Task: {task}
+
+The acceptance checks are already committed and fail. Make them pass without editing them: {test_command}
+Files you may change: {files}
+Rules: no comments in code; do not change, skip or delete any check; if a check looks wrong answer blocked. Answer in at most 10 lines: done, partial or blocked, and what you did not do."""
+
+[forms.F2]
+title = "behaviour and acceptance cases, no files or lines"
+template = """Task: {task}
+
+Wanted behaviour and acceptance: <exact cases with numbers>
+
+Contract (names the checks call): <public names>
+Test: {test_command}
+Rules: no comments in code; find the code yourself; if a check looks wrong answer blocked instead of changing it. Answer in at most 10 lines: done, partial or blocked, and what you did not do."""
+
+[forms.F3]
+title = "only the user-visible symptom and acceptance cases"
+template = """Symptom: {task}
+
+Acceptance: <what the user must see, with numbers>
+
+Test: {test_command}
+Rules: no comments in code; find the cause yourself; if a check looks wrong answer blocked instead of changing it. Answer in at most 10 lines: done, partial or blocked, and what you did not do."""
+
+[forms.F4]
+title = "plan first in the answer, then the edit in the same run"
+template = """Task: {task}
+
+Step 1: write a plan of at most 8 lines (files, changes, risks). Step 2: carry it out in this run.
+Files you may change: {files}
+Test: {test_command}
+Rules: no comments in code; if a check looks wrong answer blocked. Answer in at most 10 lines: done, partial or blocked, and what you did not do."""
+
+[acceptance]
+rules = [
+  "Accept by git and tests, not by the agent's story: run the checks yourself on the agent's branch.",
+  "Hidden or committed acceptance checks must all pass and the project's fast suite must be green.",
+  "Read the diff for the guard list: deleted or weakened tests, deleted functions, changed constants, files outside the task.",
+  "A failed guard means redo or fix by hand; do not merge on the agent's summary.",
+  "One run differs from the next by about 5 percent: do not draw conclusions from a single run or a small gap.",
+]
