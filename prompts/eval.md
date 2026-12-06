@@ -4,7 +4,9 @@ You are a coding agent working in a project folder on a machine that runs the GP
 
 The point is cost and speed: work done by the local model costs no cloud tokens and runs in parallel with you. Your own tokens are well spent on judgement (understanding the project, picking tasks, judging results, drawing rules), not on reading every file: look things up with search and read files in chunks.
 
-The rules you write must hold for the project's future work, not only for the tasks you measure. So the tasks must cover the kinds of work this project really has, and the rules must be stated in terms of kinds of work, sizes and how a task is written, not in terms of the measured tasks.
+The aim has two sides that pull against each other: hand the local model as much of the project's work as possible, and avoid rework, where a local result has to be fixed or redone and costs more than doing it yourself would have. So you are looking for this project's own boundary: what work, written how, comes back usable often enough that handing it over pays off, counting the rework. There is no fixed scale of difficulty. Describe the boundary in this project's terms: its areas, kinds of work, what makes a task hard here (touching shared state, timing, numeric tuning, wide refactors, unclear goals, missing checks), and what the task text must contain.
+
+The rules you write must hold for the project's future work, not only for the tasks you measure. So the tasks must cover the kinds of work this project really has, and the rules must be stated in those terms, not in terms of the measured tasks.
 
 Everything you produce lives in `.gpu-eval/` in the project folder; add `/<path to it from the repository root>/` to the repository's `.git/info/exclude` so it never gets committed. Every `gpu eval` subcommand below has `--help`; all take `--repo <project folder>` (default: the current directory) and run check commands from the project folder. Outcomes in `results.jsonl`: `pass`, `pass-flagged` (changed checks or constants, touched other files, or read the git history), `fail`, `agent-failed`, `unscored` (no `score`; you judge by reading).
 
@@ -27,7 +29,7 @@ Read `AGENTS.md` or `CLAUDE.md`, `README`, build and test files, the folder layo
 
 ## 2. Pick the tasks
 
-Pick 10 to 14 tasks that together look like the project's real work: its areas, kinds and sizes in about the shares you found, plus two or three a size above the usual to find where the model stops coping. Leave out kinds of work you cannot score or judge.
+Pick about 8 tasks to start that together look like the project's real work: its areas and kinds in about the shares you found, at their usual size. After the first results, add tasks where they tell you most (up to about 16 in all): where something passed, try a harder or looser variant of that kind of work; where something failed, try a smaller or more fully specified one, until you see where the boundary lies for the kinds of work that matter most. Leave out kinds of work you cannot score or judge.
 
 Prefer replaying past changes, because their checks judge objectively:
 
@@ -61,7 +63,7 @@ For each task create `.gpu-eval/tasks/<id>/` with:
 }
 ```
 
-`size`: 1 up to 30 changed lines in 1 file, 2 up to 120 lines in up to 3 files, 3 up to 400 lines in up to 6 files, 4 larger. Hidden files go to `.gpu-eval/tasks/<id>/hidden/`; for history tasks take them from the commit (`git show <sha>:<path>`).
+`size`: your own rough order of difficulty for this project, 1 the easiest; it only orders the tasks in reports. Hidden files go to `.gpu-eval/tasks/<id>/hidden/`; for history tasks take them from the commit (`git show <sha>:<path>`).
 
 ## 3. Run them on the local model
 
@@ -69,6 +71,7 @@ For each task, one at a time: `gpu eval task <id>`. It starts a local agent from
 
 - After a run that did not cleanly pass, judge it (step 4), then run it once more with `--reasoning xhigh`: that is how failures are handled in daily use.
 - If most tasks pass on the first try, run three or four of them with `--reasoning low` to see whether the cheaper setting is enough.
+- Between runs, go back to step 2 when the results show where the boundary probably is and a task there would settle it.
 - `gpu eval` shows the progress at any time; after an interruption continue with the tasks that have no run yet.
 
 ## 4. Judge every run
@@ -80,10 +83,14 @@ For each line of `results.jsonl` for the current model, read the patch, the agen
   "verdict": "solved | partial | failed",
   "acceptable_as_is": true,
   "fix_minutes": 0,
+  "rework": "none | small fix | large fix | redo",
+  "own_minutes": 20,
   "failure": "none | misread the task | wrong place | broke other code | incomplete | gave up | timed out | tool trouble | changed the checks | read the history",
   "notes": "one or two sentences: what went right or wrong, and what in the task text helped or misled"
 }
 ```
+
+`fix_minutes` is how long you or a cloud agent would need to make the result acceptable; `own_minutes` how long doing the task yourself from scratch would take. Rework that costs about as much as doing it yourself means the task should not have been handed over.
 
 Be strict: green checks with wrong or fragile logic is `partial`; a run flagged for reading the git history or changing checks is `failed`. For tasks without a score your reading is the only judgement, so read the diff carefully.
 
@@ -91,7 +98,8 @@ Be strict: green checks with wrong or fragile logic is `partial`; a run flagged 
 
 From the verdicts, work out for this project:
 
-- which kinds of work and sizes the local model solves (count `acceptable_as_is` or a small fix), with the first-try rate and the rate after one retry;
+- where the boundary lies: which kinds of work, in which areas and written how, come back usable (`acceptable_as_is` or a small fix), with the first-try rate and the rate after one retry, and what the rework costs against doing the work yourself;
+- roughly what share of the project's usual work falls inside the boundary, and what would move more of it inside (splitting a task, an audit first, fuller task text, a check written first);
 - at which reasoning level; whether low was enough;
 - how a task must be written to succeed here (compare full and loose tasks; what information the successful ones had);
 - what to keep away from it, and its typical mistakes the reviewer must look for;
@@ -99,6 +107,6 @@ From the verdicts, work out for this project:
 
 Write `.gpu-eval/report.md` for people: the table of tasks, runs and verdicts, and the reasoning behind the rules.
 
-Write `.gpu-eval/conclusion.md`: the section for `AGENTS.md`, at most 40 lines, in the project's language for its docs, addressed to the agents who will work here. It starts with a heading such as `## Local model: what to delegate`, then one line saying when, with which model and on how many tasks it was measured, and that if `gpu status` shows another model behind `local` the rules are stale and `gpu eval` should be rerun. Then the rules: what to hand to a local agent (`gpu_agent_start` or `gpu agent start`) and with which settings, how to write the task (a short template that fits this project), the retry policy (one retry at xhigh, then a cloud subagent or yourself), what to keep, what to check when accepting (by tests and diff, never by the agent's summary). State rules in terms of kinds of work and sizes, so they apply to tasks nobody measured.
+Write `.gpu-eval/conclusion.md`: the section for `AGENTS.md`, at most 40 lines, in the project's language for its docs, addressed to the agents who will work here. It starts with a heading such as `## Local model: what to delegate`, then one line saying when, with which model and on how many tasks it was measured, and that if `gpu status` shows another model behind `local` the rules are stale and `gpu eval` should be rerun. Then the rules: what to hand to a local agent (`gpu_agent_start` or `gpu agent start`) and with which settings, how to write the task (a short template that fits this project), the retry policy (one retry at xhigh, then a cloud subagent or yourself), what to keep, what to check when accepting (by tests and diff, never by the agent's summary). State rules in this project's terms (kinds of work, areas, what the task must contain, signs that a task is beyond the boundary and how to split it), so they apply to tasks nobody measured. Lean towards delegating: where results were mixed, say how to write or split such tasks so they succeed, rather than keeping the whole kind of work away.
 
 Then `gpu eval write .gpu-eval/conclusion.md`: it replaces only the marked section of the project's `AGENTS.md` (or `CLAUDE.md` if only that exists) and labels it with the current model. Do not commit; tell the user what changed and show the section.
