@@ -31,7 +31,9 @@ Read `AGENTS.md` or `CLAUDE.md`, `README`, build and test files, the folder layo
 
 Pick about 6 tasks to start that together look like the project's real work: its areas and kinds in about the shares you found, at their usual size. After the first results, add tasks where they tell you most (at most 4 more): where something passed, try a harder or looser variant of that kind of work; where something failed, try a smaller or more fully specified one. If everything passes, one or two of the largest, loosest tasks the project really has are enough; then the boundary is simply beyond what you measured, and the rules say so. Leave out kinds of work you cannot score or judge.
 
-Prefer replaying past changes, because their checks judge objectively:
+Before the run, ask how you would accept this task in normal project work. Use an existing check, a concrete example or diff review when that settles it. Keep the original goal even if only part of it is easy to test.
+
+Prefer replaying past changes when their checks exercise the requested behavior:
 
 1. `gpu eval candidates --tests '<regex>'` lists past commits that changed code together with check files, with size, kind and area.
 2. For a commit you want, `gpu eval validate <sha> --test '<command>' --tests '<regex>'` confirms its checks fail on the parent and pass on the commit, twice. Use only commits that pass this.
@@ -69,7 +71,7 @@ For each task create `.gpu-eval/tasks/<id>/` with:
 
 For each task, one at a time: `gpu eval task <id>`. It starts a local agent from `base`, waits for it (up to `timeout`), puts the hidden checks in place, scores, saves the patch to `.gpu-eval/runs/<agent>.patch` and appends a line to `.gpu-eval/results.jsonl` (outcome, minutes, tokens, flags, report path). It blocks for the whole run: run it in the background if your environment allows and wait for it to finish; do not poll in a tight loop.
 
-- After a run that did not cleanly pass, judge it (step 4), then run it once more with `--reasoning xhigh`: that is how failures are handled in daily use.
+- Judge the result before spending a retry. If the model fell short and another attempt could change the delegation decision, retry once with `--reasoning xhigh`. If the open question is whether the existing patch works, check that patch first.
 - If most tasks pass on the first try, run one or two of them with `--reasoning low` to see whether the cheaper setting is enough.
 - Between runs, go back to step 2 when the results show where the boundary probably is and a task there would settle it.
 - `gpu eval` shows the progress at any time; after an interruption continue with the tasks that have no run yet.
@@ -92,6 +94,8 @@ For each line of `results.jsonl` for the current model, read the patch, the agen
 
 `fix_minutes` is how long you or a cloud agent would need to make the result acceptable; `own_minutes` how long doing the task yourself from scratch would take. Rework that costs about as much as doing it yourself means the task should not have been handed over.
 
+Would you accept this patch in normal project work? If a material requirement is still unverified, set `acceptable_as_is` to false, note the uncertainty and leave this run out of the evidence for recommending delegation. When judging savings, include the effort of guiding and reviewing the work as well as fixing it.
+
 Be strict: green checks with wrong or fragile logic is `partial`; a run flagged for reading the git history or changing checks is `failed`. For tasks without a score your reading is the only judgement, so read the diff carefully.
 
 ## 5. Draw the rules and write them
@@ -107,6 +111,6 @@ From the verdicts, work out for this project:
 
 Write `.gpu-eval/report.md` for people: the table of tasks, runs and verdicts, and the reasoning behind the rules.
 
-Write `.gpu-eval/conclusion.md`: the section for `AGENTS.md`, at most 40 lines, in the project's language for its docs, addressed to the agents who will work here. It starts with a heading such as `## Local model: what to delegate`, then one line saying when, with which model and on how many tasks it was measured, and that if `gpu status` shows another model behind `local` the rules are stale and `gpu eval` should be rerun. Then the rules: what to hand to a local agent (`gpu_agent_start` or `gpu agent start`) and with which settings, how to write the task (a short template that fits this project), the retry policy (one retry at xhigh, then a cloud subagent or yourself), what to keep, what to check when accepting (by tests and diff, never by the agent's summary). State rules in this project's terms (kinds of work, areas, what the task must contain, signs that a task is beyond the boundary and how to split it), so they apply to tasks nobody measured. Lean towards delegating: where results were mixed, say how to write or split such tasks so they succeed, rather than keeping the whole kind of work away. Split the roles plainly: the local model writes the code and checks for everything inside the boundary; the cloud agent understands the request, plans, splits work into tasks, writes them, accepts the results and decides what is unclear, and writes code itself only when describing a task would take longer than doing it or after two local failures on it. If no boundary was found, say so and make that the rule for all code work, splitting large work into steps with a check each.
+Write `.gpu-eval/conclusion.md`: the section for `AGENTS.md`, at most 40 lines, in the project's language for its docs, addressed to the agents who will work here. It starts with a heading such as `## Local model: what to delegate`, then one line saying when, with which model and on how many tasks it was measured, and that if `gpu status` shows another model behind `local` the rules are stale and `gpu eval` should be rerun. Then the rules: what to hand to a local agent (`gpu_agent_start` or `gpu agent start`) and with which settings, how to write the task (a short template that fits this project), the retry policy (one retry at xhigh, then a cloud subagent or yourself), what to keep, what to check when accepting (by tests and diff, never by the agent's summary). State rules in this project's terms (kinds of work, areas, what the task must contain, signs that a task is beyond the boundary and how to split it), so they apply to tasks nobody measured. Lean towards delegating: where results were mixed, say how to write or split such tasks so they succeed, rather than keeping the whole kind of work away. Split the roles plainly: the local model writes the code and checks for everything inside the boundary; the cloud agent understands the request, plans, splits work into tasks, writes them, accepts the results and decides what is unclear, and writes code itself only when describing a task would take longer than doing it or after two local failures on it. If all sampled tasks were acceptable, recommend delegation for comparable work and say where the sample ends.
 
 Then `gpu eval write .gpu-eval/conclusion.md`: it replaces only the marked section of the project's `AGENTS.md` (or `CLAUDE.md` if only that exists) and labels it with the current model. Do not commit; tell the user what changed and show the section.
