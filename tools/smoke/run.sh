@@ -1,7 +1,7 @@
 #!/bin/bash
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
-CONFIG=$HERE/../../config
+CONFIG=${GPU_BROKER_CONFIG:-$HERE/../../config}
 NAME=gpu-smoke-llamacpp
 PORT=18071
 OUT=${GPUQ_CHECKPOINT_DIR:-/tmp}/smoke

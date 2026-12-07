@@ -86,6 +86,7 @@ class SystemdRunner:
                 f"--property=WorkingDirectory={cwd}", f"--property=RuntimeMaxSec={int(max_seconds)}",
                 f"--property=TimeoutStopSec={int(grace_seconds)}", "--property=KillMode=mixed",
                 "--property=KillSignal=SIGTERM", "--property=SendSIGKILL=yes",
+                "--property=ExecStopPost=/bin/bash -c 'echo \"$${SERVICE_RESULT}\" > \"$${GPUQ_DIR}/service-result\"'",
                 f"--property=StandardOutput=append:{log}", f"--property=StandardError=append:{log}"]
         for key, value in env.items():
             args.append(f"--setenv={key}={value}")
@@ -854,7 +855,7 @@ class GpuQueue:
         attempt = job["attempts"] + 1
         unit = f"gpuq-{job_id}-{attempt}.service"
         self.update(job_id, state="starting", reason="taking the cards", cards=json.dumps(cards), attempts=attempt, unit=unit)
-        for stale in ("exit", "exit.tmp"):
+        for stale in ("exit", "exit.tmp", "service-result"):
             (self.job_dir(job_id) / stale).unlink(missing_ok=True)
         if not await self.take_cards(job, cards, hold):
             return
@@ -1022,6 +1023,12 @@ class GpuQueue:
         except OSError:
             return None
 
+    def service_result(self, job_id):
+        try:
+            return (self.job_dir(job_id) / "service-result").read_text().strip() or None
+        except OSError:
+            return None
+
     async def complete(self, job):
         job_id = job["id"]
         job = self.job(job_id)
@@ -1029,6 +1036,7 @@ class GpuQueue:
             return
         now = self.exit_time(job_id) or self.now()
         code = self.exit_code(job_id)
+        service_result = self.service_result(job_id)
         cards = json.loads(job["cards"] or "[]")
         ran = max(0.0, now - (job["started"] or now))
         gpu_seconds = job["gpu_seconds"] + ran * len(cards)
@@ -1040,7 +1048,7 @@ class GpuQueue:
             return
         if job["state"] == "cancelling":
             final, reason = "cancelled", "cancelled while running"
-        elif ran >= job["max_seconds"] - 2:
+        elif service_result == "timeout" or (service_result is None and ran >= job["max_seconds"]):
             final, reason = "timed_out", f"stopped at the limit of {job['max_seconds']} s"
         elif code == 0:
             final, reason = "succeeded", None
@@ -1340,7 +1348,7 @@ class GpuQueue:
         cards = json.loads(job["cards"] or "[]")
         state = await self.unit_state(job["unit"]) if job["unit"] else "gone"
         if state == "gone":
-            if job["state"] == "starting" and self.exit_code(job["id"]) is None:
+            if job["state"] == "starting" and self.exit_code(job["id"]) is None and self.service_result(job["id"]) is None:
                 self.update(job["id"], state="queued", cards=None, reservation_id=None, unit=None, attempts=max(0, job["attempts"] - 1))
                 self.event(job["id"], "requeued_after_restart")
                 await self.release_reservation(job["reservation_id"])

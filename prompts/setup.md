@@ -30,7 +30,8 @@ The broker ships no model: you pick one for this hardware.
 
 - Model: the strongest current open coding model with reliable tool calling that fits the VRAM in a quantisation of 4 bits or more, leaving room for context (several agents share one context pool; aim for at least 100K tokens in total). Check current model cards and benchmarks on Hugging Face rather than memory; mixture-of-experts models run fast for their size.
 - Engine: llama.cpp works on any NVIDIA card and splits layers across several cards; vLLM or another engine only when the model card or measurements show a clear gain on this hardware. Supported engines and how to add one: `docs/ENGINES.md`.
-- Write `config/local/models/<name>.toml` (template and `[requires]` in `docs/ENGINES.md`; engine defaults in `config/engines/`), set `max_context_tokens` and `max_concurrency` to what the VRAM allows, and run `gpu model use <name>`.
+- Write `config/local/models/<name>.toml` (template and `[requires]` in `docs/ENGINES.md`; engine defaults in `config/engines/`) and set `max_context_tokens` and `max_concurrency` to what the VRAM allows.
+- Before the first start, set `local = "<name>"` in `config/local/aliases.toml`. Use `gpu model use <name>` to change the alias once the broker is running.
 
 Tell the user what you chose, why, and the download size.
 
