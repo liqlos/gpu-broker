@@ -1,4 +1,4 @@
-image = "ghcr.io/bpx03/qengine:1.7.3"
+image = "ghcr.io/bpx03/qengine:1.7.3-vision"
 container_port = 8080
 ipc_host = true
 ulimits = ["memlock=-1:-1"]
