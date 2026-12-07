@@ -402,6 +402,12 @@ class Broker:
                 request.headers["Authorization"] = "Bearer " + Path(key_file).read_text().strip()
                 return
 
+    def model_has_vision(self, name):
+        with contextlib.suppress(HTTPException):
+            command = [str(item) for item in self.container_spec(name).get("command") or []]
+            return any(item == "--vision" and command[index + 1:index + 2] == ["1"] or item == "--vision=1" for index, item in enumerate(command))
+        return False
+
     def container_spec(self, name):
         models = (self.config.get("container_runtime") or {}).get("models") or {}
         if name not in models:
@@ -3108,7 +3114,7 @@ class Broker:
                 agent_env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
                 agent_env["XDG_CONFIG_HOME"] = str(clean_config_home(self.config.get("agent_config_home") or ROOT / "var" / "agents" / "config-home"))
                 agent_env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
-                agent_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(agent_config(base_url, model_name, context_length, output_limit, ask_mode, (), web=web, display_name=self.model_label(model_name, True)))
+                agent_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(agent_config(base_url, model_name, context_length, output_limit, ask_mode, (), web=web, display_name=self.model_label(model_name, True), vision=self.model_has_vision(model_name), read_dirs=self.config.get("agent_external_read_dirs", ())))
                 spec = {"lease_id": lease_id, "label": label, "worktree_path": str(worktree_path), "branch": branch, "model_name": model_name, "context_length": context_length, "reasoning_level": reasoning_level, "temperature": temperature, "output_limit": output_limit, "shared_lease_id": shared_lease_id, "test_command": test_command, "repo_root": repo_root, "started_at": time.time()}
             else:
                 spec = adopt
@@ -3443,7 +3449,7 @@ class Broker:
         result = row.get("result") or ""
         if "Final test:" in result:
             report["tests"] = result[result.rindex("Final test:"):][:500]
-        report["last_message"] = result.split("\n\nFinal test:")[0][-2000:] or None
+        report["last_message"] = result.split("\n\nFinal test:")[0][-int(self.config.get("agent_report_message_chars", 16000)):] or None
         if worktree_path and Path(worktree_path).is_dir():
             def git(*args, timeout=30):
                 done = subprocess.run(["git", "-C", str(worktree_path), *args], capture_output=True, text=True, timeout=timeout)

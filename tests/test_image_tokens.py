@@ -17,5 +17,15 @@ class ImageTokenTests(unittest.TestCase):
         self.assertEqual(count_image_parts(["x", {"content": [None, 1]}]), 0)
 
 
+    def test_png_tokens_follow_its_size(self):
+        import base64, struct
+        from engines import image_tokens
+        def png(width, height):
+            head = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", width, height) + b"\x08\x02\x00\x00\x00"
+            return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(head).decode()}}
+        self.assertEqual(image_tokens([{"content": [png(1600, 1000)]}], 1024), 50 * 32 + 2)
+        self.assertEqual(image_tokens([{"content": [png(4096, 4096)]}], 1024), 64 * 64 + 2)
+        self.assertEqual(image_tokens([{"content": [{"type": "image_url", "image_url": {"url": "https://x/y.jpg"}}]}], 1024), 1024)
+
 if __name__ == "__main__":
     unittest.main()

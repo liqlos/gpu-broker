@@ -1,4 +1,6 @@
+import base64
 import json
+import math
 import re
 import time
 
@@ -9,11 +11,42 @@ from reasoning import apply_llamacpp_reasoning, apply_reasoning_level
 
 
 def count_image_parts(messages):
-    total = 0
+    return len(image_parts(messages))
+
+
+def image_parts(messages):
+    parts = []
     for message in messages if isinstance(messages, list) else []:
         content = message.get("content") if isinstance(message, dict) else None
         if isinstance(content, list):
-            total += sum(1 for part in content if isinstance(part, dict) and part.get("type") in ("image_url", "image", "input_image"))
+            parts.extend(part for part in content if isinstance(part, dict) and part.get("type") in ("image_url", "image", "input_image"))
+    return parts
+
+
+def png_size(part):
+    url = part.get("image_url")
+    url = url.get("url") if isinstance(url, dict) else url
+    if not isinstance(url, str) or not url.startswith("data:image/png;base64,"):
+        return None
+    try:
+        head = base64.b64decode(url[22:54])
+    except (ValueError, TypeError):
+        return None
+    if head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
+        return None
+    return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+
+
+def image_tokens(messages, fallback, patch=32, max_pixels=4 * 1024 * 1024):
+    total = 0
+    for part in image_parts(messages):
+        size = png_size(part)
+        if not size or not all(size):
+            total += fallback
+            continue
+        width, height = size
+        scale = min(1.0, math.sqrt(max_pixels / (width * height)))
+        total += math.ceil(width * scale / patch) * math.ceil(height * scale / patch) + 2
     return total
 
 
@@ -141,7 +174,7 @@ class Engine:
             count = await self.token_count(broker, route, response.json())
             count += self.token_margin
             if self.count_images:
-                count += count_image_parts(body.get("messages")) * int(broker.container_spec(lease["model_name"]).get("image_tokens", 1024))
+                count += image_tokens(body.get("messages"), int(broker.container_spec(lease["model_name"]).get("image_tokens", 1024)))
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
             raise tokenizer_unavailable(exc) from exc
         return count
@@ -187,7 +220,7 @@ class LlamaCppEngine(Engine):
             response = await broker.client.post(route["base_url"] + "/tokenize", json={"content": prompt, "add_special": False, "parse_special": True}, timeout=30)
             response.raise_for_status()
             count = len(response.json()["tokens"]) + self.token_margin
-            count += count_image_parts(body.get("messages")) * int(broker.container_spec(lease["model_name"]).get("image_tokens", 1024))
+            count += image_tokens(body.get("messages"), int(broker.container_spec(lease["model_name"]).get("image_tokens", 1024)))
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
             raise tokenizer_unavailable(exc) from exc
         return count

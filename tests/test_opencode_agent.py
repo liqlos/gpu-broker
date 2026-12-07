@@ -57,6 +57,29 @@ class AgentResultTests(TestCase):
         self.assertEqual(cfg["permission"]["search_agent_*"], "deny")
 
 
+    def test_compaction_leaves_room_for_a_full_summary(self):
+        cfg = agent_config("http://localhost/lease", "qwen", 249036, 32768, False)
+        self.assertEqual(cfg["compaction"], {"auto": True, "background": False, "buffer": 62259})
+        self.assertNotIn("reserved", cfg["compaction"])
+        small = agent_config("http://localhost/lease", "qwen", 65536, 16384, False)
+        self.assertEqual(small["compaction"]["buffer"], 32768)
+
+    def test_vision_and_frame_reads_are_opt_in(self):
+        plain = agent_config("http://localhost/lease", "qwen", 8192, 4096, False)
+        self.assertEqual(plain["provider"]["local-broker"]["models"]["qwen"]["modalities"]["input"], ["text"])
+        self.assertNotIn("external_directory", plain["permission"])
+        seen = agent_config("http://localhost/lease", "qwen", 8192, 4096, False, vision=True, read_dirs=["/tmp/frames/"])
+        model = seen["provider"]["local-broker"]["models"]["qwen"]
+        self.assertEqual(model["modalities"]["input"], ["text", "image"])
+        self.assertTrue(model["attachment"])
+        self.assertEqual(seen["permission"]["external_directory"], {"*": "deny", "/tmp/frames/**": "allow"})
+        self.assertIn("read tool", seen["agent"]["broker-worker"]["prompt"])
+
+    def test_history_reads_count_the_shell_tool(self):
+        from opencode_agent import run_facts
+        history = json.dumps({"type": "tool_use", "part": {"tool": "shell", "state": {"input": {"command": "git log -5"}}}})
+        self.assertEqual(run_facts(history)["history_reads"], ["git log -5"])
+
     def test_unicode_line_separators_do_not_split_events(self):
         history = json.dumps({"type": "text", "part": {"text": "first\u2028second\x85third"}}, ensure_ascii=False)
         self.assertEqual(parse_events(history), ("first\u2028second\x85third", ""))
