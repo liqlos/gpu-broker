@@ -59,7 +59,7 @@ def validate(config):
     return problems
 
 
-def llm_gate_reason(policy, job_class, busy, llm_loaded, llm_idle_seconds, quiet_since_demand, demand_seen):
+def llm_gate_reason(policy, job_class, busy, llm_loaded, llm_idle_seconds, quiet_since_demand, demand_seen, idle_needed=None, ignore_demand=False):
     if busy:
         parts = []
         if busy.get("active_requests"):
@@ -71,12 +71,82 @@ def llm_gate_reason(policy, job_class, busy, llm_loaded, llm_idle_seconds, quiet
         if busy.get("active_batches"):
             parts.append(f"{len(busy['active_batches'])} batch(es)")
         return "LLM work in flight on these cards: " + (", ".join(parts) or "busy")
-    if job_class == "background" and demand_seen and quiet_since_demand < policy.demand_quiet:
+    if job_class == "background" and demand_seen and not ignore_demand and quiet_since_demand < policy.demand_quiet:
         return f"background waits {int(policy.demand_quiet - quiet_since_demand)} s more after the last LLM request that a queue job blocked"
-    needed = policy.llm_idle.get(job_class, 0)
+    needed = policy.llm_idle.get(job_class, 0) if idle_needed is None else idle_needed
     if needed and llm_loaded and llm_idle_seconds < needed:
         return f"LLM is loaded and was used {int(llm_idle_seconds)} s ago; {job_class} jobs start after {needed} s of LLM idleness"
     return None
+
+
+HOUR = 3600
+WINDOW_PATTERN = re.compile(r"(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})")
+
+
+def parse_window(text):
+    match = WINDOW_PATTERN.fullmatch(str(text).strip())
+    if not match:
+        raise ValueError("use a window like 01:00-07:00 (local time, may wrap midnight)")
+    h1, m1, h2, m2 = (int(part) for part in match.groups())
+    if h1 > 23 or h2 > 23 or m1 > 59 or m2 > 59:
+        raise ValueError("bad time of day in the window")
+    if (h1, m1) == (h2, m2):
+        raise ValueError("the window is empty: start and end are equal")
+    return h1 * 60 + m1, h2 * 60 + m2
+
+
+def normalize_window(text):
+    start, end = parse_window(text)
+    return f"{start // 60:02d}:{start % 60:02d}-{end // 60:02d}:{end % 60:02d}"
+
+
+def in_window(window, now_ts):
+    if not window:
+        return False
+    try:
+        start, end = parse_window(window)
+    except ValueError:
+        return False
+    moment = datetime.fromtimestamp(now_ts)
+    minutes = moment.hour * 60 + moment.minute
+    if start < end:
+        return start <= minutes < end
+    return minutes >= start or minutes < end
+
+
+def chunk_for(job, shadow, now):
+    max_seconds = int(job["max_seconds"])
+    if shadow is None or now + max_seconds <= shadow:
+        return max_seconds
+    chunk = job.get("min_chunk_seconds")
+    if not chunk or not job.get("signal_before_seconds"):
+        return None
+    gap = shadow - now
+    if gap < chunk:
+        return None
+    return int(min(gap, max_seconds))
+
+
+def recent_stamps(stamps, now, window=HOUR):
+    return [stamp for stamp in stamps if 0 <= now - stamp < window]
+
+
+def rate_limit_reached(limit, stamps, now, window=HOUR):
+    limit = int(limit or 0)
+    return limit > 0 and len(recent_stamps(stamps, now, window)) >= limit
+
+
+def unload_limit_reason(limit, stamps, now):
+    if rate_limit_reached(limit, stamps, now):
+        return f"waits: LLM unload limit reached ({int(limit)} per hour)"
+    return None
+
+
+def lost_work(job, now):
+    if now is None:
+        return 0.0
+    since = max(job.get("saved_at") or 0.0, job.get("started") or 0.0)
+    return max(0.0, now - since)
 
 
 WORKTREE_MARK = "/.claude/worktrees/"
@@ -176,7 +246,7 @@ def parse_deadline(value, now):
         raise ValueError("use a duration like 24h, a time like 18:30 or an ISO time")
 
 
-def plan_preemption(policy, requester, session, wanted, need, view, jobs, now_states=("preempting", "cancelling"), now=None, min_run=0, now_ignores_min_run=False, requester_deadline=None):
+def plan_preemption(policy, requester, session, wanted, need, view, jobs, now_states=("preempting", "cancelling"), now=None, min_run=0, now_ignores_min_run=False, requester_deadline=None, protect_background=False):
     free, incoming, victims, holds = set(), set(), {}, {}
     for card, info in view.items():
         if wanted is not None and card not in wanted:
@@ -190,7 +260,8 @@ def plan_preemption(policy, requester, session, wanted, need, view, jobs, now_st
             elif other["state"] == "running" and policy.can_preempt(requester, other["class"], other["preemptible"]):
                 young = min_run and now is not None and other.get("started") is not None and now - other["started"] < min_run and not (requester == "now" and now_ignores_min_run)
                 earlier = requester_deadline is not None and other.get("deadline") is not None and other["deadline"] < requester_deadline
-                if not young and not earlier:
+                shielded = protect_background and requester != "now" and other["class"] == "background"
+                if not young and not earlier and not shielded:
                     victims.setdefault(other["id"], set()).add(card)
         elif info["state"] == "queue":
             holder = info["hold"]
@@ -209,7 +280,7 @@ def plan_preemption(policy, requester, session, wanted, need, view, jobs, now_st
             break
         release.append(holder)
         missing -= len(cards)
-    order = sorted(victims, key=lambda job_id: (CLASSES[jobs[job_id]["class"]], -(jobs[job_id]["started"] or 0)))
+    order = sorted(victims, key=lambda job_id: (CLASSES[jobs[job_id]["class"]], lost_work(jobs[job_id], now), -(jobs[job_id]["started"] or 0)))
     chosen = []
     for job_id in order:
         if missing <= 0:

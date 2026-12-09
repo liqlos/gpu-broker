@@ -1,8 +1,11 @@
 import asyncio
 import json
+import os
+import signal
 import tempfile
 import time
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -92,11 +95,13 @@ class FakeRunner:
         self.launch_gate = None
         self.launch_error = None
         self.unknown = set()
+        self.limits = {}
 
     async def launch(self, unit, job_dir, cwd, env, max_seconds, grace_seconds):
         if self.launch_gate is not None:
             await self.launch_gate.wait()
         self.units[unit] = {"dir": job_dir, "env": env, "alive": True}
+        self.limits[unit] = max_seconds
         self.launched.append((unit, env))
         if self.launch_error:
             raise RuntimeError(self.launch_error)
@@ -1301,6 +1306,341 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         await again.close()
 
 
+    def finish_at(self, queue, job_id, code, at):
+        self.runner.finish(queue.job(job_id)["unit"], code)
+        os.utime(queue.state_dir / job_id / "exit", (at, at))
+
+    async def run_to_signal(self, clock, **spec):
+        job = await self.submit(max_runtime="10m", signal_before="2m", hold=0, **spec)
+        await self.settle()
+        started = self.queue.job(job["id"])["started"]
+        clock[0] = started + 481
+        await self.settle()
+        return job["id"], started
+
+    async def test_signal_before_is_sent_once_at_the_right_time(self):
+        clock = self.use_clock()
+        job = await self.submit(max_runtime="10m", signal_before="2m", hold=0)
+        await self.settle()
+        started = self.queue.job(job["id"])["started"]
+        unit = self.unit_of(job["id"])
+        clock[0] = started + 479
+        await self.settle()
+        self.assertEqual(self.runner.signals, [])
+        clock[0] = started + 481
+        await self.settle()
+        await self.settle()
+        self.assertEqual(self.runner.signals, [(unit, "SIGTERM")])
+        self.assertEqual(len(self.events("signal_sent", job["id"])), 1)
+        self.assertEqual(self.queue.job(job["id"])["state"], "running")
+        again = await self.reconfigure()
+        again.clock = lambda: clock[0]
+        await self.settle()
+        self.assertEqual(self.runner.signals, [(unit, "SIGTERM")])
+
+    async def test_signal_usr1_is_sent_when_asked(self):
+        clock = self.use_clock()
+        job_id, _ = await self.run_to_signal(clock, signal="usr1")
+        self.assertEqual(self.runner.signals, [(self.unit_of(job_id), "SIGUSR1")])
+        self.assertEqual(self.queue.public(self.queue.job(job_id))["signal_name"], "SIGUSR1")
+
+    async def requeue_after_signal(self, code, **spec):
+        clock = self.use_clock()
+        job_id, started = await self.run_to_signal(clock, **spec)
+        self.finish_at(self.queue, job_id, code, started + 490)
+        await self.settle()
+        current = self.queue.job(job_id)
+        self.assertEqual((current["state"], current["attempts"]), ("running", 2))
+        self.assertAlmostEqual(current["used_seconds"], 490, delta=1)
+        self.assertEqual(self.runner.launched[-1][1]["GPUQ_ATTEMPT"], "2")
+        events = self.events("requeued_before_limit", job_id)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["exit_code"], code)
+        self.assertEqual(self.queue.public(current)["total_budget_seconds"], 1800)
+
+    async def test_exit_zero_after_the_signal_requeues_the_job(self):
+        await self.requeue_after_signal(0)
+
+    async def test_exit_143_after_the_signal_requeues_the_job(self):
+        await self.requeue_after_signal(143)
+
+    async def test_shell_killed_by_usr1_after_the_signal_requeues_the_job(self):
+        await self.requeue_after_signal(138, signal="usr1")
+
+    async def test_exit_138_after_a_term_signal_is_a_failure(self):
+        clock = self.use_clock()
+        job_id, started = await self.run_to_signal(clock)
+        self.finish_at(self.queue, job_id, 138, started + 490)
+        await self.settle()
+        self.assertEqual(self.queue.job(job_id)["state"], "failed")
+
+    async def test_job_ends_timed_out_when_the_budget_is_used_up(self):
+        clock = self.use_clock()
+        job_id, started = await self.run_to_signal(clock, total_budget="12m")
+        self.finish_at(self.queue, job_id, 143, started + 490)
+        await self.settle()
+        self.assertEqual(self.queue.job(job_id)["state"], "running")
+        started = self.queue.job(job_id)["started"]
+        clock[0] = started + 481
+        await self.settle()
+        self.finish_at(self.queue, job_id, 143, started + 490)
+        await self.settle()
+        current = self.queue.job(job_id)
+        self.assertEqual(current["state"], "timed_out")
+        self.assertIn("total budget", current["reason"])
+        self.assertAlmostEqual(current["used_seconds"], 980, delta=1)
+        self.assertEqual(len(self.events("requeued_before_limit", job_id)), 1)
+
+    async def test_no_requeue_when_no_signal_was_sent(self):
+        clock = self.use_clock()
+        early = await self.submit(max_runtime="10m", signal_before="2m", hold=0)
+        await self.settle()
+        started = self.queue.job(early["id"])["started"]
+        self.finish_at(self.queue, early["id"], 143, started + 100)
+        await self.settle()
+        self.assertEqual(self.queue.job(early["id"])["state"], "failed")
+        late = await self.submit(max_runtime="10m", signal_before="2m", hold=0)
+        await self.settle()
+        started = self.queue.job(late["id"])["started"]
+        clock[0] = started + 601
+        self.runner.units[self.unit_of(late["id"])]["alive"] = False
+        await self.settle()
+        self.assertEqual(self.queue.job(late["id"])["state"], "timed_out")
+        self.assertEqual(self.events("requeued_before_limit"), [])
+
+    async def test_service_timeout_after_the_signal_stays_timed_out(self):
+        clock = self.use_clock()
+        job_id, started = await self.run_to_signal(clock)
+        self.finish_at(self.queue, job_id, 143, started + 600)
+        (self.queue.job_dir(job_id) / "service-result").write_text("timeout\n")
+        await self.settle()
+        self.assertEqual(self.queue.job(job_id)["state"], "timed_out")
+
+    async def test_chunk_and_signal_options_are_validated(self):
+        for spec in ({"min_chunk": "5m"}, {"signal": "usr1"}, {"total_budget": "1h"}, {"signal_before": "10m"}, {"signal_before": "0"}, {"signal_before": "2m", "signal": "kill"}, {"signal_before": "2m", "total_budget": "5m"}, {"signal_before": "2m", "min_chunk": "1m"}, {"signal_before": "2m", "min_chunk": "20m"}, {"signal_before": "soon"}):
+            with self.assertRaises(HTTPException, msg=spec) as caught:
+                await self.submit(max_runtime="10m", **spec)
+            self.assertEqual(caught.exception.status_code, 422)
+        plain = await self.submit(max_runtime="10m")
+        self.assertEqual((plain["signal_before_seconds"], plain["total_budget_seconds"], plain["min_chunk_seconds"], plain["window"]), (None, None, None, None))
+        capped = await self.reconfigure(max_runtime_seconds=1200)
+        job = await capped.submit({"command": "x", "cwd": self.tmp.name, "max_runtime": "10m", "signal_before": "1m"})
+        self.assertEqual(job["total_budget_seconds"], 1200)
+        with self.assertRaises(HTTPException):
+            await capped.submit({"command": "x", "cwd": self.tmp.name, "max_runtime": "10m", "signal_before": "1m", "total_budget": "30m"})
+
+    async def test_min_chunk_job_starts_in_a_short_gap_with_the_gap_as_its_limit(self):
+        clock = self.use_clock()
+        first = await self.submit(gpu_ids=[0], max_runtime="30m", hold=0)
+        await self.settle()
+        wide = await self.submit(gpus=2)
+        chunked = await self.submit(max_runtime="2h", signal_before="1m", min_chunk="10m", hold=0)
+        await self.settle()
+        self.assertEqual(self.queue.job(wide["id"])["state"], "queued")
+        current = self.queue.job(chunked["id"])
+        self.assertEqual(current["state"], "running")
+        self.assertEqual(current["attempt_limit_seconds"], 1800)
+        self.assertEqual(self.runner.limits[current["unit"]], 1800)
+        self.assertEqual(self.runner.launched[-1][1]["GPUQ_DEADLINE"], str(int(clock[0] + 1800)))
+        self.assertAlmostEqual(self.queue.public(current)["deadline"], clock[0] + 1800, delta=1)
+        self.assertEqual(self.queue.job(first["id"])["state"], "running")
+        started = current["started"]
+        clock[0] = started + 1800 - 60 + 1
+        await self.settle()
+        self.assertEqual(self.runner.signals, [(current["unit"], "SIGTERM")])
+        self.finish_at(self.queue, chunked["id"], 143, started + 1745)
+        await self.settle()
+        self.assertEqual(len(self.events("requeued_before_limit", chunked["id"])), 1)
+        self.assertEqual(self.queue.job(wide["id"])["state"], "queued")
+
+    async def test_min_chunk_job_waits_when_the_gap_is_shorter_than_its_chunk(self):
+        self.use_clock()
+        await self.submit(gpu_ids=[0], max_runtime="30m", hold=0)
+        await self.settle()
+        await self.submit(gpus=2)
+        chunked = await self.submit(max_runtime="2h", signal_before="1m", min_chunk="40m", hold=0)
+        plain = await self.submit(max_runtime="2h", hold=0)
+        await self.settle()
+        for job in (chunked, plain):
+            self.assertEqual(self.queue.job(job["id"])["state"], "queued")
+            self.assertIn("waits behind job", self.queue.public(self.queue.job(job["id"]))["reason"])
+
+    async def test_victim_with_least_lost_work_is_preempted_first(self):
+        clock = self.use_clock()
+        saver = await self.submit(**{"class": "background"}, gpu_ids=[0], grace=1)
+        loser = await self.submit(**{"class": "background"}, gpu_ids=[1], grace=1)
+        await self.settle()
+        for job in (saver, loser):
+            self.runner.exit_on_term[self.unit_of(job["id"])] = 143
+        self.assertTrue(self.runner.launched[0][1]["GPUQ_CHECKPOINT_MARK"].endswith("/checkpoint/.saved"))
+        clock[0] += 1000
+        mark = self.queue.state_dir / saver["id"] / "checkpoint" / ".saved"
+        mark.write_text("")
+        os.utime(mark, (clock[0] - 10, clock[0] - 10))
+        await self.submit()
+        await self.settle(6)
+        self.assertEqual(self.queue.job(saver["id"])["state"], "queued")
+        self.assertEqual(self.queue.job(loser["id"])["state"], "running")
+
+    async def test_window_gives_a_background_job_a_short_llm_silence(self):
+        clock = self.use_clock()
+        clock[0] = datetime(2026, 12, 9, 12, 30).timestamp()
+        self.broker.loaded = 1
+        self.broker.last_model_activity = time.monotonic() - 100
+        self.queue.llm_demand_at = time.monotonic() - 10
+        plain = await self.submit(**{"class": "background"}, gpu_ids=[0])
+        inside = await self.submit(**{"class": "background"}, gpu_ids=[1], window="11:00-14:00")
+        await self.settle()
+        self.assertEqual(self.queue.job(inside["id"])["state"], "running")
+        self.assertEqual(self.queue.job(plain["id"])["state"], "queued")
+        self.assertIn("after the last LLM request", self.queue.public(self.queue.job(plain["id"]))["reason"])
+        self.assertEqual(self.queue.public(self.queue.job(inside["id"]))["window"], "11:00-14:00")
+
+    async def test_window_outside_or_wrapping_midnight(self):
+        clock = self.use_clock()
+        clock[0] = datetime(2026, 12, 9, 12, 30).timestamp()
+        self.broker.loaded = 1
+        self.broker.last_model_activity = time.monotonic() - 100
+        outside = await self.submit(**{"class": "background"}, gpu_ids=[0], window="01:00-07:00")
+        wrapped = await self.submit(**{"class": "background"}, gpu_ids=[1], window="22:00-13:00")
+        await self.queue.tick()
+        await self.queue.start_task
+        self.assertEqual(self.queue.job(outside["id"])["state"], "queued")
+        self.assertIn("start after 600 s", self.queue.public(self.queue.job(outside["id"]))["reason"])
+        self.assertEqual(self.queue.job(wrapped["id"])["state"], "running")
+
+    async def test_window_idle_is_configurable_and_does_not_help_other_classes(self):
+        queue = await self.reconfigure(window_llm_idle_seconds=200)
+        clock = self.use_clock(queue)
+        clock[0] = datetime(2026, 12, 9, 12, 30).timestamp()
+        self.broker.loaded = 1
+        self.broker.last_model_activity = time.monotonic() - 100
+        job = await queue.submit({"command": "x", "cwd": self.tmp.name, "max_runtime": "1h", "class": "background", "window": "12:00-13:00"})
+        await self.settle()
+        self.assertIn("start after 200 s", queue.public(queue.job(job["id"]))["reason"])
+        self.broker.last_model_activity = time.monotonic() - 250
+        await self.settle()
+        self.assertEqual(queue.job(job["id"])["state"], "running")
+
+    async def test_window_validation_normalisation_and_change(self):
+        for window in ("25:00-26:00", "1-2", "10:00-10:00", "10:00", "ab:cd-ef:gh", "10:61-11:00"):
+            with self.assertRaises(HTTPException, msg=window) as caught:
+                await self.submit(window=window)
+            self.assertEqual(caught.exception.status_code, 422)
+        job = await self.submit(**{"class": "background"}, window="1:00 - 7:30")
+        self.assertEqual(job["window"], "01:00-07:30")
+        changed = await self.queue.change(job["id"], {"window": "22:00-06:00"})
+        self.assertEqual(changed["window"], "22:00-06:00")
+        with self.assertRaises(HTTPException):
+            await self.queue.change(job["id"], {"window": "nope"})
+        self.assertIsNone((await self.queue.change(job["id"], {"window": "none"}))["window"])
+
+    async def test_unload_limit_holds_back_jobs_below_now_and_rebuilds_after_restart(self):
+        queue = await self.reconfigure(max_llm_unloads_per_hour=2)
+        clock = self.use_clock(queue)
+        for _ in range(2):
+            self.broker.loaded = 1
+            job = await queue.submit({"command": "x", "cwd": self.tmp.name, "max_runtime": "1h", "hold": 0})
+            await self.settle()
+            self.assertEqual(queue.job(job["id"])["state"], "running")
+            self.runner.finish(queue.job(job["id"])["unit"], 0)
+            await self.settle()
+        self.assertEqual(len(self.events("llm_unloaded_for_job")), 2)
+        self.broker.loaded = 1
+        blocked = await queue.submit({"command": "x", "cwd": self.tmp.name, "max_runtime": "1h", "hold": 0})
+        await self.settle()
+        self.assertEqual(queue.job(blocked["id"])["state"], "queued")
+        self.assertEqual(queue.public(queue.job(blocked["id"]))["reason"], "waits: LLM unload limit reached (2 per hour)")
+        self.broker.loaded = 0
+        await self.settle()
+        self.assertEqual(queue.job(blocked["id"])["state"], "running")
+        self.runner.finish(queue.job(blocked["id"])["unit"], 0)
+        await self.settle()
+        self.broker.loaded = 1
+        urgent = await queue.submit({"command": "x", "cwd": self.tmp.name, "max_runtime": "1h", "hold": 0, "class": "now"})
+        await self.settle()
+        self.assertEqual(queue.job(urgent["id"])["state"], "running")
+        self.assertEqual(len(queue.unload_stamps), 3)
+        self.runner.finish(queue.job(urgent["id"])["unit"], 0)
+        await self.settle()
+        again = self.make_queue(max_llm_unloads_per_hour=2)
+        again.clock = lambda: clock[0]
+        self.assertEqual(len(again.unload_stamps), 3)
+        self.broker.loaded = 1
+        waiting = await again.submit({"command": "x", "cwd": self.tmp.name, "max_runtime": "1h", "hold": 0})
+        await again.tick()
+        self.assertEqual(again.job(waiting["id"])["state"], "queued")
+        clock[0] += 3601
+        await again.tick()
+        if again.start_task is not None:
+            await again.start_task
+        self.assertEqual(again.job(waiting["id"])["state"], "running")
+        await again.close()
+
+    async def test_unload_limit_is_off_by_default(self):
+        for _ in range(4):
+            self.broker.loaded = 1
+            job = await self.submit(hold=0)
+            await self.settle()
+            self.assertEqual(self.queue.job(job["id"])["state"], "running")
+            self.runner.finish(self.unit_of(job["id"]), 0)
+            await self.settle()
+        self.assertEqual(len(self.events("llm_unloaded_for_job")), 4)
+
+    async def test_preemption_limit_protects_background_jobs_but_not_from_now(self):
+        queue = await self.reconfigure(max_preemptions_per_hour=1)
+        clock = self.use_clock(queue)
+        background = [await queue.submit({"command": "x", "cwd": self.tmp.name, "max_runtime": "1h", "class": "background", "gpu_ids": [card], "grace": 1}) for card in (1, 0)]
+        await self.settle()
+        for job in background:
+            self.runner.exit_on_term[queue.job(job["id"])["unit"]] = 143
+        first = await queue.submit({"command": "y", "cwd": self.tmp.name, "max_runtime": "1h"})
+        await self.settle(6)
+        self.assertEqual(queue.job(first["id"])["state"], "running")
+        self.assertEqual(len(queue.preempt_stamps), 1)
+        second = await queue.submit({"command": "z", "cwd": self.tmp.name, "max_runtime": "1h"})
+        await self.settle(6)
+        self.assertEqual(queue.job(second["id"])["state"], "queued")
+        self.assertEqual(sorted(queue.job(job["id"])["state"] for job in background), ["queued", "running"])
+        urgent = await queue.submit({"command": "w", "cwd": self.tmp.name, "max_runtime": "1h", "class": "now"})
+        await self.settle(6)
+        self.assertEqual(queue.job(urgent["id"])["state"], "running")
+        self.assertEqual(len(queue.preempt_stamps), 2)
+        self.assertEqual([item["victim_class"] for item in self.events("queue_preemption")], ["background", "background"])
+        again = self.make_queue(max_preemptions_per_hour=1)
+        again.clock = lambda: clock[0]
+        self.assertEqual(len(again.preempt_stamps), 2)
+        self.assertTrue(again.preempt_limits()["protect_background"])
+        clock[0] += 3601
+        self.assertFalse(again.preempt_limits()["protect_background"])
+        await again.close()
+
+    async def test_preemption_limit_is_off_by_default(self):
+        self.assertFalse(self.queue.preempt_limits()["protect_background"])
+
+    async def test_stage_one_database_is_migrated_in_place(self):
+        import sqlite3
+        path = self.dir / "stage1.sqlite3"
+        old = sqlite3.connect(path)
+        old.executescript("""
+            CREATE TABLE queue_jobs (id TEXT PRIMARY KEY, idempotency_key TEXT UNIQUE, name TEXT NOT NULL, project TEXT NOT NULL, command TEXT NOT NULL, cwd TEXT NOT NULL, env TEXT NOT NULL, gpus_count INTEGER NOT NULL, gpu_ids TEXT, class TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, max_seconds INTEGER NOT NULL, preemptible INTEGER NOT NULL, grace_seconds INTEGER NOT NULL, hold_seconds INTEGER NOT NULL, after_job TEXT, session_id TEXT, host_session_id TEXT, session_cwd TEXT, wake TEXT NOT NULL, note TEXT, state TEXT NOT NULL, reason TEXT, attempts INTEGER NOT NULL DEFAULT 0, cards TEXT, reservation_id TEXT, unit TEXT, submitted REAL NOT NULL, started REAL, finished REAL, exit_code INTEGER, gpu_seconds REAL NOT NULL DEFAULT 0, updated REAL NOT NULL, vram_mb INTEGER, shareable INTEGER NOT NULL DEFAULT 0, peak_vram_mb INTEGER, share_profile TEXT, deadline REAL, escalate_to TEXT, deadline_from REAL, preemptions INTEGER NOT NULL DEFAULT 0);
+            INSERT INTO queue_jobs(id,name,project,command,cwd,env,gpus_count,class,max_seconds,preemptible,grace_seconds,hold_seconds,wake,state,submitted,updated,preemptions) VALUES('stage1','n','p','echo','/tmp','{}',1,'background',600,1,60,0,'none','queued',1000,1000,2);
+        """)
+        old.close()
+        queue = self.make_queue(db_path=str(path))
+        columns = {row["name"] for row in queue.db.execute("PRAGMA table_info(queue_jobs)").fetchall()}
+        self.assertTrue({"signal_before_seconds", "signal_name", "total_budget_seconds", "used_seconds", "min_chunk_seconds", "attempt_limit_seconds", "run_window"} <= columns)
+        row = queue.job("stage1")
+        self.assertEqual((row["used_seconds"], row["signal_before_seconds"], row["run_window"], row["preemptions"]), (0, None, None, 2))
+        item = queue.public(row)
+        self.assertEqual((item["window"], item["signal_before_seconds"], item["used_seconds"], item["min_chunk_seconds"]), (None, None, 0, None))
+        self.assertEqual(queue.attempt_limit(row), 600)
+        self.assertEqual([job["id"] for job in queue.ordered_queue()], ["stage1"])
+        await queue.close()
+        again = self.make_queue(db_path=str(path))
+        await again.close()
+
+
 class RealBrokerQueueTests(unittest.IsolatedAsyncioTestCase):
     async def test_llm_request_blocked_by_queue_reservation_preempts_background_job(self):
         import test_gpu_reservations as reservations
@@ -1361,6 +1701,38 @@ class SystemdRunnerScriptTests(unittest.IsolatedAsyncioTestCase):
                 self.assertGreaterEqual(time.monotonic() - began, 2.5)
                 self.assertEqual(marker.read_text(), "ok")
                 self.assertTrue((job_dir / "exit").exists())
+            finally:
+                if process.returncode is None:
+                    process.kill()
+                    await process.wait()
+
+
+    async def test_usr1_is_forwarded_to_the_job_process_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job_dir = Path(tmp)
+            got = job_dir / "usr1"
+            (job_dir / "command.sh").write_text(
+                "python3 -c 'import signal, sys, time, pathlib\n"
+                "def hit(*_):\n"
+                f"    pathlib.Path(\"{got}\").write_text(\"ok\")\n"
+                "    sys.exit(0)\n"
+                "signal.signal(signal.SIGUSR1, hit)\n"
+                f"pathlib.Path(\"{job_dir / 'started'}\").write_text(\"ok\")\n"
+                "time.sleep(60)'\n",
+                encoding="utf-8",
+            )
+            await gpu_queue.SystemdRunner(executable="true").launch("unit", job_dir, tmp, {}, 60, 30)
+            process = await asyncio.create_subprocess_exec("/bin/bash", str(job_dir / "runner.sh"), env={"GPUQ_DIR": str(job_dir), "PATH": "/usr/bin:/bin", "HOME": tmp}, cwd=tmp, stdin=asyncio.subprocess.DEVNULL)
+            try:
+                for _ in range(200):
+                    if (job_dir / "started").exists():
+                        break
+                    await asyncio.sleep(0.05)
+                self.assertTrue((job_dir / "started").exists())
+                process.send_signal(signal.SIGUSR1)
+                await asyncio.wait_for(process.wait(), 15)
+                self.assertEqual(got.read_text(), "ok")
+                self.assertIn((job_dir / "exit").read_text().strip(), ("0", "138"))
             finally:
                 if process.returncode is None:
                     process.kill()

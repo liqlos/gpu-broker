@@ -86,6 +86,10 @@ def show(job, log=True):
         print(f"  due by: {time.strftime('%Y-%m-%d %H:%M', time.localtime(job['due_by']))}, escalates to {job.get('escalate_to') or 'default cap'}")
     if job.get("effective_class") and job["effective_class"] != job["class"]:
         print(f"  effective class: {job['effective_class']} (stored {job['class']})")
+    if job.get("window"):
+        print(f"  window: {job['window']} (local time)")
+    if job.get("signal_before_seconds"):
+        print(f"  signal: {job.get('signal_name')} {span(job['signal_before_seconds'])} before the limit; budget {span(job.get('total_budget_seconds'))}, used {span(job.get('used_seconds'))}" + (f"; min chunk {span(job['min_chunk_seconds'])}" if job.get("min_chunk_seconds") else ""))
     for key in ("command", "cwd", "note", "log_path", "result_path", "checkpoint_dir"):
         if job.get(key):
             print(f"  {key}: {job[key]}")
@@ -118,7 +122,10 @@ def cmd_submit(args):
             "name": args.name, "max_runtime": args.max, "grace": args.grace, "hold": args.hold, "wake": args.wake,
             "after": args.after, "note": args.note, "priority": args.priority, "idempotency_key": args.key,
             "session_id": os.environ.get("CLAUDE_CODE_SESSION_ID"), "host_session_id": os.environ.get("CLAUDE_CODE_HOST_SESSION_ID"),
-            "session_cwd": os.getcwd(), "deadline": args.deadline, "escalate_to": args.escalate_to}
+            "session_cwd": os.getcwd(), "deadline": args.deadline, "escalate_to": args.escalate_to,
+            "window": args.window, "signal_before": args.signal_before, "signal": args.signal, "total_budget": args.total_budget, "min_chunk": args.min_chunk}
+    if args.min_chunk and not args.signal_before:
+        sys.exit("gpuq submit: --min-chunk needs --signal-before, the job must be told to stop and save a checkpoint")
     if args.preemptible is not None:
         body["preemptible"] = args.preemptible == "yes"
     if args.vram:
@@ -244,7 +251,7 @@ def cmd_cancel(args):
 
 
 def cmd_set(args):
-    body = {"class": args.cls, "priority": args.priority, "max_runtime": args.max, "note": args.note, "deadline": args.deadline, "escalate_to": args.escalate_to}
+    body = {"class": args.cls, "priority": args.priority, "max_runtime": args.max, "note": args.note, "deadline": args.deadline, "escalate_to": args.escalate_to, "window": args.window}
     if args.preemptible is not None:
         body["preemptible"] = args.preemptible == "yes"
     print(line(call("POST", f"/v1/queue/jobs/{args.job}", {key: value for key, value in body.items() if value is not None})))
@@ -282,6 +289,11 @@ def main():
     p.add_argument("--after", help="start only after this job succeeded")
     p.add_argument("--deadline", help="when the result is needed: a duration from now (24h), a time of day (18:30, the next one) or an ISO time; the job rises one class step per hour once it is due to start, up to --escalate-to")
     p.add_argument("--escalate-to", dest="escalate_to", choices=["now", "normal", "background"], help="highest class the deadline or aging may raise this job to (default normal; now only when you ask for it)")
+    p.add_argument("--window", help="HH:MM-HH:MM local time (may wrap midnight): inside it a background job needs only a short LLM silence (window_llm_idle_seconds, 60 s) instead of 10 min and ignores the wait after an LLM request")
+    p.add_argument("--signal-before", dest="signal_before", help="send SIGTERM (or SIGUSR1 with --signal usr1) to the job's process group this long before --max, e.g. 5m; the job saves a checkpoint and exits 0 or 143 and is requeued until --total-budget is used up; reaching --max without the signal stays timed_out")
+    p.add_argument("--signal", choices=["term", "usr1"], help="signal for --signal-before (default term)")
+    p.add_argument("--total-budget", dest="total_budget", help="sum of run time over all attempts of a --signal-before job (default 3 x --max, never above max_runtime_seconds)")
+    p.add_argument("--min-chunk", dest="min_chunk", help="needs --signal-before: the job may start in a gap shorter than --max (before a waiting job needs the cards) if the gap is at least this long; it stops at the gap end through the signal and is requeued")
     p.add_argument("--note", help="what to do with the result; shown to the session when it is woken")
     p.add_argument("--priority", type=int, help="-100..100, order inside a class")
     p.add_argument("--key", help="idempotency key: the same key returns the same job")
@@ -321,6 +333,7 @@ def main():
     p.add_argument("--note")
     p.add_argument("--deadline", help="duration from now, time of day, ISO time, or none to clear")
     p.add_argument("--escalate-to", dest="escalate_to", choices=["now", "normal", "background"])
+    p.add_argument("--window", help="HH:MM-HH:MM local time, or none to clear")
     p.add_argument("--preemptible", choices=["yes", "no"])
     p.set_defaults(func=cmd_set)
     p = sub.add_parser("done", help="give back cards held for this session's follow-up")
