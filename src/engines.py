@@ -1,5 +1,6 @@
 import base64
 import json
+import logging
 import math
 import re
 import time
@@ -125,6 +126,15 @@ def require_messages(body):
     return messages
 
 
+def log_tokenizer_failure(exc, payload):
+    detail = ""
+    response = getattr(exc, "response", None)
+    if response is not None:
+        detail = response.text[:500]
+    text = re.sub(r"base64,[A-Za-z0-9+/=]{64,}", "base64,<elided>", json.dumps(payload, default=str))
+    logging.getLogger("broker.tokenizer").warning("tokenizer failure %r %s payload=%s", exc, detail, text[-3000:])
+
+
 def tokenizer_unavailable(exc):
     return HTTPException(503, {"reason": "tokenizer_unavailable", "requested": {}, "available": {}, "limiting_factor": "backend_tokenizer", "retryable": True, "alternatives": [{"action": "retry"}]})
 
@@ -176,6 +186,7 @@ class Engine:
             if self.count_images:
                 count += image_tokens(body.get("messages"), int(broker.container_spec(lease["model_name"]).get("image_tokens", 1024)))
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+            log_tokenizer_failure(exc, payload)
             raise tokenizer_unavailable(exc) from exc
         return count
 

@@ -101,3 +101,24 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class QEngineImageCountTests(unittest.TestCase):
+    def test_count_body_keeps_image_parts_in_user_and_tool_messages(self):
+        from engines import qengine_count_body
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        messages = [
+            {"role": "user", "content": "look"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "ok"}, image]},
+            {"role": "user", "content": [{"type": "text", "text": "x"}, image]},
+        ]
+        payload = qengine_count_body({"messages": messages})
+        self.assertEqual(payload["messages"][2]["content"][0]["content"][1], image)
+        self.assertEqual(payload["messages"][3]["content"][1], image)
+
+    def test_failed_count_is_logged_with_backend_reply(self):
+        from engines import log_tokenizer_failure
+        with self.assertLogs("broker.tokenizer", "WARNING") as logs:
+            log_tokenizer_failure(ValueError("boom"), {"messages": [{"content": "data:image/png;base64," + "A" * 200}]})
+        self.assertIn("<elided>", logs.output[0])
