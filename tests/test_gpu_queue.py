@@ -143,7 +143,7 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.queue = self.make_queue()
 
     def make_queue(self, **settings):
-        config = {"gpu_queue": {"state_dir": str(self.dir), "db_path": str(self.dir / "queue.sqlite3"), "probe_seconds": 0, "renew_seconds": 0, "poll_seconds": 0.05, "card_preference": [1, 0], **settings}}
+        config = {"gpu_queue": {"state_dir": str(self.dir), "db_path": str(self.dir / "queue.sqlite3"), "probe_seconds": 0, "renew_seconds": 0, "poll_seconds": 0.05, "card_preference": [1, 0], "min_run_seconds": 0, **settings}}
 
         async def waker(job):
             self.woken.append(job["id"])
@@ -1036,6 +1036,269 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         first = await self.submit(idempotency_key="k1")
         second = await self.submit(idempotency_key="k1")
         self.assertEqual(first["id"], second["id"])
+
+    async def reconfigure(self, **settings):
+        await self.queue.close()
+        self.queue = self.make_queue(**settings)
+        return self.queue
+
+    def use_clock(self, queue=None):
+        self.clock = [time.time()]
+        (queue or self.queue).clock = lambda: self.clock[0]
+        return self.clock
+
+    def events(self, kind, job_id=None):
+        rows = self.queue.db.execute("SELECT job_id,detail FROM queue_events WHERE kind=?", (kind,)).fetchall()
+        return [json.loads(row["detail"] or "{}") for row in rows if job_id is None or row["job_id"] == job_id]
+
+    def finish_run(self, job_id, started, finished, cards=(0,)):
+        self.queue.update(job_id, state="succeeded", started=started, finished=finished, cards=json.dumps(list(cards)))
+
+    async def test_agent_usage_is_charged_to_the_owner_project(self):
+        now = time.time()
+        agent = await self.submit(project="agent-1", session_cwd="/home/x/Projects/soul")
+        self.finish_run(agent["id"], now - 3600, now - 10)
+        self.assertGreater(self.queue.usage("soul"), 3000)
+        self.assertEqual(self.queue.usage("agent-1"), 0)
+
+    async def test_agents_of_a_heavy_owner_queue_behind_a_light_owner(self):
+        self.probe.occupy(0)
+        self.probe.occupy(1)
+        now = time.time()
+        done = await self.submit(project="agent-0", session_cwd="/p/heavy")
+        self.finish_run(done["id"], now - 7200, now - 10, cards=(0, 1))
+        agent = await self.submit(project="agent-9", session_cwd="/p/heavy")
+        light = await self.submit(project="light")
+        order = [job["id"] for job in self.queue.ordered_queue()]
+        self.assertEqual(order, [light["id"], agent["id"]])
+
+    async def test_usage_decays_continuously(self):
+        queue = await self.reconfigure(usage_half_life_seconds=3600)
+        clock = self.use_clock(queue)
+        job = await queue.submit({"command": "x", "cwd": self.tmp.name, "max_runtime": "1h", "project": "p"})
+        self.finish_run(job["id"], clock[0] - 100, clock[0])
+        fresh = queue.usage("p")
+        clock[0] += 3600
+        self.assertAlmostEqual(queue.usage("p"), fresh / 2, delta=fresh * 0.01)
+        clock[0] += 3600 * 30
+        self.assertLess(queue.usage("p"), 1)
+
+    async def test_start_penalty_is_charged_at_start_and_decays_and_is_lost_on_restart(self):
+        queue = await self.reconfigure(usage_half_life_seconds=3600)
+        clock = self.use_clock(queue)
+        job = await queue.submit({"command": "x", "cwd": self.tmp.name, "max_runtime": "1h", "project": "p", "hold": 0})
+        await self.settle()
+        self.assertEqual(queue.job(job["id"])["state"], "running")
+        self.assertAlmostEqual(queue.usage("p"), 600, delta=5)
+        self.runner.finish(queue.job(job["id"])["unit"], 0)
+        await self.settle()
+        clock[0] += 3600
+        self.assertAlmostEqual(queue.usage("p"), 300, delta=15)
+        restarted = self.make_queue(usage_half_life_seconds=3600)
+        self.assertEqual(restarted.penalties, {})
+        await restarted.close()
+
+    async def test_start_penalty_spreads_a_burst_of_one_owner(self):
+        self.probe.occupy(0)
+        a1 = await self.submit(project="a")
+        a2 = await self.submit(project="a")
+        b1 = await self.submit(project="b")
+        self.queue.penalties["a"] = [(self.queue.now(), 600)]
+        order = [job["id"] for job in self.queue.ordered_queue()]
+        self.assertEqual(order[0], b1["id"])
+        self.assertEqual(order[1:], [a1["id"], a2["id"]])
+
+    async def test_aging_is_off_by_default(self):
+        clock = self.use_clock()
+        self.probe.occupy(0)
+        self.probe.occupy(1)
+        job = await self.submit(**{"class": "background"})
+        clock[0] += 30 * 86400
+        self.assertEqual(self.queue.ordered_queue()[0]["class"], "background")
+        self.assertEqual(self.queue.public(self.queue.job(job["id"]))["effective_class"], "background")
+
+    async def test_deadline_promotes_and_writes_one_event(self):
+        clock = self.use_clock()
+        self.probe.occupy(0)
+        self.probe.occupy(1)
+        job = await self.submit(**{"class": "background"}, deadline="10h")
+        stored = self.queue.job(job["id"])
+        self.assertAlmostEqual(stored["deadline"], clock[0] + 36000, delta=2)
+        await self.queue.tick()
+        self.assertEqual(self.events("promoted"), [])
+        clock[0] += 36000 - 3600 - 900 + 1
+        for _ in range(3):
+            await self.queue.tick()
+        events = self.events("promoted", job["id"])
+        self.assertEqual(events, [{"old": "background", "new": "normal", "stored": "background"}])
+        item = self.queue.public(self.queue.job(job["id"]))
+        self.assertEqual((item["class"], item["effective_class"]), ("background", "normal"))
+        clock[0] += 10 * 86400
+        await self.queue.tick()
+        self.assertEqual(len(self.events("promoted", job["id"])), 1)
+
+    async def test_promoted_job_starts_under_the_rules_of_its_new_class(self):
+        clock = self.use_clock()
+        self.broker.loaded = 1
+        self.broker.last_model_activity = time.monotonic() - 100
+        job = await self.submit(**{"class": "background"}, deadline="10h")
+        await self.settle()
+        self.assertEqual(self.queue.job(job["id"])["state"], "queued")
+        clock[0] += 36000 - 3600 - 900 + 1
+        await self.settle()
+        self.assertEqual(self.queue.job(job["id"])["state"], "running")
+        self.assertEqual(self.queue.started_class[job["id"]], "normal")
+
+    async def test_promoted_job_preempts_a_background_job_without_deadline(self):
+        clock = self.use_clock()
+        victim = await self.submit(**{"class": "background"}, gpus=2, grace=1)
+        await self.settle()
+        self.runner.exit_on_term[self.unit_of(victim["id"])] = 143
+        promoted = await self.submit(**{"class": "background"}, gpus=2, deadline="10h")
+        await self.settle()
+        self.assertEqual(self.queue.job(promoted["id"])["state"], "queued")
+        clock[0] += 36000 - 3600 - 900 + 1
+        await self.settle(6)
+        self.assertEqual(self.queue.job(promoted["id"])["state"], "running")
+        self.assertEqual(self.queue.job(victim["id"])["state"], "queued")
+
+    async def test_promoted_job_does_not_preempt_a_job_with_an_earlier_deadline(self):
+        clock = self.use_clock()
+        victim = await self.submit(**{"class": "background"}, gpus=2, grace=1, deadline="5h")
+        await self.settle()
+        self.runner.exit_on_term[self.unit_of(victim["id"])] = 143
+        promoted = await self.submit(**{"class": "background"}, gpus=2, deadline="8h")
+        clock[0] += 8 * 3600 - 3600 - 900 + 1
+        await self.settle(6)
+        self.assertEqual(self.queue.job(victim["id"])["state"], "running")
+        self.assertEqual(self.queue.job(promoted["id"])["state"], "queued")
+
+    async def test_escalation_cap_keeps_now_out_unless_asked(self):
+        clock = self.use_clock()
+        self.probe.occupy(0)
+        self.probe.occupy(1)
+        plain = await self.submit(**{"class": "background"}, deadline="2h")
+        asked = await self.submit(**{"class": "background"}, deadline="2h", escalate_to="now")
+        clock[0] += 3 * 86400
+        classes = {job["id"]: job["class"] for job in self.queue.ordered_queue()}
+        self.assertEqual(classes, {plain["id"]: "normal", asked["id"]: "now"})
+
+    async def test_due_jobs_go_in_deadline_order_before_the_normal_key(self):
+        clock = self.use_clock()
+        self.probe.occupy(0)
+        self.probe.occupy(1)
+        late = await self.submit(**{"class": "background"}, deadline="4h", priority=50)
+        early = await self.submit(**{"class": "background"}, deadline="3h")
+        plain = await self.submit(**{"class": "normal"}, priority=100)
+        clock[0] += 4 * 3600
+        order = [job["id"] for job in self.queue.ordered_queue()]
+        self.assertEqual(order, [early["id"], late["id"], plain["id"]])
+
+    async def test_dependent_job_ages_only_after_its_parent_succeeded(self):
+        queue = await self.reconfigure(age_after_seconds=100, age_step_seconds=100)
+        clock = self.use_clock(queue)
+        parent = await queue.submit({"command": "x", "cwd": self.tmp.name, "max_runtime": "1h", "hold": 0})
+        child = await queue.submit({"command": "y", "cwd": self.tmp.name, "max_runtime": "1h", "class": "background", "after": parent["id"]})
+        for _ in range(3):
+            await queue.tick()
+            if queue.start_task is not None:
+                await queue.start_task
+        clock[0] += 5000
+        self.assertEqual([job["class"] for job in queue.ordered_queue() if job["id"] == child["id"]], ["background"])
+        self.runner.finish(queue.job(parent["id"])["unit"], 0)
+        await queue.tick()
+        self.assertEqual(queue.job(parent["id"])["state"], "succeeded")
+        self.assertIsNotNone(queue.job(child["id"])["deadline_from"])
+        waited = queue.job(child["id"])["deadline_from"]
+        clock[0] = waited + 50
+        self.assertEqual(queue.effective_view(queue.job(child["id"]))["class"], "background")
+        clock[0] = waited + 100
+        self.assertEqual(queue.effective_view(queue.job(child["id"]))["class"], "normal")
+
+    async def test_min_run_protects_a_young_victim(self):
+        queue = await self.reconfigure(min_run_seconds=600)
+        clock = self.use_clock(queue)
+        victim = await queue.submit({"command": "x", "cwd": self.tmp.name, "max_runtime": "1h", "class": "background", "gpus": 2, "grace": 1})
+        for _ in range(3):
+            await queue.tick()
+            if queue.start_task is not None:
+                await queue.start_task
+        self.runner.exit_on_term[queue.job(victim["id"])["unit"]] = 143
+        urgent = await queue.submit({"command": "y", "cwd": self.tmp.name, "max_runtime": "1h", "gpus": 2})
+        for _ in range(3):
+            await queue.tick()
+        self.assertEqual(queue.job(victim["id"])["state"], "running")
+        clock[0] += 601
+        for _ in range(6):
+            await queue.tick()
+            if queue.start_task is not None:
+                await queue.start_task
+            for task in list(queue.kill_tasks.values()):
+                await task
+        self.assertEqual(queue.job(urgent["id"])["state"], "running")
+
+    async def test_preemption_limit_makes_the_job_non_preemptible(self):
+        queue = await self.reconfigure(max_preemptions=2)
+        job = await queue.submit({"command": "x", "cwd": self.tmp.name, "max_runtime": "1h", "class": "background", "gpus": 2, "grace": 1})
+        for _ in range(2):
+            await self.settle()
+            self.assertEqual(queue.job(job["id"])["state"], "running")
+            self.runner.exit_on_term[queue.job(job["id"])["unit"]] = 143
+            queue.admission_blocked({"model": "qwen"}, {})
+            await asyncio.sleep(0)
+            await self.settle()
+            queue.llm_demand_at = time.monotonic() - 10000
+        current = queue.job(job["id"])
+        self.assertEqual((current["preemptions"], current["preemptible"]), (2, 0))
+        self.assertEqual(len(self.events("preemption_limit", job["id"])), 1)
+        await self.settle()
+        self.assertEqual(queue.job(job["id"])["state"], "running")
+        queue.admission_blocked({"model": "qwen"}, {})
+        await asyncio.sleep(0)
+        await self.settle()
+        self.assertEqual(queue.job(job["id"])["state"], "running")
+
+    async def test_submit_validates_deadline_and_escalation(self):
+        for spec in ({"deadline": "2020-01-01T10:00"}, {"deadline": "soon"}, {"deadline": "-5m"}, {"escalate_to": "urgent"}, {"escalate_to": "background", "class": "normal"}, {"escalate_to": "normal", "class": "now"}):
+            with self.assertRaises(HTTPException, msg=spec) as caught:
+                await self.submit(**spec)
+            self.assertEqual(caught.exception.status_code, 422)
+        job = await self.submit(deadline="2h", escalate_to="now")
+        self.assertAlmostEqual(self.queue.job(job["id"])["deadline"], time.time() + 7200, delta=5)
+        self.assertEqual(job["escalate_to"], "now")
+
+    async def test_change_sets_clears_and_validates_deadline(self):
+        job = await self.submit(**{"class": "normal"})
+        changed = await self.queue.change(job["id"], {"deadline": "3h", "escalate_to": "now"})
+        self.assertAlmostEqual(changed["due_by"], time.time() + 10800, delta=5)
+        self.assertEqual(changed["escalate_to"], "now")
+        with self.assertRaises(HTTPException):
+            await self.queue.change(job["id"], {"deadline": "2020-01-01T10:00"})
+        with self.assertRaises(HTTPException):
+            await self.queue.change(job["id"], {"escalate_to": "background"})
+        cleared = await self.queue.change(job["id"], {"deadline": "none"})
+        self.assertIsNone(cleared["due_by"])
+
+    async def test_old_database_is_migrated_in_place(self):
+        import sqlite3
+        path = self.dir / "old.sqlite3"
+        old = sqlite3.connect(path)
+        old.executescript("""
+            CREATE TABLE queue_jobs (id TEXT PRIMARY KEY, idempotency_key TEXT UNIQUE, name TEXT NOT NULL, project TEXT NOT NULL, command TEXT NOT NULL, cwd TEXT NOT NULL, env TEXT NOT NULL, gpus_count INTEGER NOT NULL, gpu_ids TEXT, class TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, max_seconds INTEGER NOT NULL, preemptible INTEGER NOT NULL, grace_seconds INTEGER NOT NULL, hold_seconds INTEGER NOT NULL, after_job TEXT, session_id TEXT, host_session_id TEXT, session_cwd TEXT, wake TEXT NOT NULL, note TEXT, state TEXT NOT NULL, reason TEXT, attempts INTEGER NOT NULL DEFAULT 0, cards TEXT, reservation_id TEXT, unit TEXT, submitted REAL NOT NULL, started REAL, finished REAL, exit_code INTEGER, gpu_seconds REAL NOT NULL DEFAULT 0, updated REAL NOT NULL, vram_mb INTEGER, shareable INTEGER NOT NULL DEFAULT 0);
+            INSERT INTO queue_jobs(id,name,project,command,cwd,env,gpus_count,class,max_seconds,preemptible,grace_seconds,hold_seconds,wake,state,submitted,updated) VALUES('oldjob','n','p','echo','/tmp','{}',1,'background',600,1,60,0,'none','queued',1000,1000);
+        """)
+        old.close()
+        queue = self.make_queue(db_path=str(path))
+        columns = {row["name"] for row in queue.db.execute("PRAGMA table_info(queue_jobs)").fetchall()}
+        self.assertTrue({"deadline", "escalate_to", "deadline_from", "preemptions"} <= columns)
+        row = queue.job("oldjob")
+        self.assertEqual((row["deadline"], row["escalate_to"], row["deadline_from"], row["preemptions"]), (None, None, None, 0))
+        item = queue.public(row)
+        self.assertEqual((item["class"], item["effective_class"], item["preemptions"]), ("background", "background", 0))
+        self.assertEqual([job["id"] for job in queue.ordered_queue()], ["oldjob"])
+        await queue.close()
+        again = self.make_queue(db_path=str(path))
+        await again.close()
 
 
 class RealBrokerQueueTests(unittest.IsolatedAsyncioTestCase):

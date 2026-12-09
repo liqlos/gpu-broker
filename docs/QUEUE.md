@@ -8,13 +8,14 @@ All GPU work other than requests to the broker's LLM goes through the queue: tra
 gpuq submit --class normal --gpus 1 --max 2h --note "what to do with the result" -- ./run.sh
 gpuq wait <id>           # run in the background; exit 0 ok, 1 failed, 2 limit, 3 cancelled, 4 still running, 5 broker error
 gpuq status              # cards, running jobs, why each queued job waits
-gpuq ls [--all] | show <id> | log <id> [-f] | cancel <id> | set <id> --class C
+gpuq ls [--all] | show <id> | log <id> [-f] | cancel <id> | set <id> --class C --deadline D --escalate-to C
 gpuq done                # release cards held for this session
 ```
 
 - All options go before `--`. A compound command (`&&`, pipe, redirect) or one using `$GPUQ_*`: one single-quoted string.
 - `--max` is a hard limit per attempt (default 1 h; bare number = seconds). Always set it.
 - `--wait` on submit waits in the same call (id on the first line).
+- `--deadline <duration|HH:MM|ISO time>` says when the result is needed: `24h` counts from submission, `18:30` is the next such time, an ISO time is local unless it has an offset. The broker stores the absolute time and rejects one in the past. `--escalate-to now|normal|background` sets the highest class the deadline or aging may raise the job to (not lower than `--class`). `gpuq set <id> --deadline none` clears it. `gpuq show` and the API list `class` (as submitted), `effective_class`, `due_by`, `escalate_to` and `preemptions`.
 - Only `PATH`, `VIRTUAL_ENV`, `PYTHONPATH`, `HF_HOME`, `HF_HUB_CACHE`, `TRANSFORMERS_CACHE`, `TORCH_HOME`, `CONDA_PREFIX`, `LD_LIBRARY_PATH` pass through; others with `--env NAME=VALUE`.
 - The job folder must be inside `allowed_workspace_roots`. Exit 5 = broker unreachable: do not take the cards outside the queue.
 - Tools that reserve cards themselves (`gpu_reserve`) are not wrapped in the queue: inside a job their reservation would collide with the job's. Projects list such commands in their `AGENTS.md`.
@@ -28,7 +29,13 @@ gpuq done                # release cards held for this session
 | `normal` (default) | the user waits for the result | starts when cards are free and the LLM idle (unloads an LLM silent for 60 s); preempts `background` |
 | `background` | optional idea | starts after 10 min of LLM silence (15 min after an LLM request it blocked); preempted by any LLM request, `normal` or `now`, then requeued |
 
-Within a class: the project with fewer card-hours in the last 24 h first, then the earlier job; `--priority -100..100` reorders. `--after <id>` waits for that job's success (its failure cancels this one). Backfill: a single-card job may take a free card while a two-card job waits only if its `--max` ends first.
+Within a class: jobs that are due by their deadline first (earliest deadline first); then `--priority -100..100`; then the owner with less recent usage; then the earlier job. `--after <id>` waits for that job's success (its failure cancels this one). Backfill: a single-card job may take a free card while a two-card job waits only if its `--max` ends first.
+
+Fair sharing charges an owner, not the raw project. For a job whose project starts with `agent-` the owner is the repository of the session that started the agent (the folder before `/.claude/worktrees/`, else the session folder when it differs from the job folder, else the raw project). Usage is card-seconds decayed continuously with a half-life of `usage_half_life_seconds` (24 h), and each start adds `start_penalty_gpu_seconds` (600) to its owner, decaying the same way, so one burst of submissions does not take every start in a row. The penalty is kept in memory and is zero after a broker restart.
+
+Effective class. A job keeps the class it was submitted with; every scheduling decision (order, LLM idle wait, preemption rights and victim class, reservation class, holds) uses its effective class, recomputed each tick, and each change of a queued job's effective class writes a `promoted` event. A job with a deadline is raised one class step immediately when `now >= deadline - max - slack_seconds` (15 min) and one more step per `age_step_seconds` (1 h) after that. Without a deadline a job that has waited longer than `age_after_seconds` rises one step, then one more per `age_step_seconds`; `age_after_seconds` is 0, so aging is off. The cap is the job's `--escalate-to`, else `escalation_cap` (`normal`); `now` is reached only through the cap, and the cap never lowers the submitted class. A job with `--after` neither ages nor escalates until its parent has succeeded; from then on waiting and the escalation start (never earlier than that moment) count from the parent's end. A running job keeps the class it started with. A promoted job never preempts a running job with an earlier deadline.
+
+Preemption limits. A job that has run less than `min_run_seconds` (600) is not chosen as a victim by a queue job or `now` reservation (`now_ignores_min_run` lifts that for class `now`); an LLM request still preempts immediately. Each preemption adds to `preemptions`; at `max_preemptions` (3) the job becomes non-preemptible and a `preemption_limit` event is written.
 
 ## A background job must
 
@@ -75,41 +82,38 @@ For tools that manage the cards themselves. `reservation_class`:
 
 ## Settings
 
+`[gpu_queue]` queue v2: `usage_half_life_seconds` 86400, `start_penalty_gpu_seconds` 600, `slack_seconds` 900, `age_after_seconds` 0 (aging off), `age_step_seconds` 3600, `escalation_cap` `normal`, `min_run_seconds` 600, `now_ignores_min_run` false, `max_preemptions` 3 (0 = unlimited).
+
 `[gpu_queue]`: `foreign_memory_mb` 1500, `foreign_total_memory_mb` 6000, `normal_llm_idle_seconds` 60, `background_llm_idle_seconds` 600, `background_after_llm_demand_seconds` 900, `default_max_runtime_seconds` 3600, `max_runtime_seconds` 604800, `default_grace_seconds` 60, `default_hold_seconds` 180, `reservation_ttl_seconds` 900, `card_preference` (order to try single-card jobs), `default_wake` `none`, `state_dir`.
 
 `[gpu_sharing]`: `margin_mb` 1536, `max_util_percent` 15, `light_vram_mb` 2560, `util_samples` 5, `util_interval_seconds` 0.4, `over_tolerance_mb` 512, `near_full_mb` 1024, `use_measured_peak`, `profiles`.
 
-HTTP: `/v1/queue`, `/v1/queue/jobs`, `/v1/queue/jobs/<id>?wait_seconds=`, `/v1/queue/jobs/<id>/cancel`, `/v1/queue/holds/release`, `/v1/queue/events`, `/v1/gpu-reservations`.
+Simulator: `python tools/queue_sim.py var/queue/queue.sqlite3 [--age-after S --age-step S --cap C --half-life S --penalty S]` replays recorded jobs on 2 cards under the old and the new ordering and prints waits per class (no preemption, no LLM gating, recorded run times).
 
-## Planned: queue v2 (design, not implemented)
+HTTP (submit and change accept `deadline` and `escalate_to`; MCP `gpu_queue_submit`/`gpu_queue_update` too): `/v1/queue`, `/v1/queue/jobs`, `/v1/queue/jobs/<id>?wait_seconds=`, `/v1/queue/jobs/<id>/cancel`, `/v1/queue/holds/release`, `/v1/queue/events`, `/v1/gpu-reservations`.
+
+## Planned: queue v2 (stage 1 is implemented, see Classes, Settings and Commands; stages 2 and 3 are not)
 
 Problems measured on 212 jobs over 11 days: background jobs almost never run (2 submitted, the LLM is rarely silent for 10 min); normal jobs of agents waited up to 5 h; fair sharing does not work for agents (each agent has its own `project`, so its usage starts at zero and it always goes first); a job that reaches `--max` loses its work; a background job is preempted by every LLM request and restarts from its checkpoint again and again.
 
 ### Principles
 
-- A job has a submitted class (kept as stored, for history) and an effective class computed once per tick. Every place that reads `job["class"]` (ordering, `llm_gate`, `plan_preemption`, `share_kwargs`, holds, the `blocked_by_urgent`/`top` checks in `dispatch`) reads the effective class. Each change of it is a `promoted` event.
-- Escalation changes behaviour, not only order: a promoted background job gets the LLM idle time, preemption rights and reservation class of its new class.
-- Escalation is capped. Default cap `normal`; `now` only if the job asks for it with `--escalate-to now` or the config allows it, because `now` drains the LLM and agents wait up to 15 min and then get 409.
-- Among promoted jobs the earliest deadline goes first. A promoted job never preempts a job with an earlier deadline.
+- Done in stage 1: effective class, `promoted` events, the escalation cap and deadline order (see Classes).
 
 ### Deadline, aging, windows
 
-- `--deadline <duration|time>` (counted from the moment the job could start, not from submit, so `--after` waiting does not eat it). Escalation starts at `deadline - expected_runtime - slack`; `expected_runtime` comes from history per script key (like `vram_peaks`), else `--max`. Backfill still uses `--max`.
-- Aging without a deadline: a job waiting longer than `age_after_seconds` rises one step per `age_step_seconds` up to the cap. A dependent job does not age while it waits for its parent.
+- Stage 1 has `--deadline` and aging with `expected_runtime` = `--max`. Still planned: `expected_runtime` from history per script key (like `vram_peaks`); a relative deadline of an `--after` job counted from the parent's end (now the absolute time is fixed at submit and only the escalation start waits for the parent).
 - `--window HH:MM-HH:MM`: inside the window a background job needs only `window_llm_idle_seconds` (short) of LLM silence instead of 600 s; outside it behaves as today.
 - At submit the broker estimates the start and finish; if the deadline is unreachable it says so at once (`gpuq submit --dry-run` only prints the estimate).
 
 ### Fairness
 
-- Usage is charged to the owner (the project that started the agent), not to the agent's own project.
-- Usage decays continuously with a half-life (`usage_half_life_seconds`, default 24 h) instead of a hard 24 h window.
-- When a job starts, its owner gets a temporary usage penalty so a burst of submissions does not take every start in a row.
+- Owner usage, decay and the start penalty are done in stage 1.
 - Order inside a class is a weighted sum: `w_age*age + w_fair*(1 - share) + w_size*size + w_manual*priority`, weights in `[gpu_queue.weights]`.
 
 ### Preemption
 
-- `min_run_seconds` (default 600): a job cannot be preempted earlier. After the grace signal it still has `grace_seconds`.
-- `max_preemptions` per job (default 3): after that the job becomes non-preemptible or is promoted one class.
+- Stage 1 has `min_run_seconds` (queue and reservation preemption only; LLM requests are not limited yet) and `max_preemptions` (the job becomes non-preemptible). Still planned: promoting the job one class at the limit.
 - The victim is the job that loses least: work since its last checkpoint (the job touches `$GPUQ_CHECKPOINT_DIR/.saved`); then lowest class; then latest start.
 - Rate limits, both ways: at most `max_llm_unloads_per_hour` unloads of the LLM for queue jobs, and at most `max_preemptions_per_hour` preemptions of background jobs. A cold start of the LLM takes minutes, so switching too often wastes both sides.
 
@@ -123,7 +127,7 @@ Problems measured on 212 jobs over 11 days: background jobs almost never run (2 
 
 - Class profiles as data in the config (`[gpu_queue.profiles.<name>]`: base class, `llm_idle_seconds`, preemptible, escalation steps, window, cap); custom profiles such as `nightly` or `deadline-soft`; `gpuq submit --profile <name>`.
 - Live: `gpuq policy show|set`, `PATCH /v1/queue/policy`, reload through `reload_rules`; no broker restart.
-- `gpuq set <id> --deadline|--class|--window|--priority` extends `change()`.
+- `gpuq set <id> --window` (`--deadline` and `--class` exist).
 - Notifications through ntfy: a job will miss its deadline; a job waits longer than N hours.
 
 ### Throughput
@@ -136,11 +140,11 @@ Problems measured on 212 jobs over 11 days: background jobs almost never run (2 
 
 - Existing `tests/test_gpu_queue.py` stay green.
 - New tests: starvation (background with a deadline starts), escalation cap, no preemption cycles, `min_run_seconds`, `max_preemptions`, decay and start penalty, owner usage for agents, window, signal-before requeue, dry-run estimate.
-- Simulator: replay the 212 recorded jobs through the old and the new rules with the pure functions of `resources.py` and report waits and starvation before the new rules are switched on.
+- Simulator: done (`tools/queue_sim.py`).
 
 ### Order of work
 
-1. Owner usage and decay, effective class with deadline, aging and cap, `min_run_seconds`, `max_preemptions`, simulator.
+1. Done: owner usage and decay, effective class with deadline, aging and cap, `min_run_seconds`, `max_preemptions`, simulator.
 2. `--signal-before` requeue, `--min-chunk`, victim by lost work, window, LLM unload rate limit.
 3. Weights and profiles through the API, `--dry-run` and ETA, ntfy warnings, `--retries`, batching.
 

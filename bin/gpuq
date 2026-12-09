@@ -82,6 +82,10 @@ def line(job):
 
 def show(job, log=True):
     print(line(job))
+    if job.get("due_by"):
+        print(f"  due by: {time.strftime('%Y-%m-%d %H:%M', time.localtime(job['due_by']))}, escalates to {job.get('escalate_to') or 'default cap'}")
+    if job.get("effective_class") and job["effective_class"] != job["class"]:
+        print(f"  effective class: {job['effective_class']} (stored {job['class']})")
     for key in ("command", "cwd", "note", "log_path", "result_path", "checkpoint_dir"):
         if job.get(key):
             print(f"  {key}: {job[key]}")
@@ -114,7 +118,7 @@ def cmd_submit(args):
             "name": args.name, "max_runtime": args.max, "grace": args.grace, "hold": args.hold, "wake": args.wake,
             "after": args.after, "note": args.note, "priority": args.priority, "idempotency_key": args.key,
             "session_id": os.environ.get("CLAUDE_CODE_SESSION_ID"), "host_session_id": os.environ.get("CLAUDE_CODE_HOST_SESSION_ID"),
-            "session_cwd": os.getcwd()}
+            "session_cwd": os.getcwd(), "deadline": args.deadline, "escalate_to": args.escalate_to}
     if args.preemptible is not None:
         body["preemptible"] = args.preemptible == "yes"
     if args.vram:
@@ -240,7 +244,7 @@ def cmd_cancel(args):
 
 
 def cmd_set(args):
-    body = {"class": args.cls, "priority": args.priority, "max_runtime": args.max, "note": args.note}
+    body = {"class": args.cls, "priority": args.priority, "max_runtime": args.max, "note": args.note, "deadline": args.deadline, "escalate_to": args.escalate_to}
     if args.preemptible is not None:
         body["preemptible"] = args.preemptible == "yes"
     print(line(call("POST", f"/v1/queue/jobs/{args.job}", {key: value for key, value in body.items() if value is not None})))
@@ -276,6 +280,8 @@ def main():
     p.add_argument("--hold", help="keep the cards for this session this long after the job ends, for a quick follow-up (default 180 s; 0 to release at once)")
     p.add_argument("--wake", choices=["none", "auto", "resume"], help="none (default): the session learns the result through gpuq wait; auto: resume this Claude session with the result when nobody runs gpuq wait; resume: always. Resuming needs a logged-in standalone claude CLI and is not tested end to end")
     p.add_argument("--after", help="start only after this job succeeded")
+    p.add_argument("--deadline", help="when the result is needed: a duration from now (24h), a time of day (18:30, the next one) or an ISO time; the job rises one class step per hour once it is due to start, up to --escalate-to")
+    p.add_argument("--escalate-to", dest="escalate_to", choices=["now", "normal", "background"], help="highest class the deadline or aging may raise this job to (default normal; now only when you ask for it)")
     p.add_argument("--note", help="what to do with the result; shown to the session when it is woken")
     p.add_argument("--priority", type=int, help="-100..100, order inside a class")
     p.add_argument("--key", help="idempotency key: the same key returns the same job")
@@ -307,12 +313,14 @@ def main():
     p = sub.add_parser("cancel", help="cancel a job (running ones get SIGTERM, then SIGKILL after the grace)")
     p.add_argument("job")
     p.set_defaults(func=cmd_cancel)
-    p = sub.add_parser("set", help="change class, priority, limit or note")
+    p = sub.add_parser("set", help="change class, priority, limit, deadline or note")
     p.add_argument("job")
     p.add_argument("--class", dest="cls", choices=["now", "normal", "background"])
     p.add_argument("--priority", type=int)
     p.add_argument("--max")
     p.add_argument("--note")
+    p.add_argument("--deadline", help="duration from now, time of day, ISO time, or none to clear")
+    p.add_argument("--escalate-to", dest="escalate_to", choices=["now", "normal", "background"])
     p.add_argument("--preemptible", choices=["yes", "no"])
     p.set_defaults(func=cmd_set)
     p = sub.add_parser("done", help="give back cards held for this session's follow-up")
