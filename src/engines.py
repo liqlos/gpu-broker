@@ -136,6 +136,9 @@ def log_tokenizer_failure(exc, payload):
 
 
 def tokenizer_unavailable(exc):
+    response = getattr(exc, "response", None)
+    if response is not None and "out of memory" in response.text.lower():
+        return HTTPException(503, {"reason": "backend_out_of_memory", "message": response.text[:300], "requested": {}, "available": {}, "limiting_factor": "backend_vram", "retryable": True, "alternatives": [{"action": "retry"}]})
     return HTTPException(503, {"reason": "tokenizer_unavailable", "requested": {}, "available": {}, "limiting_factor": "backend_tokenizer", "retryable": True, "alternatives": [{"action": "retry"}]})
 
 

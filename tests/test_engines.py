@@ -122,3 +122,11 @@ class QEngineImageCountTests(unittest.TestCase):
         with self.assertLogs("broker.tokenizer", "WARNING") as logs:
             log_tokenizer_failure(ValueError("boom"), {"messages": [{"content": "data:image/png;base64," + "A" * 200}]})
         self.assertIn("<elided>", logs.output[0])
+
+    def test_backend_out_of_memory_is_named(self):
+        import httpx
+        from engines import tokenizer_unavailable
+        response = httpx.Response(400, text='{"error":"image input: CUDA out of memory. Tried to allocate 76.00 MiB"}', request=httpx.Request("POST", "http://x"))
+        error = httpx.HTTPStatusError("400", request=response.request, response=response)
+        self.assertEqual(tokenizer_unavailable(error).detail["reason"], "backend_out_of_memory")
+        self.assertEqual(tokenizer_unavailable(ValueError("x")).detail["reason"], "tokenizer_unavailable")
