@@ -3853,9 +3853,9 @@ async def gpu_batch_retry_failed(batch_id: str, item_ids: list[str] | None = Non
 
 
 @mcp.tool()
-async def gpu_queue_submit(command: str, cwd: str, job_class: str = "normal", gpus: int = 1, gpu_ids: list[int] | None = None, max_runtime: str = "1h", name: str | None = None, project: str | None = None, session_id: str | None = None, note: str | None = None, preemptible: bool | None = None, grace_seconds: int | None = None, hold_seconds: int | None = None, wake: str = "none", after: str | None = None, env: dict | None = None, idempotency_key: str | None = None, vram: str | None = None, shareable: bool | None = None, deadline: str | None = None, escalate_to: str | None = None, window: str | None = None, signal_before: str | None = None, signal: str | None = None, total_budget: str | None = None, min_chunk: str | None = None):
-    """Queue a non-LLM GPU job: a bash command run in cwd (a login shell) when its cards are free. job_class is now, normal or background (see the server instructions). gpus is how many cards (1 up to the number of broker cards); gpu_ids picks exact cards. max_runtime like 30m or 2h is a hard limit. session_id is the Claude session to resume with the result ($CLAUDE_CODE_SESSION_ID; the gpuq CLI fills it). env adds NAME=VALUE pairs; PATH is not inherited here, so give full paths or env.PATH. after makes it wait for another job to succeed. vram (like 3G) is the memory needed on each card; shareable=true with vram lets the job share a card with another shareable tenant when memory fits with a margin and the card is nearly idle; with neither vram nor shareable the broker applies the measured sharing profile of a known generator script (gpu_sharing.profiles), and shareable=false keeps the job exclusive. deadline (a duration like 24h counted from now, a time like 18:30 or an ISO time) makes the job rise one class step per hour once it is due to start (deadline minus max_runtime minus 15 min), up to escalate_to (default normal; now only if asked). window (HH:MM-HH:MM local time) lets a background job start after a short LLM silence inside it. signal_before (like 5m) sends SIGTERM (signal usr1: SIGUSR1) that long before max_runtime so the job saves a checkpoint and exits 0 or 143; it is then requeued until total_budget (default 3 x max_runtime) is used up; min_chunk (needs signal_before) lets it start in a gap of at least that length. Returns the job with its id, log_path and result_path."""
-    spec = {"command": command, "cwd": cwd, "class": job_class, "max_runtime": max_runtime, "name": name, "project": project, "session_id": session_id, "note": note, "preemptible": preemptible, "grace": grace_seconds, "hold": hold_seconds, "wake": wake, "after": after, "env": env, "idempotency_key": idempotency_key, "vram": vram, "shareable": shareable, "deadline": deadline, "escalate_to": escalate_to, "window": window, "signal_before": signal_before, "signal": signal, "total_budget": total_budget, "min_chunk": min_chunk}
+async def gpu_queue_submit(command: str, cwd: str, job_class: str = "normal", gpus: int = 1, gpu_ids: list[int] | None = None, max_runtime: str = "1h", name: str | None = None, project: str | None = None, session_id: str | None = None, note: str | None = None, preemptible: bool | None = None, grace_seconds: int | None = None, hold_seconds: int | None = None, wake: str = "none", after: str | None = None, env: dict | None = None, idempotency_key: str | None = None, vram: str | None = None, shareable: bool | None = None, deadline: str | None = None, escalate_to: str | None = None, window: str | None = None, signal_before: str | None = None, signal: str | None = None, total_budget: str | None = None, min_chunk: str | None = None, profile: str | None = None, retries: int | None = None, dry_run: bool | None = None):
+    """Queue a non-LLM GPU job: a bash command run in cwd (a login shell) when its cards are free. job_class is now, normal or background (see the server instructions). gpus is how many cards (1 up to the number of broker cards); gpu_ids picks exact cards. max_runtime like 30m or 2h is a hard limit. session_id is the Claude session to resume with the result ($CLAUDE_CODE_SESSION_ID; the gpuq CLI fills it). env adds NAME=VALUE pairs; PATH is not inherited here, so give full paths or env.PATH. after makes it wait for another job to succeed. vram (like 3G) is the memory needed on each card; shareable=true with vram lets the job share a card with another shareable tenant when memory fits with a margin and the card is nearly idle; with neither vram nor shareable the broker applies the measured sharing profile of a known generator script (gpu_sharing.profiles), and shareable=false keeps the job exclusive. deadline (a duration like 24h counted from now, a time like 18:30 or an ISO time) makes the job rise one class step per hour once it is due to start (deadline minus max_runtime minus 15 min), up to escalate_to (default normal; now only if asked). window (HH:MM-HH:MM local time) lets a background job start after a short LLM silence inside it. signal_before (like 5m) sends SIGTERM (signal usr1: SIGUSR1) that long before max_runtime so the job saves a checkpoint and exits 0 or 143; it is then requeued until total_budget (default 3 x max_runtime) is used up; min_chunk (needs signal_before) lets it start in a gap of at least that length. profile names a [gpu_queue.profiles] entry (nightly, deadline-soft, see gpu_queue_policy) that fills the fields you leave unset; retries (0-10) requeues a failed job with a doubling backoff; dry_run=true creates nothing and returns the estimated start and finish and will_miss_deadline. Returns the job with its id, log_path, result_path, eta and, when a deadline is set and will be missed, a warning."""
+    spec = {"command": command, "cwd": cwd, "class": job_class, "max_runtime": max_runtime, "name": name, "project": project, "session_id": session_id, "note": note, "preemptible": preemptible, "grace": grace_seconds, "hold": hold_seconds, "wake": wake, "after": after, "env": env, "idempotency_key": idempotency_key, "vram": vram, "shareable": shareable, "deadline": deadline, "escalate_to": escalate_to, "window": window, "signal_before": signal_before, "signal": signal, "total_budget": total_budget, "min_chunk": min_chunk, "profile": profile, "retries": retries, "dry_run": dry_run}
     if gpu_ids:
         spec["gpu_ids"] = gpu_ids
     else:
@@ -3884,9 +3884,17 @@ async def gpu_queue_cancel(job_id: str):
 
 
 @mcp.tool()
-async def gpu_queue_update(job_id: str, job_class: str | None = None, priority: int | None = None, max_runtime: str | None = None, note: str | None = None, preemptible: bool | None = None, deadline: str | None = None, escalate_to: str | None = None, window: str | None = None):
-    """Change the class, priority (-100..100 inside a class), limit (queued jobs only), note, preemptibility, deadline (duration, time of day, ISO time or none) or escalation cap of a queue job; window is HH:MM-HH:MM local time or none."""
-    return await job_queue.change(job_id, {"class": job_class, "priority": priority, "max_runtime": max_runtime, "note": note, "preemptible": preemptible, "deadline": deadline, "escalate_to": escalate_to, "window": window})
+async def gpu_queue_update(job_id: str, job_class: str | None = None, priority: int | None = None, max_runtime: str | None = None, note: str | None = None, preemptible: bool | None = None, deadline: str | None = None, escalate_to: str | None = None, window: str | None = None, retries: int | None = None):
+    """Change the class, priority (-100..100 inside a class), limit (queued jobs only), note, preemptibility, deadline (duration, time of day, ISO time or none), escalation cap or retries (0-10) of a queue job; window is HH:MM-HH:MM local time or none."""
+    return await job_queue.change(job_id, {"class": job_class, "priority": priority, "max_runtime": max_runtime, "note": note, "preemptible": preemptible, "deadline": deadline, "escalate_to": escalate_to, "window": window, "retries": retries})
+
+
+@mcp.tool()
+async def gpu_queue_policy(patch: dict | None = None):
+    """Show the live queue policy (weights, profiles, limits, escalation, fairness, llm_idle, notify, retry, throughput, yield table), or change it with a JSON merge patch such as {"weights": {"w_age": 2}} or {"profiles": {"nightly": {"window": "02:00-06:00"}}}; null resets a value to its default (removes a profile). The change is validated, applied at once and kept across broker restarts; unknown keys are refused."""
+    if patch is None:
+        return job_queue.policy_view()
+    return job_queue.change_policy(patch)
 
 
 @asynccontextmanager
@@ -4265,6 +4273,16 @@ async def queue_release_hold(body: dict):
     if not session_id:
         raise HTTPException(422, {"code": "session_id_required"})
     return await job_queue.release_session_hold(session_id)
+
+
+@app.get("/v1/queue/policy")
+async def queue_policy():
+    return job_queue.policy_view()
+
+
+@app.patch("/v1/queue/policy")
+async def queue_policy_patch(body: dict):
+    return job_queue.change_policy(body)
 
 
 @app.get("/v1/queue/events")

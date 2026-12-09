@@ -68,6 +68,26 @@ def project_name(cwd):
     return os.path.basename(top or cwd)
 
 
+def eta_text(eta):
+    if not eta:
+        return ""
+    if eta.get("unknown"):
+        return ", eta unknown"
+    return f", eta {stamp(eta['start'])}"
+
+
+def print_estimate(eta, deadline=None, will_miss=None):
+    if not eta:
+        print("  estimate: not available")
+        return
+    if eta.get("unknown"):
+        print(f"  estimate: unknown ({eta.get('reason')})")
+    else:
+        print(f"  estimate: starts {time.strftime('%Y-%m-%d %H:%M', time.localtime(eta['start']))}, finishes by {time.strftime('%Y-%m-%d %H:%M', time.localtime(eta['finish']))} (at the full --max)")
+    if deadline:
+        print(f"  will_miss_deadline: {'unknown' if will_miss is None else str(will_miss).lower()}")
+
+
 def line(job):
     cards = ",".join(map(str, job.get("cards") or [])) or (",".join(map(str, job.get("gpu_ids") or [])) or f"{job['gpus']}x")
     extra = job.get("reason") or ""
@@ -76,7 +96,7 @@ def line(job):
     elif job["state"] in FINAL:
         extra = (f"exit {job['exit_code']} " if job.get("exit_code") is not None else "") + f"ran {span(job.get('ran_seconds'))}" + (f"; {job['reason']}" if job.get("reason") else "")
     elif job["state"] == "queued":
-        extra = f"waiting {span(job.get('queued_seconds'))}: {extra}"
+        extra = f"waiting {span(job.get('queued_seconds'))}{eta_text(job.get('eta'))}: {extra}"
     return f"{job['id']}  {job['state']:<10} {job['class']:<10} gpu {cards:<4} {job['project'][:18]:<18} {job['name'][:28]:<28} {extra}"
 
 
@@ -88,6 +108,12 @@ def show(job, log=True):
         print(f"  effective class: {job['effective_class']} (stored {job['class']})")
     if job.get("window"):
         print(f"  window: {job['window']} (local time)")
+    if job.get("profile"):
+        print(f"  profile: {job['profile']}")
+    if job.get("retries"):
+        print(f"  retries: {job.get('retry_count', 0)} of {job['retries']} used")
+    if job["state"] == "queued" and job.get("eta"):
+        print_estimate(job["eta"], job.get("due_by"), job.get("will_miss_deadline"))
     if job.get("signal_before_seconds"):
         print(f"  signal: {job.get('signal_name')} {span(job['signal_before_seconds'])} before the limit; budget {span(job.get('total_budget_seconds'))}, used {span(job.get('used_seconds'))}" + (f"; min chunk {span(job['min_chunk_seconds'])}" if job.get("min_chunk_seconds") else ""))
     for key in ("command", "cwd", "note", "log_path", "result_path", "checkpoint_dir"):
@@ -123,7 +149,9 @@ def cmd_submit(args):
             "after": args.after, "note": args.note, "priority": args.priority, "idempotency_key": args.key,
             "session_id": os.environ.get("CLAUDE_CODE_SESSION_ID"), "host_session_id": os.environ.get("CLAUDE_CODE_HOST_SESSION_ID"),
             "session_cwd": os.getcwd(), "deadline": args.deadline, "escalate_to": args.escalate_to,
-            "window": args.window, "signal_before": args.signal_before, "signal": args.signal, "total_budget": args.total_budget, "min_chunk": args.min_chunk}
+            "profile": args.profile, "retries": args.retries, "window": args.window, "signal_before": args.signal_before, "signal": args.signal, "total_budget": args.total_budget, "min_chunk": args.min_chunk}
+    if args.dry_run:
+        body["dry_run"] = True
     if args.min_chunk and not args.signal_before:
         sys.exit("gpuq submit: --min-chunk needs --signal-before, the job must be told to stop and save a checkpoint")
     if args.preemptible is not None:
@@ -147,6 +175,13 @@ def cmd_submit(args):
         body["gpus"] = args.gpus
     body = {key: value for key, value in body.items() if value is not None}
     body.setdefault("idempotency_key", uuid.uuid4().hex)
+    if args.dry_run:
+        report = call("POST", "/v1/queue/jobs", body)
+        print(f"dry run, nothing queued: class {report['class']} (effective {report['effective_class']}), {report['gpus']} card(s), max {span(report['max_seconds'])}" + (f", profile {report['profile']}" if report.get("profile") else ""))
+        print_estimate(report.get("eta"), report.get("due_by"), report.get("will_miss_deadline"))
+        if report.get("warning"):
+            print(f"  warning: {report['warning']}")
+        return 0
     job = None
     for attempt in range(4):
         try:
@@ -158,6 +193,8 @@ def cmd_submit(args):
                 sys.exit(5)
             time.sleep(3)
     print(line(job))
+    if job.get("warning"):
+        print(f"  warning: {job['warning']}")
     print(f"  log: {job['log_path']}")
     print(f"  wait for it: gpuq wait {job['id']}")
     if args.wait:
@@ -251,10 +288,47 @@ def cmd_cancel(args):
 
 
 def cmd_set(args):
-    body = {"class": args.cls, "priority": args.priority, "max_runtime": args.max, "note": args.note, "deadline": args.deadline, "escalate_to": args.escalate_to, "window": args.window}
+    body = {"class": args.cls, "priority": args.priority, "max_runtime": args.max, "note": args.note, "deadline": args.deadline, "escalate_to": args.escalate_to, "window": args.window, "retries": args.retries}
     if args.preemptible is not None:
         body["preemptible"] = args.preemptible == "yes"
     print(line(call("POST", f"/v1/queue/jobs/{args.job}", {key: value for key, value in body.items() if value is not None})))
+    return 0
+
+
+def cmd_policy_show(args):
+    print(json.dumps(call("GET", "/v1/queue/policy"), indent=2, ensure_ascii=False))
+    return 0
+
+
+def policy_patch(pairs):
+    patch = {}
+    for pair in pairs:
+        if "=" not in pair:
+            sys.exit(f"gpuq policy set: expected key=value, got {pair}")
+        key, raw = pair.split("=", 1)
+        parts = [part for part in key.split(".") if part]
+        if not parts:
+            sys.exit(f"gpuq policy set: empty key in {pair}")
+        if raw.strip().lower() in ("none", "null"):
+            value = None
+        else:
+            try:
+                value = json.loads(raw)
+            except ValueError:
+                value = raw
+        node = patch
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})
+            if not isinstance(node, dict):
+                sys.exit(f"gpuq policy set: {key} conflicts with another key")
+        node[parts[-1]] = value
+    return patch
+
+
+def cmd_policy_set(args):
+    result = call("PATCH", "/v1/queue/policy", policy_patch(args.pairs))
+    print("policy updated; override file keeps it across restarts")
+    print(json.dumps(result.get("override"), indent=2, ensure_ascii=False))
     return 0
 
 
@@ -271,7 +345,10 @@ def main():
     parser = argparse.ArgumentParser(prog="gpuq", description="GPU job queue of the homelab broker: submit a command, it runs when the cards are free.")
     sub = parser.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("submit", help="queue a command", description="Queue a command. It runs in a systemd user unit with CUDA_VISIBLE_DEVICES set to the cards it got.")
-    p.add_argument("--class", dest="cls", choices=["now", "normal", "background"], default="normal", help="now: the owner said urgent, preempts background; normal: the owner waits for it (default); background: run only when nothing else needs the cards, preempted by anything")
+    p.add_argument("--class", dest="cls", choices=["now", "normal", "background"], help="now: the owner said urgent, preempts background; normal: the owner waits for it (default); background: run only when nothing else needs the cards, preempted by anything")
+    p.add_argument("--profile", help="a named set of defaults from [gpu_queue.profiles] (see gpuq policy show), e.g. nightly or deadline-soft; options you give win over the profile")
+    p.add_argument("--retries", type=int, help="requeue the job up to N times (0 to 10) when it fails with an exit code other than 0 or 143; backoff 60 s, doubling (default 0)")
+    p.add_argument("--dry-run", dest="dry_run", action="store_true", help="validate, print the estimated start and finish and, with --deadline, whether it would be missed; queues nothing")
     p.add_argument("--gpus", type=int, default=1, help="how many cards (default 1, up to the number the broker manages); the queue picks which")
     p.add_argument("--cards", help="exact cards instead, e.g. 1 or 0,1")
     p.add_argument("--max", default="1h", help="hard runtime limit, e.g. 30m, 2h, 1h30m (default 1h)")
@@ -335,7 +412,15 @@ def main():
     p.add_argument("--escalate-to", dest="escalate_to", choices=["now", "normal", "background"])
     p.add_argument("--window", help="HH:MM-HH:MM local time, or none to clear")
     p.add_argument("--preemptible", choices=["yes", "no"])
+    p.add_argument("--retries", type=int, help="0 to 10")
     p.set_defaults(func=cmd_set)
+    p = sub.add_parser("policy", help="show or change the live queue policy (weights, profiles, limits, ...)")
+    psub = p.add_subparsers(dest="policy_cmd", required=True)
+    q = psub.add_parser("show", help="print the effective policy as JSON")
+    q.set_defaults(func=cmd_policy_show)
+    q = psub.add_parser("set", help="key=value pairs with dotted keys, e.g. weights.w_age=2 profiles.nightly.window=02:00-06:00 limits.max_preemptions=5; a value of none resets a setting to its default (removes a profile)")
+    q.add_argument("pairs", nargs="+", metavar="key=value")
+    q.set_defaults(func=cmd_policy_set)
     p = sub.add_parser("done", help="give back cards held for this session's follow-up")
     p.add_argument("--session")
     p.set_defaults(func=cmd_done)

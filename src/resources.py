@@ -1,3 +1,6 @@
+import copy
+import json
+import math
 import os
 import re
 import time
@@ -45,8 +48,13 @@ class Policy:
 
 
 def validate(config):
+    problems = yield_problems(((config or {}).get("resources") or {}).get("yield") or {})
+    problems.extend(validate_tree(policy_tree((config or {}).get("gpu_queue") or {}, {})))
+    return problems
+
+
+def yield_problems(table):
     problems = []
-    table = ((config or {}).get("resources") or {}).get("yield") or {}
     for requester, row in table.items():
         if requester not in REQUESTERS:
             problems.append(f"resources.yield.{requester}: unknown requester, expected one of {list(REQUESTERS)}")
@@ -313,3 +321,349 @@ def would_yield(policy, requester, rows):
         else:
             out.append({**row, "action": policy.action(requester, row["class"])})
     return out
+
+
+DEFAULT_WEIGHTS = {"w_age": 10.0, "w_fair": 60.0, "w_size": 0.0, "w_manual": 1000.0}
+DEFAULT_FAIR_CAP = 14400
+MAX_RETRIES = 10
+PROFILE_KEYS = ("class", "llm_idle_seconds", "preemptible", "escalate_to", "age_after_seconds", "window", "deadline", "signal_before", "retries")
+PROFILE_NAME = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+SECTIONS = {
+    "limits": {"max_llm_unloads_per_hour": ("int0", 0), "max_preemptions_per_hour": ("int0", 0), "max_preemptions": ("int0", 3), "min_run_seconds": ("num0", 600), "now_ignores_min_run": ("bool", False)},
+    "escalation": {"age_after_seconds": ("num0", 0), "age_step_seconds": ("pos", DEFAULT_AGE_STEP), "escalation_cap": ("class", "normal"), "slack_seconds": ("num0", DEFAULT_SLACK)},
+    "fairness": {"usage_half_life_seconds": ("pos", DEFAULT_HALF_LIFE), "start_penalty_gpu_seconds": ("num0", 600), "fair_cap_gpu_seconds": ("num0", DEFAULT_FAIR_CAP)},
+    "llm_idle": {"normal_llm_idle_seconds": ("num0", 60), "background_llm_idle_seconds": ("num0", 600), "window_llm_idle_seconds": ("num0", 60), "background_after_llm_demand_seconds": ("num0", 900)},
+    "notify": {"warn_enabled": ("bool", False), "warn_check_seconds": ("pos", 300), "warn_wait_seconds": ("num0", 21600)},
+    "retry": {"retry_backoff_seconds": ("num0", 60)},
+    "throughput": {"batch_linger_seconds": ("num0", 120), "reserve_refused_log_seconds": ("num0", 300)},
+}
+POLICY_TOP = tuple(SECTIONS) + ("weights", "profiles", "yield")
+
+
+def duration_seconds(value):
+    if isinstance(value, bool):
+        raise ValueError("a duration is seconds or a form like 90m, 2h, 1h30m")
+    if isinstance(value, (int, float)):
+        if value != value or value in (float("inf"), float("-inf")):
+            raise ValueError("a duration must be finite")
+        return int(value)
+    text = str(value).strip().lower()
+    match = re.fullmatch(r"(?:(\d+)d)?\s*(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s?)?", text)
+    if not text or not match or not any(match.groups()):
+        raise ValueError("a duration is seconds or a form like 90m, 2h, 1h30m")
+    days, hours, minutes, seconds = (int(part or 0) for part in match.groups())
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+
+def number_problem(kind, value):
+    if kind == "bool":
+        return None if isinstance(value, bool) else "must be true or false"
+    if kind == "class":
+        return None if value in CLASSES else f"must be one of {list(CLASSES)}"
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return "must be a number"
+    if kind == "int0":
+        return None if isinstance(value, int) and value >= 0 else "must be a whole number, 0 or more"
+    if kind == "num0":
+        return None if value >= 0 else "must be 0 or more"
+    if kind == "pos":
+        return None if value > 0 else "must be more than 0"
+    return None
+
+
+def profile_problems(name, profile):
+    where = f"profiles.{name}"
+    if not PROFILE_NAME.match(str(name)):
+        return [f"{where}: the name must be 1 to 32 letters, digits, dots, dashes or underscores"]
+    if not isinstance(profile, dict):
+        return [f"{where}: must be a table of settings"]
+    problems = []
+    for key, value in profile.items():
+        if key not in PROFILE_KEYS:
+            problems.append(f"{where}.{key}: unknown key, expected one of {list(PROFILE_KEYS)}")
+            continue
+        if key in ("class", "escalate_to"):
+            if value not in CLASSES:
+                problems.append(f"{where}.{key}: must be one of {list(CLASSES)}")
+        elif key == "preemptible":
+            if not isinstance(value, bool):
+                problems.append(f"{where}.{key}: must be true or false")
+        elif key == "llm_idle_seconds":
+            problem = number_problem("num0", value)
+            if problem:
+                problems.append(f"{where}.{key}: {problem}")
+        elif key == "age_after_seconds":
+            problem = number_problem("num0", value)
+            if problem:
+                problems.append(f"{where}.{key}: {problem}")
+        elif key == "retries":
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_RETRIES:
+                problems.append(f"{where}.{key}: must be a whole number from 0 to {MAX_RETRIES}")
+        elif key == "window":
+            try:
+                parse_window(value)
+            except (ValueError, TypeError) as exc:
+                problems.append(f"{where}.{key}: {exc}")
+        elif key in ("deadline", "signal_before"):
+            try:
+                if duration_seconds(value) <= 0:
+                    problems.append(f"{where}.{key}: must be a positive duration")
+            except ValueError as exc:
+                problems.append(f"{where}.{key}: {exc}")
+    if profile.get("class") in CLASSES and profile.get("escalate_to") in CLASSES and CLASSES[profile["escalate_to"]] < CLASSES[profile["class"]]:
+        problems.append(f"{where}.escalate_to: lower than the class {profile['class']}")
+    return problems
+
+
+def policy_tree(settings, yield_table):
+    settings = settings or {}
+    tree = {section: {key: settings.get(key, default) for key, (_, default) in keys.items()} for section, keys in SECTIONS.items()}
+    tree["weights"] = {**DEFAULT_WEIGHTS, **(settings.get("weights") or {})}
+    tree["profiles"] = copy.deepcopy(settings.get("profiles") or {})
+    tree["yield"] = copy.deepcopy(yield_table or {})
+    return tree
+
+
+def tree_settings(tree):
+    flat = {}
+    for section, keys in SECTIONS.items():
+        for key, (_, default) in keys.items():
+            flat[key] = (tree.get(section) or {}).get(key, default)
+    flat["weights"] = {key: float(value) for key, value in {**DEFAULT_WEIGHTS, **(tree.get("weights") or {})}.items()}
+    flat["profiles"] = copy.deepcopy(tree.get("profiles") or {})
+    return flat
+
+
+def validate_tree(tree):
+    problems = []
+    for section, keys in SECTIONS.items():
+        values = tree.get(section) or {}
+        for key, value in values.items():
+            if key not in keys:
+                problems.append(f"{section}.{key}: unknown setting, expected one of {list(keys)}")
+                continue
+            problem = number_problem(keys[key][0], value)
+            if problem:
+                problems.append(f"{section}.{key}: {problem}")
+    for key, value in (tree.get("weights") or {}).items():
+        if key not in DEFAULT_WEIGHTS:
+            problems.append(f"weights.{key}: unknown weight, expected one of {list(DEFAULT_WEIGHTS)}")
+        elif isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            problems.append(f"weights.{key}: must be a number")
+    profiles = tree.get("profiles") or {}
+    if not isinstance(profiles, dict):
+        problems.append("profiles: must be a table")
+    else:
+        for name, profile in profiles.items():
+            problems.extend(profile_problems(name, profile))
+    return problems
+
+
+def patch_shape_problems(patch):
+    if not isinstance(patch, dict) or not patch:
+        return ["the patch must be a non-empty JSON object"]
+    problems = []
+    for section, body in patch.items():
+        if section not in POLICY_TOP:
+            problems.append(f"{section}: unknown key, expected one of {list(POLICY_TOP)}")
+        elif not isinstance(body, dict):
+            problems.append(f"{section}: must be an object")
+        elif section in SECTIONS:
+            for key in body:
+                if key not in SECTIONS[section]:
+                    problems.append(f"{section}.{key}: unknown setting, expected one of {list(SECTIONS[section])}")
+        elif section == "weights":
+            for key in body:
+                if key not in DEFAULT_WEIGHTS:
+                    problems.append(f"weights.{key}: unknown weight, expected one of {list(DEFAULT_WEIGHTS)}")
+        elif section == "profiles":
+            for name, profile in body.items():
+                if not PROFILE_NAME.match(str(name)):
+                    problems.append(f"profiles.{name}: the name must be 1 to 32 letters, digits, dots, dashes or underscores")
+                elif profile is not None and not isinstance(profile, dict):
+                    problems.append(f"profiles.{name}: must be an object or null")
+                elif profile:
+                    for key in profile:
+                        if key not in PROFILE_KEYS:
+                            problems.append(f"profiles.{name}.{key}: unknown key, expected one of {list(PROFILE_KEYS)}")
+        elif section == "yield":
+            for requester, row in body.items():
+                if not isinstance(row, dict):
+                    problems.append(f"yield.{requester}: must be an object")
+            problems.extend(yield_problems({requester: row for requester, row in body.items() if isinstance(row, dict)}))
+    return problems
+
+
+def apply_patch(base, patch):
+    out = copy.deepcopy(base)
+    for key, value in patch.items():
+        if value is None:
+            out.pop(key, None)
+        elif isinstance(value, dict):
+            current = out.get(key)
+            out[key] = apply_patch(current if isinstance(current, dict) else {}, value)
+        else:
+            out[key] = value
+    return out
+
+
+def compose_patch(old, patch):
+    out = copy.deepcopy(old)
+    for key, value in patch.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = compose_patch(out[key], value)
+        else:
+            out[key] = copy.deepcopy(value)
+    return out
+
+
+def apply_profile(spec, profile):
+    spec = dict(spec)
+    applied = []
+    for key in ("class", "preemptible", "escalate_to", "window", "deadline", "signal_before", "retries"):
+        if key not in (profile or {}):
+            continue
+        unset = spec.get("class") is None and spec.get("priority_class") is None if key == "class" else spec.get(key) is None
+        if unset:
+            spec[key] = profile[key]
+            applied.append(key)
+    return spec, applied
+
+
+def fair_share(job, usage_by_owner, peers=None, cap=DEFAULT_FAIR_CAP):
+    owners = set(usage_by_owner) if peers is None else set(peers)
+    owners.add(owner_of(job))
+    if len(owners) < 2:
+        return None
+    limit = float("inf") if cap is None else float(cap)
+    used = {owner: min(max(0.0, usage_by_owner.get(owner, 0.0)), limit) for owner in owners}
+    total = sum(used.values())
+    if total <= 0:
+        return 0.0
+    return used[owner_of(job)] / total
+
+
+def score(job, usage_by_owner, now, weights=None, peers=None, cap=DEFAULT_FAIR_CAP):
+    weight = {**DEFAULT_WEIGHTS, **(weights or {})}
+    age_hours = max(0.0, now - float(job.get("submitted") or now)) / HOUR
+    size_term = -float(job.get("gpus_count") or job.get("gpus") or 1) * float(job.get("max_seconds") or 0) / HOUR
+    share = fair_share(job, usage_by_owner, peers, cap)
+    fair_term = 0.0 if share is None else weight["w_fair"] * (1.0 - share)
+    return weight["w_age"] * age_hours + fair_term + weight["w_size"] * size_term + weight["w_manual"] * float(job.get("priority") or 0)
+
+
+def queue_order_key(job, usage_by_owner, now, weights=None, peers=None, cap=DEFAULT_FAIR_CAP):
+    due = job["deadline_due"]
+    return (-CLASSES[job["class"]], 0 if due else 1, (job["deadline"] or 0) if due else 0, -score(job, usage_by_owner, now, weights, peers, cap), job["submitted"])
+
+
+def cards_of(job):
+    wanted = job.get("gpu_ids")
+    if isinstance(wanted, str):
+        wanted = json.loads(wanted)
+    return list(wanted) if wanted else None
+
+
+def estimate_sequence(state, jobs):
+    now = state["now"]
+    free_at, why = {}, {}
+    busy = state.get("busy") or {}
+    for card in state["cards"]:
+        info = busy.get(card)
+        if info is None:
+            free_at[card] = now
+        else:
+            until = info.get("until")
+            free_at[card] = None if until is None else max(now, until)
+            why[card] = info.get("why")
+    finished = dict(state.get("finished") or {})
+    memory = state.get("card_memory") or {}
+    results = []
+    for job in jobs:
+        count = int(job.get("gpus_count") or job.get("gpus") or 1)
+        need_mb = job.get("vram_mb") or 0
+        pool = [card for card in free_at if not need_mb or memory.get(card) is None or memory[card] >= need_mb]
+        wanted = cards_of(job)
+        result = {"start": None, "finish": None, "unknown": True, "reason": None}
+        if wanted:
+            chosen = list(wanted)
+            fits = all(card in pool for card in chosen)
+        else:
+            chosen = sorted(pool, key=lambda card: (math.inf if free_at[card] is None else free_at[card], card))[:count]
+            fits = len(chosen) >= count
+        if not fits:
+            result["reason"] = f"no {len(wanted) if wanted else count} card(s) with enough memory"
+            results.append(result)
+            if job.get("id") is not None:
+                finished[job["id"]] = None
+            continue
+        start = now
+        parent = job.get("after_job")
+        blocked = None
+        if parent:
+            if parent not in finished or finished[parent] is None:
+                blocked = f"waits for job {parent}, whose end is not known"
+            else:
+                start = max(start, finished[parent])
+        for card in chosen:
+            if free_at[card] is None and blocked is None:
+                blocked = why.get(card) or f"card {card} is busy and its end is not known"
+        if blocked is None:
+            start = max([start, job.get("not_before") or 0] + [free_at[card] for card in chosen])
+            end = start + float(job["max_seconds"])
+            result.update({"start": start, "finish": end, "unknown": False})
+        else:
+            end = None
+            result["reason"] = blocked
+        for card in chosen:
+            free_at[card] = end
+        if job.get("id") is not None:
+            finished[job["id"]] = end
+        results.append(result)
+    return results
+
+
+def estimate_start(job, state):
+    return estimate_sequence(state, list(state.get("ahead") or []) + [job])[-1]
+
+
+def misses_deadline(estimate, deadline):
+    if deadline is None or estimate is None or estimate.get("unknown"):
+        return None
+    return estimate["finish"] > deadline
+
+
+def batch_compatible(candidate, cards, hold_class, card_memory=None):
+    if candidate["class"] != hold_class:
+        return False
+    wanted = cards_of(candidate)
+    if wanted:
+        if not set(wanted) <= set(cards):
+            return False
+    elif int(candidate.get("gpus_count") or 1) > len(cards):
+        return False
+    need = candidate.get("vram_mb")
+    if need and card_memory is not None and any(card_memory(card) < need for card in cards):
+        return False
+    return True
+
+
+def linger_applies(linger_seconds, ended_at, now, compatible_waiting, llm_demand_age=None, urgent_waiting=False, llm_quiet_seconds=60):
+    if not linger_seconds or linger_seconds <= 0 or compatible_waiting <= 0 or urgent_waiting:
+        return False
+    if llm_demand_age is not None and llm_demand_age < llm_quiet_seconds:
+        return False
+    return 0 <= now - ended_at < linger_seconds
+
+
+def read_topic(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            rows = handle.read().splitlines()
+    except OSError:
+        return None
+    for row in rows:
+        key, sep, value = row.strip().partition("=")
+        if sep and key.strip() == "TOPIC":
+            return value.strip().strip("'\"") or None
+    return None
