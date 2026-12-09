@@ -38,7 +38,7 @@ gpu config check | show | reload                  # validate, print merged, appl
 gpu restart --when-idle [--wait 900] | --force
 gpu docs [levels | forms | acceptance]            # text for a project's AGENTS.md
 gpu eval [prompt | candidates | validate | task | write]   # per-project calibration into its AGENTS.md
-gpuq submit | wait | ls | status | show | log | cancel | set | done   # GPU job queue
+gpuq submit | wait | ls | status | show | log | cancel | set | policy | done   # GPU job queue
 ```
 
 Every command has `--help`. Liveness: `curl 127.0.0.1:8096/healthz`.
