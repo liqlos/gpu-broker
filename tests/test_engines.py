@@ -62,6 +62,24 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
             await engine_for({"backend": "openai"}).count_prompt_tokens(broker, {"base_url": "http://x"}, {"model_name": "m"}, {"messages": [{"role": "user", "content": "hi"}]}, "chat/completions")
         self.assertEqual(raised.exception.status_code, 503)
 
+    async def test_backend_out_of_memory_is_retried_before_503(self):
+        import httpx
+        from unittest.mock import patch
+        request = httpx.Request("POST", "http://x/v1/messages/count_tokens")
+        oom = httpx.Response(400, text='{"error":"image input: CUDA out of memory"}', request=request)
+        ok = httpx.Response(200, json={"input_tokens": 10}, request=request)
+        broker = MagicMock()
+        broker.client.post = AsyncMock(side_effect=[oom, oom, ok])
+        with patch("engines.asyncio.sleep", AsyncMock()) as sleep:
+            count = await engine_for({"backend": "qengine"}).count_prompt_tokens(broker, {"base_url": "http://x"}, {"model_name": "m"}, {"messages": [{"role": "user", "content": "hi"}]}, "chat/completions")
+        self.assertEqual(count, 74)
+        self.assertEqual(sleep.await_count, 2)
+        broker.client.post = AsyncMock(return_value=oom)
+        with patch("engines.asyncio.sleep", AsyncMock()), self.assertRaises(HTTPException) as raised:
+            await engine_for({"backend": "qengine"}).count_prompt_tokens(broker, {"base_url": "http://x"}, {"model_name": "m"}, {"messages": [{"role": "user", "content": "hi"}]}, "chat/completions")
+        self.assertEqual(raised.exception.detail["reason"], "backend_out_of_memory")
+        self.assertEqual(broker.client.post.await_count, 7)
+
     async def test_qengine_counts_tokens_through_anthropic_endpoint(self):
         broker = MagicMock()
         broker.client.post = AsyncMock(return_value=Response({"input_tokens": 10}))

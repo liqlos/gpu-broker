@@ -59,10 +59,12 @@ class AgentResultTests(TestCase):
 
     def test_compaction_leaves_room_for_a_full_summary(self):
         cfg = agent_config("http://localhost/lease", "qwen", 249036, 32768, False)
-        self.assertEqual(cfg["compaction"], {"auto": True, "background": False, "buffer": 62259})
+        self.assertEqual(cfg["compaction"], {"auto": True, "background": False, "buffer": 24576})
         self.assertNotIn("reserved", cfg["compaction"])
         small = agent_config("http://localhost/lease", "qwen", 65536, 16384, False)
-        self.assertEqual(small["compaction"]["buffer"], 32768)
+        self.assertEqual(small["compaction"]["buffer"], 16384)
+        default = agent_config("http://localhost/lease", "qwen", 124518, 31129, False)
+        self.assertEqual(124518 - default["compaction"]["buffer"], 99942)
 
     def test_vision_and_frame_reads_are_opt_in(self):
         plain = agent_config("http://localhost/lease", "qwen", 8192, 4096, False)

@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import logging
@@ -135,9 +136,13 @@ def log_tokenizer_failure(exc, payload):
     logging.getLogger("broker.tokenizer").warning("tokenizer failure %r %s payload=%s", exc, detail, text[-3000:])
 
 
+def backend_out_of_memory(response):
+    return response is not None and getattr(response, "status_code", 200) >= 400 and "out of memory" in (getattr(response, "text", "") or "").lower()
+
+
 def tokenizer_unavailable(exc):
     response = getattr(exc, "response", None)
-    if response is not None and "out of memory" in response.text.lower():
+    if backend_out_of_memory(response):
         return HTTPException(503, {"reason": "backend_out_of_memory", "message": response.text[:300], "requested": {}, "available": {}, "limiting_factor": "backend_vram", "retryable": True, "alternatives": [{"action": "retry"}]})
     return HTTPException(503, {"reason": "tokenizer_unavailable", "requested": {}, "available": {}, "limiting_factor": "backend_tokenizer", "retryable": True, "alternatives": [{"action": "retry"}]})
 
@@ -179,10 +184,17 @@ class Engine:
             return len(result["tokens"])
         return int(result.get("count", result.get("input_tokens")))
 
+    oom_retry_delays = (2, 4, 8, 15, 30, 30)
+
     async def count_prompt_tokens(self, broker, route, lease, body, api):
         url, payload = self.tokenize_request(route, lease, body, api)
         try:
-            response = await broker.client.post(url, json=payload, timeout=30)
+            for delay in (*self.oom_retry_delays, None):
+                response = await broker.client.post(url, json=payload, timeout=30)
+                if delay is None or not backend_out_of_memory(response):
+                    break
+                logging.getLogger("broker.tokenizer").warning("backend out of memory while counting tokens; retrying in %ss", delay)
+                await asyncio.sleep(delay)
             response.raise_for_status()
             count = await self.token_count(broker, route, response.json())
             count += self.token_margin

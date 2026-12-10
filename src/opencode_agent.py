@@ -34,8 +34,11 @@ def web_server(global_mcp, name, tools, deny=("agent_*",)):
 WORKER_PROMPT = "Complete the assigned task in this isolated worktree. Do not launch other agents and do not take GPUs yourself; project scripts the task names may queue their own GPU or Unity work. A command moved to the background is still running: wait for it, then read its output file. Do not write code comments. Give a concise final answer describing changes and checks."
 
 
+SUMMARY_ROOM = 24576
+
+
 def compaction_buffer(context_length, output_limit):
-    return min(context_length // 2, max(context_length // 4, int(output_limit) + 16384))
+    return min(context_length // 4, SUMMARY_ROOM)
 
 
 def agent_config(base_url, model_name, context_length, output_limit, ask_mode, mcp_names=(), display_name=None, web=None, vision=False, read_dirs=()):
