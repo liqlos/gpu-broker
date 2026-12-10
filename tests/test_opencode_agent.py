@@ -75,6 +75,9 @@ class AgentResultTests(TestCase):
         self.assertEqual(model["modalities"]["input"], ["text", "image"])
         self.assertTrue(model["attachment"])
         self.assertEqual(seen["permission"]["external_directory"], {"*": "deny", "/tmp/frames/**": "allow"})
+        self.assertEqual(seen["permission"]["edit"], {"*": "allow", "/tmp/frames/**": "deny"})
+        asked = agent_config("http://localhost/lease", "qwen", 8192, 4096, True, read_dirs=["/tmp/frames"])
+        self.assertNotIn("edit", asked["permission"])
         self.assertIn("read tool", seen["agent"]["broker-worker"]["prompt"])
 
     def test_history_reads_count_the_shell_tool(self):

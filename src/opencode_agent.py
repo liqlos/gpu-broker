@@ -47,6 +47,8 @@ def agent_config(base_url, model_name, context_length, output_limit, ask_mode, m
         permission.update(edit="allow", bash="allow", shell="allow")
     if read_dirs:
         permission["external_directory"] = {"*": "deny", **{f"{str(path).rstrip('/')}/**": "allow" for path in read_dirs}}
+        if not ask_mode:
+            permission["edit"] = {"*": "allow", **{f"{str(path).rstrip('/')}/**": "deny" for path in read_dirs}}
     mcp = {name: {"enabled": False} for name in mcp_names}
     for server in ([web] if isinstance(web, dict) else web or []):
         mcp[server["name"]] = server["server"]

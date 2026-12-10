@@ -80,6 +80,27 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raised.exception.detail["reason"], "backend_out_of_memory")
         self.assertEqual(broker.client.post.await_count, 7)
 
+    async def test_other_backend_errors_are_not_retried(self):
+        import httpx
+        from unittest.mock import patch
+        request = httpx.Request("POST", "http://x/v1/messages/count_tokens")
+        bad = httpx.Response(400, text='{"error":"bad request: log says out of memory"}', request=request)
+        broker = MagicMock()
+        broker.client.post = AsyncMock(return_value=bad)
+        with patch("engines.asyncio.sleep", AsyncMock()) as sleep, self.assertRaises(HTTPException):
+            await engine_for({"backend": "qengine"}).count_prompt_tokens(broker, {"base_url": "http://x"}, {"model_name": "m"}, {"messages": [{"role": "user", "content": "hi"}]}, "chat/completions")
+        self.assertEqual(broker.client.post.await_count, 1)
+        self.assertEqual(sleep.await_count, 0)
+
+    async def test_qengine_count_already_includes_images(self):
+        broker = MagicMock()
+        broker.client.post = AsyncMock(return_value=Response({"input_tokens": 3000}))
+        broker.container_spec.return_value = {"image_tokens": 1024}
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 4000}}
+        body = {"messages": [{"role": "user", "content": [{"type": "text", "text": "look"}, image]}]}
+        count = await engine_for({"backend": "qengine"}).count_prompt_tokens(broker, {"base_url": "http://x"}, {"model_name": "m"}, body, "chat/completions")
+        self.assertEqual(count, 3064)
+
     async def test_qengine_counts_tokens_through_anthropic_endpoint(self):
         broker = MagicMock()
         broker.client.post = AsyncMock(return_value=Response({"input_tokens": 10}))

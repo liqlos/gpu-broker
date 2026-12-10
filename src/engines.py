@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 import math
+import random
 import re
 import time
 
@@ -137,7 +138,7 @@ def log_tokenizer_failure(exc, payload):
 
 
 def backend_out_of_memory(response):
-    return response is not None and getattr(response, "status_code", 200) >= 400 and "out of memory" in (getattr(response, "text", "") or "").lower()
+    return response is not None and getattr(response, "status_code", 200) >= 400 and "cuda out of memory" in (getattr(response, "text", "") or "").lower()
 
 
 def tokenizer_unavailable(exc):
@@ -194,7 +195,7 @@ class Engine:
                 if delay is None or not backend_out_of_memory(response):
                     break
                 logging.getLogger("broker.tokenizer").warning("backend out of memory while counting tokens; retrying in %ss", delay)
-                await asyncio.sleep(delay)
+                await asyncio.sleep(delay * random.uniform(0.75, 1.25))
             response.raise_for_status()
             count = await self.token_count(broker, route, response.json())
             count += self.token_margin
@@ -305,7 +306,7 @@ class VllmEngine(Engine):
 class QEngineEngine(Engine):
     name = "qengine"
     single_completion = True
-    count_images = True
+    count_images = False
     fixed_agent_context = False
 
     def public_context(self, broker, spec):
