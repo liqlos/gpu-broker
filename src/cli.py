@@ -318,6 +318,18 @@ def cmd_model_ls(args):
 
 
 def cmd_model_unload(args):
+    if args.force and not args.yes:
+        status = call("/v1/status")
+        agents = [item for item in status.get("agents") or [] if item.get("status") in ("waiting_capacity", "running", "cancelling")]
+        batches = (status.get("admission") or {}).get("active_batches") or []
+        if agents or batches:
+            print(f"gpu: --force cancels {len(agents)} running agent(s) and {len(batches)} batch(es); their unfinished work is lost:", file=sys.stderr)
+            for item in agents:
+                print(f"  {item['id'][:8]}  {item.get('owner') or '-'}  {str(item.get('task') or '')[:70]}", file=sys.stderr)
+            for batch in batches:
+                print(f"  batch {batch}", file=sys.stderr)
+            print("gpu: plain 'gpu unload' waits for them to finish; add --yes to cancel them anyway", file=sys.stderr)
+            sys.exit(2)
     show(call("/v1/model/unload", {"force": args.force, "wait_seconds": args.wait}))
 
 
@@ -629,7 +641,8 @@ def build_parser():
     p = model.add_parser("ls")
     p.set_defaults(func=cmd_model_ls)
     p = model.add_parser("unload")
-    p.add_argument("--force", action="store_true")
+    p.add_argument("--force", action="store_true", help="cancel running agents and batches instead of waiting for them")
+    p.add_argument("--yes", action="store_true", help="with --force: cancel even when agents or batches are running")
     p.add_argument("--wait", type=int, default=300)
     p.set_defaults(func=cmd_model_unload)
     p = model.add_parser("use", help="point an alias (default local) at a model and reload the config")
@@ -644,7 +657,8 @@ def build_parser():
     p.add_argument("--gpus", type=int, help="override the model's configured cards with a card count")
     p.set_defaults(func=cmd_model_check)
     p = add("unload", cmd_model_unload, "same as model unload")
-    p.add_argument("--force", action="store_true")
+    p.add_argument("--force", action="store_true", help="cancel running agents and batches instead of waiting for them")
+    p.add_argument("--yes", action="store_true", help="with --force: cancel even when agents or batches are running")
     p.add_argument("--wait", type=int, default=300)
     add("check", cmd_model_check, "same as model check")
 
