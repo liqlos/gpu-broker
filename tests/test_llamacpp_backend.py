@@ -65,6 +65,13 @@ class LlamaCppBackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(broker.default_agent_context("qwen4-35b-a3b", 1000), 1000)
         self.assertEqual(broker.model_label("qwen4-35b-a3b", True), "Qwen4-35B-A3B (local)")
 
+    def test_agent_default_context_follows_measured_pool(self):
+        broker = self.make_broker()
+        broker.kv_capacity_by_model = {"qwen4-35b-a3b": 1672000}
+        self.assertEqual(broker.default_agent_context("qwen4-35b-a3b"), min(498073, 1672000 // 4))
+        broker.kv_capacity_by_model["qwen4-35b-a3b"] = 200000
+        self.assertEqual(broker.default_agent_context("qwen4-35b-a3b"), 50000)
+
     def test_reasoning_levels_map_to_qwen4_efforts(self):
         expected = {"off": "off", "low": "low", "medium": "high", "xhigh": "xhigh", "high": "xhigh", "max": "xhigh"}
         for level, effort in expected.items():
