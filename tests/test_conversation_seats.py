@@ -48,6 +48,7 @@ class SeatTests(unittest.IsolatedAsyncioTestCase):
         broker = base.DirectRuntimeTests.make_broker(None)
         broker.config["conversation_seats"] = seats
         broker.config["inference_capacity_wait_seconds"] = wait
+        broker.config["agent_max_queue_wait_seconds"] = wait
         broker.config["agent_default_context_tokens"] = 1000
         broker.config["container_runtime"] = {"models": {"qwen3.8-27b": {"backend": "vllm"}}}
         broker.model = AsyncMock(return_value={"id": "qwen3.8-27b", "name": "qwen3.8-27b", "replicas": 1, "ready_replicas": 1, "backend_parameters": ["--max-model-len=2048", "--max-num-seqs=8"]})
@@ -186,6 +187,19 @@ class SeatTests(unittest.IsolatedAsyncioTestCase):
             pass
         self.assertEqual(broker.inference_reservations, {})
         self.assertEqual(broker.seats["lease-0"]["inflight"], 0)
+
+    def test_seat_state_and_queue_position_follow_the_session(self):
+        broker = self.make(seats=1)
+        now = 0.0
+        self.assertFalse(broker.seat_blocked("a", "seat:a", 1, now))
+        broker.seat_take("a", "seat:a", "m", "a", now)
+        self.assertTrue(broker.seat_blocked("b", "seat:b", 1, now))
+        self.assertTrue(broker.seat_blocked("c", "seat:c", 1, now))
+        self.assertTrue(broker.seat_blocked("b", "seat:b", 1, now + 1))
+        self.assertEqual(list(broker.seat_queue), ["seat:b", "seat:c"])
+        self.assertEqual((broker.seat_state("a"), broker.seat_state("b"), broker.seat_state("x")), ("active", "queued", "none"))
+        self.assertEqual(broker.seat_summary()["in_use"], 1)
+        self.assertEqual(broker.seat_summary()["queued"], 2)
 
     async def test_engine_503_past_the_wait_limit_is_a_409(self):
         broker = self.make(wait=1.2)

@@ -66,7 +66,7 @@ def agent_config(base_url, model_name, context_length, output_limit, ask_mode, m
             "local-broker": {
                 "npm": "@ai-sdk/openai-compatible",
                 "name": "Local GPU broker",
-                "options": {"baseURL": base_url, "apiKey": "local-codex-broker-lease", "headerTimeout": 960000, "chunkTimeout": 960000},
+                "options": {"baseURL": base_url, "apiKey": "local-codex-broker-lease", "headerTimeout": 21660000, "chunkTimeout": 960000},
                 "models": {model_name: {"name": display_name or f"{model_name} (local)", "tool_call": True, "reasoning": True, "attachment": bool(vision), "modalities": {"input": ["text", "image"] if vision else ["text"], "output": ["text"]}, "limit": {"context": context_length, "output": output_limit}}},
             }
         },

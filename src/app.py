@@ -58,6 +58,7 @@ class EngineBusy(Exception):
         self.retry_after = retry_after
 
 
+QUEUE_LIMITS = ("conversation_seats", "engine_busy_protected")
 WAITABLE_LIMITS = ("measured_kv_capacity", "max_num_seqs", "owner_priority", "lease_sequence_limit", "conversation_seats", "engine_busy_protected")
 from opencode_agent import agent_config, clean_config_home, cloud_agent_config, mcp_servers, parse_events, run_facts, web_server
 
@@ -1974,14 +1975,14 @@ class Broker:
         agents = []
         for row in rows:
             requests = [item for item in calls if item["lease_id"] == row["lease_id"]]
-            agents.append({"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": self.public_job_state(row["state"]), "context_tokens": row["context_length"], "updated": row["updated"], "workspace": row["workspace"], "progress": row["progress"], "error": row["error"], "cpu_state": "running" if row["state"] in ("starting", "running", "acquiring") else row["state"], "active_inference_requests": len(requests), "inference_state": "active" if requests else "idle"})
+            agents.append({"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": self.public_job_state(row["state"]), "context_tokens": row["context_length"], "updated": row["updated"], "workspace": row["workspace"], "progress": row["progress"], "error": row["error"], "cpu_state": "running" if row["state"] in ("starting", "running", "acquiring") else row["state"], "active_inference_requests": len(requests), "inference_state": "active" if requests else "idle", "seat": self.seat_state(row["lease_id"])})
         backend = self.container_spec(model_name).get("backend", "vllm") if model_name else None
         load_capacity = (backend_load or {}).get("capacity") or {}
         grants = self.context_grant_snapshot(model_name, load_capacity.get("kv_capacity_tokens"), load_capacity.get("kv_page_tokens")) if model_name else {}
         photo = self._active_photo_reservation()
         maintenance = self._active_runtime_maintenance()
         artifacts = await self.artifact_report()
-        return {"artifacts": artifacts, "runtime": {"kind": self.config.get("runtime_backend", "docker"), "backend": backend, "distribution": self.config["container_runtime"].get("distribution", "native"), "available": self.docker_available, "error": self.runtime_error}, "backend_load": backend_load, "backend_load_error": backend_load_error, "backend_recovery": {"state": getattr(self, "backend_recovery_state", "idle"), "attempt": getattr(self, "backend_recovery_attempt", 0), "retry_after_monotonic": getattr(self, "backend_recovery_after", 0.0)}, "context_grants": grants, "models": models, "instances": instances, "leases": self.active_leases(), "windows_gpu": external, "managed_container_names": self._managed_container_names(), "admission": {"draining": bool(self.draining), "drain_owner_kind": "runtime_maintenance" if str(self.drain_owner or "").startswith("runtime-maintenance:") else ("photo_gpu_reservation" if self.drain_owner and self.drain_owner != "unload" else ("unload" if self.drain_owner == "unload" else None)), "photo_gpu_reservation": {"active": bool(photo), "owner": photo["owner"] if photo else None, "expires_at": photo["expires"] if photo else None, "gpus": photo["gpus"] if photo else None}, "gpu_reservations": [self._reservation_public(item) for item in self._active_photo_reservations()], "runtime_maintenance": {"active": bool(maintenance), "owner": maintenance["owner"] if maintenance else None, "expires_at": maintenance["expires"] if maintenance else None}, "active_batches": self._active_batch_ids()}, "cards": self.card_states(models), "capacity_estimate": capacity, "runtime_gpu_observation_error": getattr(self, "runtime_gpu_error", None), "external_growth_pressure": {"active": self.external_pressure_active, "affected_lease_ids": sorted(self.external_pressure_leases)}, "budget_revision": getattr(self, "budget_revision", 0), "model_state": self.model_state, "requires_profile_change": False, "agents": agents, "queue": [{"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": self.public_job_state(row["state"]), "context_tokens": row["context_length"], "created": row["created"]} for row in rows if row["state"] in ("queued", "acquiring")], "inference": {"active_requests": len(calls), "active_sequences": sum(int(item["choices"]) for item in calls), "reserved_tokens": sum(int(item["reserved_tokens"]) for item in calls)}}
+        return {"artifacts": artifacts, "runtime": {"kind": self.config.get("runtime_backend", "docker"), "backend": backend, "distribution": self.config["container_runtime"].get("distribution", "native"), "available": self.docker_available, "error": self.runtime_error}, "backend_load": backend_load, "backend_load_error": backend_load_error, "backend_recovery": {"state": getattr(self, "backend_recovery_state", "idle"), "attempt": getattr(self, "backend_recovery_attempt", 0), "retry_after_monotonic": getattr(self, "backend_recovery_after", 0.0)}, "context_grants": grants, "models": models, "instances": instances, "leases": self.active_leases(), "windows_gpu": external, "managed_container_names": self._managed_container_names(), "admission": {"draining": bool(self.draining), "drain_owner_kind": "runtime_maintenance" if str(self.drain_owner or "").startswith("runtime-maintenance:") else ("photo_gpu_reservation" if self.drain_owner and self.drain_owner != "unload" else ("unload" if self.drain_owner == "unload" else None)), "photo_gpu_reservation": {"active": bool(photo), "owner": photo["owner"] if photo else None, "expires_at": photo["expires"] if photo else None, "gpus": photo["gpus"] if photo else None}, "gpu_reservations": [self._reservation_public(item) for item in self._active_photo_reservations()], "runtime_maintenance": {"active": bool(maintenance), "owner": maintenance["owner"] if maintenance else None, "expires_at": maintenance["expires"] if maintenance else None}, "active_batches": self._active_batch_ids()}, "cards": self.card_states(models), "capacity_estimate": capacity, "runtime_gpu_observation_error": getattr(self, "runtime_gpu_error", None), "external_growth_pressure": {"active": self.external_pressure_active, "affected_lease_ids": sorted(self.external_pressure_leases)}, "budget_revision": getattr(self, "budget_revision", 0), "model_state": self.model_state, "requires_profile_change": False, "seats": self.seat_summary(), "agents": agents, "queue": [{"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": self.public_job_state(row["state"]), "context_tokens": row["context_length"], "created": row["created"]} for row in rows if row["state"] in ("queued", "acquiring")], "inference": {"active_requests": len(calls), "active_sequences": sum(int(item["choices"]) for item in calls), "reserved_tokens": sum(int(item["reserved_tokens"]) for item in calls)}}
 
     def backend_limits(self, model):
         models = (getattr(self, "config", {}).get("container_runtime") or {}).get("models") or {}
@@ -2105,6 +2106,16 @@ class Broker:
         head = next(iter(self.seat_queue))
         return len(self.seats) >= cap or head != ticket
 
+    def seat_state(self, lease_id):
+        if lease_id in self.seats:
+            return "active"
+        if any(item["key"] == lease_id for item in self.seat_queue.values()):
+            return "queued"
+        return "none"
+
+    def seat_summary(self):
+        return {"cap": int(self.config.get("conversation_seats") or max([int(spec.get("max_concurrency") or 1) for spec in self.config["container_runtime"].get("models", {}).values()] or [1])), "in_use": len(self.seats), "queued": len(self.seat_queue)}
+
     def seat_take(self, key, ticket, model_name, lease_id, now):
         self.seat_queue.pop(ticket, None)
         fresh = key not in self.seats
@@ -2198,7 +2209,7 @@ class Broker:
             request_total = prompt_tokens + output_tokens * choices
             limiting_factor = None
             seat = seat_key or lease_id
-            ticket = (counted if counted is not None else {}).setdefault("seat_ticket", uuid.uuid4().hex)
+            ticket = (counted if counted is not None else {}).setdefault("seat_ticket", f"seat:{seat}")
             now_s = time.monotonic()
             seat_blocked = self.seat_blocked(seat, ticket, self.seat_cap(limits), now_s, queue=counted is not None)
             if prompt_tokens + min_output > overflow_limit:
@@ -2772,6 +2783,7 @@ class Broker:
 
     async def proxy(self, lease_id, body, request, api="chat/completions", seat_key=None):
         deadline = time.monotonic() + float(self.config.get("inference_capacity_wait_seconds", 900))
+        queue_deadline = time.monotonic() + float(self.config.get("agent_max_queue_wait_seconds", 21600))
         attempt = 0
         ctx = self.usage_context(lease_id, body, request, api, seat_key)
         try:
@@ -2786,7 +2798,7 @@ class Broker:
                     if ctx is not None:
                         ctx["retries"] += 1
                     changed = self.capacity_changed
-                    remaining = deadline - time.monotonic()
+                    remaining = queue_deadline - time.monotonic()
                     if remaining <= 0 or (request is not None and await request.is_disconnected()):
                         raise HTTPException(409, {"code": busy.code, "reason": busy.code, "requested": {"operation": "inference"}, "available": {}, "limiting_factor": "engine_busy_protected", "retryable": True, "alternatives": [{"action": "retry_when_capacity_is_available"}]}, headers={"Retry-After": "5"})
                     with contextlib.suppress(asyncio.TimeoutError):
@@ -2847,8 +2859,13 @@ class Broker:
                         break
                     except HTTPException as exc:
                         detail = exc.detail if isinstance(exc.detail, dict) else {}
+                        if detail.get("limiting_factor") in QUEUE_LIMITS:
+                            wait_deadline = max(wait_deadline, wait_started + float(self.config.get("agent_max_queue_wait_seconds", 21600)))
                         remaining = wait_deadline - time.monotonic()
-                        if exc.status_code != 409 or detail.get("limiting_factor") not in WAITABLE_LIMITS or remaining <= 0 or (request is not None and await request.is_disconnected()):
+                        if request is not None and await request.is_disconnected():
+                            counted["seat_keep"] = True
+                            raise
+                        if exc.status_code != 409 or detail.get("limiting_factor") not in WAITABLE_LIMITS or remaining <= 0:
                             raise
                         if not owner_waiting and row["owner"] in self.config.get("interactive_owners", ["OpenCode owner"]) and detail.get("limiting_factor") == "measured_kv_capacity":
                             owner_waiting = True
@@ -2856,7 +2873,8 @@ class Broker:
                         with contextlib.suppress(asyncio.TimeoutError):
                             await asyncio.wait_for(changed.wait(), timeout=min(5.0, remaining))
             finally:
-                self.seat_queue.pop(counted.get("seat_ticket"), None)
+                if not counted.get("seat_keep"):
+                    self.seat_queue.pop(counted.get("seat_ticket"), None)
                 if owner_waiting:
                     self.owner_waiting -= 1
                     self.revise_budget()
@@ -4034,7 +4052,7 @@ async def gpu_status():
     agents = []
     for row in jobs:
         requests = [item for item in active if item["lease_id"] == row["lease_id"]]
-        agents.append({"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": broker.public_job_state(row["state"]), "context_tokens": row["context_length"], "context_mode": row["context_mode"], "updated": row["updated"], "workspace": row["workspace"], "progress": row["progress"], "error": row["error"], "cpu_state": "running" if row["state"] in ("starting", "running", "acquiring") else row["state"], "active_inference_requests": len(requests), "inference_state": "active" if requests else "idle"})
+        agents.append({"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": broker.public_job_state(row["state"]), "context_tokens": row["context_length"], "context_mode": row["context_mode"], "updated": row["updated"], "workspace": row["workspace"], "progress": row["progress"], "error": row["error"], "cpu_state": "running" if row["state"] in ("starting", "running", "acquiring") else row["state"], "active_inference_requests": len(requests), "inference_state": "active" if requests else "idle", "seat": broker.seat_state(row["lease_id"])})
     grants = broker.context_grant_snapshot(name, kv_capacity, int((getattr(broker, "backend_snapshots", {}).get(((model or {}).get("container") or {}).get("Id") or name, {}).get("capacity") or {}).get("kv_page_tokens") or 1)) if name else {}
     return {
         "service_state": "draining" if broker.draining else model_state,
