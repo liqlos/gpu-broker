@@ -63,8 +63,8 @@ class AgentResultTests(TestCase):
         self.assertNotIn("reserved", cfg["compaction"])
         small = agent_config("http://localhost/lease", "qwen", 65536, 16384, False)
         self.assertEqual(small["compaction"]["buffer"], 16384)
-        default = agent_config("http://localhost/lease", "qwen", 124518, 31129, False)
-        self.assertEqual(124518 - default["compaction"]["buffer"], 99942)
+        default = agent_config("http://localhost/lease", "qwen", 199229, 49807, False)
+        self.assertEqual(199229 - default["compaction"]["buffer"], 174653)
 
     def test_vision_and_frame_reads_are_opt_in(self):
         plain = agent_config("http://localhost/lease", "qwen", 8192, 4096, False)
