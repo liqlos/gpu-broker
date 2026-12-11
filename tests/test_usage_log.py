@@ -1,0 +1,149 @@
+import datetime
+import gzip
+import json
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+import usage_log as ul
+import test_broker_direct_runtime as base
+from test_broker_direct_runtime import StreamResponse, TokenClient
+from unittest.mock import AsyncMock, MagicMock
+
+
+def sse(*objs):
+    return b"".join(b"data: " + json.dumps(o).encode() + b"\n\n" for o in objs) + b"data: [DONE]\n\n"
+
+
+class ScannerTests(unittest.TestCase):
+    def test_stream_usage_and_finish(self):
+        data = sse({"choices": [{"delta": {"content": "a"}, "finish_reason": None}]}, {"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 100, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 80}, "completion_tokens_details": {"reasoning_tokens": 5}}})
+        scanner = ul.ResponseScanner()
+        for i in range(0, len(data), 7):
+            scanner.feed(data[i:i + 7], now=1.0)
+        scanner.close()
+        self.assertEqual((scanner.prompt_tokens, scanner.cached_tokens, scanner.completion_tokens, scanner.reasoning_tokens, scanner.finish_reason), (100, 80, 20, 5, "tool_calls"))
+        self.assertEqual(scanner.first_chunk, 1.0)
+
+    def test_plain_json_and_error(self):
+        scanner = ul.ResponseScanner()
+        scanner.feed(json.dumps({"choices": [{"finish_reason": "length"}], "usage": {"prompt_tokens": 5, "completion_tokens": 7}}).encode())
+        scanner.close()
+        self.assertEqual((scanner.finish_reason, scanner.completion_tokens, scanner.cached_tokens), ("length", 7, None))
+        err = ul.ResponseScanner()
+        err.feed(sse({"error": {"code": "backend_interrupted", "message": "x"}}))
+        err.close()
+        self.assertEqual(err.error_code, "backend_interrupted")
+
+
+class RecordTests(unittest.TestCase):
+    def ctx(self, **extra):
+        return {"start": 0.0, "sent": 1.0, "model": "m", "client": "agent", "session": ul.session_hash("session:abc"), "lease_id": "L", "api": "chat/completions", "stream": True, "queue_wait": 0.5, "retries": 2, "status": 200, "prompt_tokens": 90, "max_requested": 8192, "max_granted": 4096, "window": 199229, **extra}
+
+    def test_record_fields(self):
+        scanner = ul.ResponseScanner()
+        scanner.feed(sse({"choices": [{"finish_reason": "stop"}], "usage": {"prompt_tokens": 100, "completion_tokens": 50}}), now=2.0)
+        scanner.close()
+        rec = ul.build_request_record(self.ctx(), scanner, end=7.0)
+        self.assertEqual(rec["prompt_tokens"], 100)
+        self.assertEqual(rec["ttft_s"], 1.0)
+        self.assertEqual(rec["total_s"], 7.0)
+        self.assertEqual(rec["decode_tps"], 10.0)
+        self.assertEqual((rec["finish_reason"], rec["engine_503_retries"], rec["queue_wait_s"], rec["max_tokens_granted"]), ("stop", 2, 0.5, 4096))
+        self.assertNotIn("abc", json.dumps(rec))
+
+    def test_error_and_override(self):
+        rec = ul.build_request_record(self.ctx(status=409, error_code="inference_capacity_exceeded", stream=False), None, end=3.0)
+        self.assertEqual((rec["finish_reason"], rec["error_code"], rec["prompt_tokens"], rec["ttft_s"]), ("error", "inference_capacity_exceeded", 90, None))
+        rec = ul.build_request_record(self.ctx(finish_override="client_gone"), ul.ResponseScanner(), end=3.0)
+        self.assertEqual(rec["finish_reason"], "client_gone")
+
+    def test_engine_snapshot_compact(self):
+        stats = {"session": {"requests": 3, "cached_tokens": 10, "prompt_tokens": 20, "uptime_s": 5}, "returns": {"bash:pytest": {"n": 4, "median_s": 2.0}}, "engine": {"slots": [{"pos": 1}], "pool_tokens": 1000, "evictions": 2, "disk_archives": 1}, "host_memory": {"mem_available": 7}, "history": [1, 2, 3]}
+        rec = ul.engine_snapshot_record("m", stats, {"kv_pool_tokens": 1000}, now=1.0)
+        self.assertEqual(rec["kv_pool_tokens"], 1000)
+        self.assertEqual((rec["returns_kinds"], rec["returns_samples"], rec["mem_available"]), (1, 4, 7))
+        self.assertEqual(rec["stats"]["engine.evictions"], 2)
+        self.assertNotIn("session.uptime_s", rec["stats"])
+
+
+class StorageTests(unittest.TestCase):
+    def test_write_summarise_retention(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sink = ul.UsageLog(tmp)
+            now = time.time()
+            for i in range(10):
+                sink.emit("requests", {"ts": now, "client": "agent", "prompt_tokens": 100, "cached_tokens": 50, "completion_tokens": 10, "queue_wait_s": i, "ttft_s": 1.0, "decode_tps": 40.0, "engine_503_retries": 1 if i == 0 else 0, "finish_reason": "stop", "status": 200})
+            sink.emit("requests", {"ts": now, "client": "direct", "prompt_tokens": 10, "status": 409, "error_code": "x", "finish_reason": "error"})
+            sink.emit("seats", {"ts": now, "event": "reclaimed", "held_s": 100})
+            sink.emit("seats", {"ts": now, "event": "acquired"})
+            sink.flush()
+            today = datetime.date.today()
+            data = ul.summarise(tmp, today, today)
+            self.assertEqual(data["requests"], 11)
+            self.assertEqual(data["prompt_tokens"], 1010)
+            self.assertAlmostEqual(data["cache_hit_share"], 0.5)
+            self.assertEqual((data["engine_503_retries"], data["errors"], data["seat_reclaims"]), (1, {"x": 1}, 1))
+            self.assertEqual(data["queue_wait_s"]["p50"], 4.5)
+            self.assertIn("requests 11", ul.format_summary(data))
+
+    def test_maintain_gzip_expire_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            now = time.time()
+            day = lambda n: ul.day_of(now - n * 86400)
+            for n in (0, 1, 2, 40):
+                (d / f"requests-{day(n)}.jsonl").write_text(json.dumps({"ts": now - n * 86400, "prompt_tokens": 1}) + "\n" * 1)
+            sink = ul.UsageLog(tmp)
+            sink.maintain(now)
+            names = sorted(p.name for p in d.iterdir())
+            self.assertNotIn(f"requests-{day(40)}.jsonl", names)
+            self.assertIn(f"requests-{day(0)}.jsonl", names)
+            self.assertIn(f"requests-{day(1)}.jsonl.gz", names)
+            end = datetime.date.today()
+            self.assertEqual(ul.summarise(tmp, end - datetime.timedelta(days=2), end)["requests"], 3)
+            sink.cap_bytes = 1
+            sink.maintain(now)
+            self.assertEqual(sorted(p.name for p in d.iterdir()), [f"requests-{day(0)}.jsonl"])
+
+    def test_write_failure_logged_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            blocker = Path(tmp) / "file"
+            blocker.write_text("x")
+            sink = ul.UsageLog(blocker / "sub")
+            with self.assertLogs("usage_log", level="ERROR") as logs:
+                for _ in range(3):
+                    sink.emit("requests", {"ts": time.time()})
+                sink.flush()
+            self.assertEqual(len(logs.records), 1)
+
+
+class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_proxy_writes_one_request_record_and_seat_events(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            broker = base.DirectRuntimeTests.make_broker(None)
+            broker.config.update({"usage_log_dir": tmp, "conversation_seats": 5, "agent_default_context_tokens": 1000, "container_runtime": {"models": {"qwen3.8-27b": {"backend": "vllm"}}}})
+            broker.model = AsyncMock(return_value={"id": "qwen3.8-27b", "name": "qwen3.8-27b", "replicas": 1, "ready_replicas": 1, "backend_parameters": ["--max-model-len=2048", "--max-num-seqs=8"]})
+            broker.kv_capacity_tokens = AsyncMock(return_value=100000)
+            broker.notify_session_end = MagicMock()
+            base.DirectRuntimeTests.add_lease(None, broker, "lease-0")
+            chunks = [sse({"choices": [{"delta": {"content": "hi"}}]}), sse({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 4, "prompt_tokens_details": {"cached_tokens": 6}}})]
+            broker.client = base.StreamClient(10, StreamResponse(200, chunks))
+            response = await broker.proxy("lease-0", {"messages": [{"role": "user", "content": "SECRET-TEXT"}], "stream": True}, None, seat_key="session:SECRET-TEXT")
+            async for _ in response.body_iterator:
+                pass
+            broker.usage_log.flush()
+            today = datetime.date.today()
+            rows = list(ul.read_records(tmp, "requests", today, today))
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertEqual((row["client"], row["prompt_tokens"], row["cached_tokens"], row["completion_tokens"], row["finish_reason"], row["status"]), ("batch", 10, 6, 4, "stop", 200))
+            self.assertNotIn("SECRET-TEXT", json.dumps(row))
+            seats = list(ul.read_records(tmp, "seats", today, today))
+            self.assertEqual([item["event"] for item in seats], ["acquired", "released"])
+
+
+if __name__ == "__main__":
+    unittest.main()
