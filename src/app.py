@@ -2597,25 +2597,26 @@ class Broker:
             while not await request.is_disconnected():
                 await asyncio.sleep(0.05)
             return True
-        monitor_task = getattr(state, "codex_client_disconnect_monitor", None)
-        if monitor_task is None:
-            monitor_task = asyncio.create_task(self.monitor_client_disconnect(request, event))
-            state.codex_client_disconnect_monitor = monitor_task
-        if event.is_set():
-            return True
-        event_task = asyncio.create_task(event.wait())
-        try:
-            done, _ = await asyncio.wait({event_task, monitor_task}, return_when=asyncio.FIRST_COMPLETED)
-            if monitor_task in done:
-                await monitor_task
+        while True:
             if event.is_set():
                 return True
-            raise RuntimeError("client disconnect monitor stopped before disconnect")
-        finally:
-            if not event_task.done():
-                event_task.cancel()
-            with contextlib.suppress(BaseException):
-                await event_task
+            monitor_task = getattr(state, "codex_client_disconnect_monitor", None)
+            if monitor_task is None or monitor_task.done():
+                monitor_task = asyncio.create_task(self.monitor_client_disconnect(request, event))
+                state.codex_client_disconnect_monitor = monitor_task
+            event_task = asyncio.create_task(event.wait())
+            try:
+                done, _ = await asyncio.wait({event_task, monitor_task}, return_when=asyncio.FIRST_COMPLETED)
+                if event.is_set():
+                    return True
+                if monitor_task in done and not monitor_task.cancelled():
+                    monitor_task.result()
+                    raise RuntimeError("client disconnect monitor stopped before disconnect")
+            finally:
+                if not event_task.done():
+                    event_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await event_task
 
     async def monitor_client_disconnect(self, request, event):
         while not event.is_set():
