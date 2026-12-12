@@ -147,3 +147,19 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LateRecordTests(unittest.TestCase):
+    def test_a_late_record_for_a_compressed_day_does_not_overwrite_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            now = time.time()
+            yesterday = ul.day_of(now - 86400)
+            with gzip.open(directory / f"requests-{yesterday}.jsonl.gz", "wt") as handle:
+                handle.write('{"n":1}\n')
+            (directory / f"requests-{yesterday}.jsonl").write_text('{"n":2}\n')
+            log = ul.UsageLog(directory)
+            log.maintain(now)
+            self.assertFalse((directory / f"requests-{yesterday}.jsonl").exists())
+            with gzip.open(directory / f"requests-{yesterday}.jsonl.gz", "rt") as handle:
+                self.assertEqual([json.loads(line)["n"] for line in handle], [1, 2])

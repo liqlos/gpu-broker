@@ -82,9 +82,14 @@ class UsageLog:
                 continue
             if day < today and not match.group(3):
                 target = path.with_name(path.name + ".gz")
-                with open(path, "rb") as source, gzip.open(str(target) + ".tmp", "wb") as sink:
+                temporary = Path(str(target) + ".tmp")
+                if target.exists():
+                    shutil.copyfile(target, temporary)
+                else:
+                    temporary.unlink(missing_ok=True)
+                with open(path, "rb") as source, gzip.open(temporary, "ab") as sink:
                     shutil.copyfileobj(source, sink)
-                os.replace(str(target) + ".tmp", target)
+                os.replace(temporary, target)
                 path.unlink()
                 path = target
             files.append((day, path))

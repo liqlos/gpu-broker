@@ -2089,6 +2089,9 @@ class Broker:
             self.usage_emit("seats", usage_module.seat_record(event, key, seat["model"], held_s=now - seat.get("since", now) if event != "acquired" else None, queue_len=len(self.seat_queue), seats=len(self.seats), idle_s=idle))
 
     def seat_purge(self, now):
+        stale = float(self.config.get("seat_ticket_stale_seconds", 20))
+        for ticket in [t for t, item in self.seat_queue.items() if now - item["seen"] > stale or item["key"] in self.seats]:
+            del self.seat_queue[ticket]
         idle = float(self.config.get("conversation_idle_seconds", 900))
         if self.seat_queue:
             idle = min(idle, float(self.config.get("conversation_idle_busy_seconds", 180)))
@@ -2099,10 +2102,27 @@ class Broker:
             self.event(None, "SEAT_RECLAIMED", seat=key, idle_seconds=round(now - seat["last"], 1))
             self.usage_seat_event("reclaimed", key, seat, now, idle=now - seat["last"])
             self.notify_session_end(seat["model"], key)
-        for ticket in [t for t, item in self.seat_queue.items() if now - item["seen"] > float(self.config.get("seat_ticket_stale_seconds", 20))]:
-            del self.seat_queue[ticket]
         for key in [k for k, t in self.seat_returning.items() if now - t > 21600]:
             del self.seat_returning[key]
+        self.reap_orphan_calls(now)
+
+    def reap_orphan_calls(self, now):
+        grace = float(self.config.get("orphan_call_grace_seconds", 300))
+        for task, call in list(self.calls.items()):
+            if task.done() and call.get("reservation_id") and now - call.get("since", now) > grace:
+                self.calls.pop(task, None)
+                self.event(call.get("lease_id"), "CALL_ORPHANED", call=call["call_id"])
+                self.release_inference_reservation(call["reservation_id"])
+
+    @property
+    def seat_waiters(self):
+        return self.__dict__.setdefault("_seat_waiters", {})
+
+    def keep_lease_alive(self, lease_id):
+        horizon = float(self.config.get("agent_lease_ttl_seconds", 900))
+        row = self.db.execute("SELECT expires,state FROM leases WHERE id=?", (lease_id,)).fetchone()
+        if row is not None and row["state"] == "active" and row["expires"] - time.time() < horizon / 2:
+            self.db.execute("UPDATE leases SET expires=? WHERE id=?", (time.time() + horizon, lease_id))
 
     @property
     def seat_returning(self):
@@ -2116,13 +2136,11 @@ class Broker:
         if not queue:
             return len(self.seats) >= cap or bool(self.seat_queue)
         if ticket not in self.seat_queue:
-            self.seat_queue[ticket] = {"key": key, "seen": now, "front": front}
-            if front:
-                self.seat_queue.move_to_end(ticket, last=False)
-            elif self.seat_returning.pop(key, None) is not None:
-                self.seat_queue.move_to_end(ticket, last=False)
-                for other in [t for t, item in self.seat_queue.items() if item.get("front") and t != ticket]:
-                    self.seat_queue.move_to_end(other, last=False)
+            returning = self.seat_returning.pop(key, None) is not None
+            self.seat_queue[ticket] = {"key": key, "seen": now, "rank": 0 if front else 1 if returning else 2}
+            ordered = sorted(self.seat_queue.items(), key=lambda entry: entry[1]["rank"])
+            self.seat_queue.clear()
+            self.seat_queue.update(ordered)
         self.seat_queue[ticket]["seen"] = now
         head = next(iter(self.seat_queue))
         return len(self.seats) >= cap or head != ticket
@@ -2826,6 +2844,7 @@ class Broker:
                         ctx["retries"] += 1
                     changed = self.capacity_changed
                     remaining = queue_deadline - time.monotonic()
+                    self.keep_lease_alive(lease_id)
                     if remaining <= 0 or (request is not None and await request.is_disconnected()):
                         raise HTTPException(409, {"code": busy.code, "reason": busy.code, "requested": {"operation": "inference"}, "available": {}, "limiting_factor": "engine_busy_protected", "retryable": True, "alternatives": [{"action": "retry_when_capacity_is_available"}]}, headers={"Retry-After": "5"})
                     with contextlib.suppress(asyncio.TimeoutError):
@@ -2878,6 +2897,8 @@ class Broker:
             owner_waiting = False
             requested_output = body.get("max_output_tokens", body.get("max_completion_tokens", body.get("max_tokens")))
             wait_started = time.monotonic()
+            waiting_ticket = f"seat:{seat_key or lease_id}"
+            self.seat_waiters[waiting_ticket] = self.seat_waiters.get(waiting_ticket, 0) + 1
             try:
                 while True:
                     changed = self.capacity_changed
@@ -2888,6 +2909,7 @@ class Broker:
                         detail = exc.detail if isinstance(exc.detail, dict) else {}
                         if detail.get("limiting_factor") in QUEUE_LIMITS:
                             wait_deadline = max(wait_deadline, wait_started + float(self.config.get("agent_max_queue_wait_seconds", 21600)))
+                            self.keep_lease_alive(lease_id)
                         remaining = wait_deadline - time.monotonic()
                         if request is not None and await request.is_disconnected():
                             counted["seat_keep"] = True
@@ -2900,13 +2922,16 @@ class Broker:
                         with contextlib.suppress(asyncio.TimeoutError):
                             await asyncio.wait_for(changed.wait(), timeout=min(5.0, remaining))
             finally:
-                if not counted.get("seat_keep"):
-                    self.seat_queue.pop(counted.get("seat_ticket"), None)
+                self.seat_waiters[waiting_ticket] -= 1
+                if self.seat_waiters[waiting_ticket] <= 0:
+                    del self.seat_waiters[waiting_ticket]
+                    if not counted.get("seat_keep"):
+                        self.seat_queue.pop(counted.get("seat_ticket"), None)
                 if owner_waiting:
                     self.owner_waiting -= 1
                     self.revise_budget()
             call_id = reservation_id
-            self.calls[task] = {"lease_id": lease_id, "call_id": call_id, "reservation_id": reservation_id}
+            self.calls[task] = {"lease_id": lease_id, "call_id": call_id, "reservation_id": reservation_id, "since": time.monotonic()}
             if ctx is not None:
                 ctx["queue_wait"] += time.monotonic() - wait_started
                 ctx.update(prompt_tokens=input_tokens, max_requested=requested_output, max_granted=output_tokens, window=counted.get("window"))
