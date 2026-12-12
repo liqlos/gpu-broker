@@ -13,3 +13,8 @@ opencode_e2e.py drives the real OpenCode binary (temp XDG dirs, temp git repo, t
     FAKE_ENGINE_POOL=1048576 .venv/bin/python tests/stress/opencode_e2e.py <scenario> --workdir /tmp/x
 
 Scenarios: plain, compaction (usage crosses the trigger, summary, continue), zone_ok / zone_fatal (usage just below / above the broker's window: E2E_FATAL sets the fatal step size), overflow400, shape (direct to the engine, 400 body variants), busy503 (503 with Retry-After 90 twice), cut (stream cut mid-tool-call), kill (client killed mid-stream), longwait (5 holders, --hold-minutes defaults to 35). The fake engine answers non-tagged requests from /_test/script and logs every request at /_test/reqlog.
+
+restart_main.py starts the current broker code on a temp port against a read-only backup of a live broker.sqlite3, a fake engine and stubbed docker and agent units (no real unit, pid or worktree is touched), and serves /_test/restart with the adopted jobs and leases:
+
+    .venv/bin/python tests/stress/fake_engine.py --port 18780 &
+    .venv/bin/python tests/stress/restart_main.py --port 18781 --engine-port 18780 --workdir /tmp/rs --source-db var/broker.sqlite3
