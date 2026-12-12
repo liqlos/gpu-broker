@@ -58,7 +58,7 @@ class EngineBusy(Exception):
         self.retry_after = retry_after
 
 
-QUEUE_LIMITS = ("conversation_seats", "engine_busy_protected")
+QUEUE_LIMITS = ("conversation_seats", "engine_busy_protected", "max_num_seqs", "measured_kv_capacity", "owner_priority", "lease_sequence_limit")
 WAITABLE_LIMITS = ("measured_kv_capacity", "max_num_seqs", "owner_priority", "lease_sequence_limit", "conversation_seats", "engine_busy_protected")
 from opencode_agent import agent_config, clean_config_home, cloud_agent_config, mcp_servers, parse_events, run_facts, web_server
 
@@ -2084,16 +2084,25 @@ class Broker:
 
     def seat_purge(self, now):
         idle = float(self.config.get("conversation_idle_seconds", 900))
+        if self.seat_queue:
+            idle = min(idle, float(self.config.get("conversation_idle_busy_seconds", 180)))
         gone = [key for key, seat in self.seats.items() if seat["inflight"] == 0 and now - seat["last"] >= idle]
         for key in gone:
             seat = self.seats.pop(key)
+            self.seat_returning[key] = now
             self.event(None, "SEAT_RECLAIMED", seat=key, idle_seconds=round(now - seat["last"], 1))
             self.usage_seat_event("reclaimed", key, seat, now, idle=now - seat["last"])
             self.notify_session_end(seat["model"], key)
-        for ticket in [t for t, item in self.seat_queue.items() if now - item["seen"] > 60]:
+        for ticket in [t for t, item in self.seat_queue.items() if now - item["seen"] > float(self.config.get("seat_ticket_stale_seconds", 20))]:
             del self.seat_queue[ticket]
+        for key in [k for k, t in self.seat_returning.items() if now - t > 21600]:
+            del self.seat_returning[key]
 
-    def seat_blocked(self, key, ticket, cap, now, queue=True):
+    @property
+    def seat_returning(self):
+        return self.__dict__.setdefault("_seat_returning", {})
+
+    def seat_blocked(self, key, ticket, cap, now, queue=True, front=False):
         self.seat_purge(now)
         if key in self.seats:
             self.seat_queue.pop(ticket, None)
@@ -2101,7 +2110,13 @@ class Broker:
         if not queue:
             return len(self.seats) >= cap or bool(self.seat_queue)
         if ticket not in self.seat_queue:
-            self.seat_queue[ticket] = {"key": key, "seen": now}
+            self.seat_queue[ticket] = {"key": key, "seen": now, "front": front}
+            if front:
+                self.seat_queue.move_to_end(ticket, last=False)
+            elif self.seat_returning.pop(key, None) is not None:
+                self.seat_queue.move_to_end(ticket, last=False)
+                for other in [t for t, item in self.seat_queue.items() if item.get("front") and t != ticket]:
+                    self.seat_queue.move_to_end(other, last=False)
         self.seat_queue[ticket]["seen"] = now
         head = next(iter(self.seat_queue))
         return len(self.seats) >= cap or head != ticket
@@ -2211,7 +2226,7 @@ class Broker:
             seat = seat_key or lease_id
             ticket = (counted if counted is not None else {}).setdefault("seat_ticket", f"seat:{seat}")
             now_s = time.monotonic()
-            seat_blocked = self.seat_blocked(seat, ticket, self.seat_cap(limits), now_s, queue=counted is not None)
+            seat_blocked = self.seat_blocked(seat, ticket, self.seat_cap(limits), now_s, queue=counted is not None, front=lease["owner"] == "OpenCode owner")
             if prompt_tokens + min_output > overflow_limit:
                 limiting_factor = "lease_context" if overflow_limit == lease_limit else "engine_context" if overflow_limit == int(limits["max-model-len"]) else "kv_pool"
             elif prompt_tokens + output_tokens > lease_limit:

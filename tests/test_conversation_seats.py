@@ -97,6 +97,7 @@ class SeatTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_sixth_is_admitted_when_a_lease_idles_fifteen_minutes(self):
         broker = self.make()
+        broker.config["conversation_idle_busy_seconds"] = IDLE
         await self.fill(broker)
         counted = {}
         await self.blocked(broker, "lease-5", counted)
@@ -200,6 +201,31 @@ class SeatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((broker.seat_state("a"), broker.seat_state("b"), broker.seat_state("x")), ("active", "queued", "none"))
         self.assertEqual(broker.seat_summary()["in_use"], 1)
         self.assertEqual(broker.seat_summary()["queued"], 2)
+
+    async def test_with_a_queue_an_idle_seat_is_reclaimed_sooner_and_its_owner_returns_first(self):
+        broker = self.make()
+        broker.config["conversation_idle_busy_seconds"] = 180
+        await self.fill(broker)
+        counted = {}
+        await self.blocked(broker, "lease-5", counted)
+        broker.seats["lease-1"]["last"] -= 181
+        await self.pause(broker, "lease-5", counted)
+        self.assertNotIn("lease-1", broker.seats)
+        self.assertIn("lease-5", broker.seats)
+        now = 0.0
+        self.assertTrue(broker.seat_blocked("x", "seat:x", 5, now))
+        self.assertTrue(broker.seat_blocked("lease-1", "seat:lease-1", 5, now))
+        self.assertEqual(next(iter(broker.seat_queue)), "seat:lease-1")
+
+    def test_owner_ticket_goes_to_the_front(self):
+        broker = self.make(seats=1)
+        broker.seat_take("a", "seat:a", "m", "a", 0.0)
+        broker.seat_blocked("b", "seat:b", 1, 0.0)
+        broker.seat_blocked("o", "seat:o", 1, 0.0, front=True)
+        self.assertEqual(list(broker.seat_queue), ["seat:o", "seat:b"])
+
+    def test_max_num_seqs_wait_uses_the_queue_limit(self):
+        self.assertIn("max_num_seqs", __import__("app").QUEUE_LIMITS)
 
     async def test_engine_503_past_the_wait_limit_is_a_409(self):
         broker = self.make(wait=1.2)
