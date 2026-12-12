@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import random
@@ -184,6 +185,13 @@ def abandon_after(abandon, cap_s):
     return cap_s
 
 
+async def renew_loop(http, base, lease_id):
+    while True:
+        await asyncio.sleep(15)
+        with contextlib.suppress(httpx.HTTPError):
+            await http.post(base + f"/v1/leases/{lease_id}/renew", json={"ttl_seconds": 60})
+
+
 async def agent(i, stack, http, ledger, deadline, rng, owner, lease_api):
     n = 0
     base = stack.base
@@ -207,6 +215,7 @@ async def agent(i, stack, http, ledger, deadline, rng, owner, lease_api):
                 return
             path = f"/v1/leases/{lease_id}/chat/completions"
             headers = {}
+            renewer = asyncio.ensure_future(renew_loop(http, base, lease_id))
         for turn in range(turns):
             if time.monotonic() >= deadline:
                 break
@@ -218,13 +227,14 @@ async def agent(i, stack, http, ledger, deadline, rng, owner, lease_api):
             heavy = (rng.randint(30, 120), rng.uniform(0.04, 0.15)) if rng.random() < 0.15 else None
             rid = f"{session}t{turn}"
             for attempt in range(4):
-                record = await one_attempt(http, ledger, base, path, headers, rid, attempt, stream, heavy, abandon, 150 if not heavy else 240, owner)
+                record = await one_attempt(http, ledger, base, path, headers, rid, attempt, stream, heavy, abandon, 210 if not heavy else 300, owner)
                 retryable = record["outcome"] in ("http_error", "error_frame", "truncated", "transport_error") and (record["status"] in (None, 200, 409, 429, 500, 502, 503, 504) or record["outcome"] == "error_frame")
                 if record["outcome"] == "ok" or abandon or not retryable:
                     break
                 await asyncio.sleep(rng.uniform(0.2, 1.5))
             await asyncio.sleep(rng.choice([0.05, 0.1, 0.3, 1.0, 3.0, 12.0, 25.0, 50.0]) if rng.random() < 0.6 else rng.uniform(0, 0.5))
         if lease_id is not None:
+            renewer.cancel()
             with_retry = 0
             while with_retry < 5:
                 try:
@@ -327,6 +337,8 @@ def summarize(ledger):
 async def main_async(args):
     overrides = dict(SHORT_OVERRIDES) if args.profile == "short" else {}
     overrides["conversation_seats"] = args.seats
+    if args.max_leases:
+        overrides["max_agent_leases"] = args.max_leases
     stack = Stack(args.workdir, args.broker_port, args.engine_port, overrides, args.seats)
     stack.start()
     rng = random.Random(args.seed)
@@ -377,19 +389,133 @@ async def main_async(args):
     return 1 if report["failures"] else 0
 
 
+async def long_wait_async(args):
+    overrides = {"conversation_seats": args.seats}
+    stack = Stack(args.workdir, args.broker_port, args.engine_port, overrides, args.seats)
+    stack.start()
+    ledger = Ledger()
+    report = {"profile": "long_wait", "hold_minutes": args.hold_minutes}
+    failures = []
+    try:
+        limits = httpx.Limits(max_connections=100)
+        async with httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10), limits=limits, trust_env=False) as http:
+            start = time.monotonic()
+            hold_until = start + args.hold_minutes * 60
+            holders_done = []
+
+            async def holder(i):
+                n = 0
+                while time.monotonic() < hold_until:
+                    record = await one_attempt(http, ledger, stack.base, "/v1/chat/completions", {"x-session-id": f"holder{i}"}, f"h{i}n{n}", 0, True, (12, 20.0), None, 3600, False)
+                    n += 1
+                    if record["outcome"] != "ok":
+                        failures.append({"kind": "holder_failed", "tag": record["tag"], "outcome": record["outcome"], "status": record["status"], "after": round(time.monotonic() - start, 1)})
+                        return
+                holders_done.append(i)
+
+            waiters = {}
+
+            async def waiter(name, stream, owner, delay):
+                await asyncio.sleep(delay)
+                headers = {"x-session-id": name}
+                if owner:
+                    headers["x-broker-seat"] = "owner"
+                record = await one_attempt(http, ledger, stack.base, "/v1/chat/completions", headers, name, 0, stream, None, None, 7200, owner)
+                record["finished_at"] = round(time.monotonic() - start, 1)
+                waiters[name] = record
+
+            tasks = [asyncio.ensure_future(holder(i)) for i in range(args.seats)]
+            await asyncio.sleep(5)
+            tasks += [asyncio.ensure_future(waiter("w_stream", True, False, 0)), asyncio.ensure_future(waiter("w_plain", False, False, 1)), asyncio.ensure_future(waiter("w_owner", True, True, 2)), asyncio.ensure_future(waiter("w_late", True, False, 3))]
+            mid = await asyncio.gather(*tasks, return_exceptions=True)
+            for item in mid:
+                if isinstance(item, BaseException):
+                    failures.append({"kind": "task_exception", "detail": repr(item)})
+            state = (await http.get(stack.base + "/_test/state")).json()
+            engine = (await http.get(stack.engine + "/_test/report")).json()
+        report["waiters"] = {name: {"outcome": r["outcome"], "status": r["status"], "waited_s": round(r["t1"] - r["t0"], 1), "finished_at_s": r["finished_at"]} for name, r in waiters.items()}
+        report["takes"] = [t for t in state["log"]["takes"] if t["key"].startswith("session:w_")]
+        for name, record in waiters.items():
+            if record["outcome"] != "ok":
+                failures.append({"kind": "waiter_not_served", "name": name, "outcome": record["outcome"], "status": record["status"], "code": record["code"]})
+            elif record["t1"] - record["t0"] < args.hold_minutes * 60 - 10:
+                failures.append({"kind": "waiter_served_early", "name": name, "waited": round(record["t1"] - record["t0"], 1)})
+        if len(waiters) != 4:
+            failures.append({"kind": "waiters_missing", "have": sorted(waiters)})
+        first = report["takes"][0]["key"] if report["takes"] else None
+        if first != "session:w_owner":
+            failures.append({"kind": "owner_not_first", "first": first, "takes": report["takes"]})
+        later = [t["key"] for t in report["takes"][1:]]
+        if later != ["session:w_stream", "session:w_plain", "session:w_late"]:
+            failures.append({"kind": "fifo_broken", "order": later})
+        for item in state["log"]["violations"]:
+            failures.append({"kind": "broker_invariant", **item})
+        if state["queue"] or state["waiters"] or state["reservations"] or state["calls"] or state["owner_waiting"]:
+            failures.append({"kind": "leak", "queue": state["queue"], "waiters": state["waiters"], "reservations": state["reservations"], "calls": state["calls"], "owner_waiting": state["owner_waiting"]})
+        if len(state["seats"]) > args.seats:
+            failures.append({"kind": "seats_over_cap", "seats": len(state["seats"])})
+        completed = engine["completed"]
+        for attempt in ledger.attempts:
+            if attempt["outcome"] == "ok" and completed.get(attempt["tag"], 0) != 1:
+                failures.append({"kind": "ok_but_engine_completed", "tag": attempt["tag"], "engine": completed.get(attempt["tag"], 0)})
+        for tag, count in completed.items():
+            if count > 1:
+                failures.append({"kind": "answered_twice", "tag": tag})
+        report["attempts"] = len(ledger.attempts)
+        report["failures"] = failures
+    finally:
+        stack.stop()
+    Path(args.workdir, "report.json").write_text(json.dumps(report, indent=1, default=str))
+    print(json.dumps({k: v for k, v in report.items() if k != "failures"}, indent=1, default=str))
+    print("FAILURES:", "none" if not failures else "")
+    for item in failures[:15]:
+        print("  ", json.dumps(item, default=str)[:400])
+    return 1 if failures else 0
+
+
+async def flight_async(args):
+    overrides = dict(SHORT_OVERRIDES)
+    overrides["conversation_seats"] = args.seats
+    stack = Stack(args.workdir, args.broker_port, args.engine_port, overrides, args.seats)
+    stack.start()
+    ledger = Ledger()
+    failures = []
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10), trust_env=False) as http:
+            async def holder(i):
+                await one_attempt(http, ledger, stack.base, "/v1/chat/completions", {"x-session-id": f"holder{i}"}, f"h{i}", 0, True, (20, 2.0), None, 600, False)
+
+            async def waiter(stream):
+                await asyncio.sleep(3)
+                return await one_attempt(http, ledger, stack.base, "/v1/chat/completions", {"x-session-id": f"waiter{int(stream)}"}, f"w{int(stream)}", 0, stream, (40, 1.5), None, 900, False)
+
+            results = await asyncio.gather(*[holder(i) for i in range(args.seats)], waiter(True), waiter(False))
+            for record in results[args.seats:]:
+                if record["outcome"] != "ok":
+                    failures.append({"kind": "long_request_after_wait_cut", "tag": record["tag"], "outcome": record["outcome"], "status": record["status"], "lived": round(record["t1"] - record["t0"], 1)})
+    finally:
+        stack.stop()
+    print("FAILURES:", "none" if not failures else "")
+    for item in failures:
+        print("  ", json.dumps(item))
+    return 1 if failures else 0
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--profile", choices=("short",), default="short")
+    parser.add_argument("--profile", choices=("short", "long_wait", "flight"), default="short")
+    parser.add_argument("--hold-minutes", type=float, default=31.0)
     parser.add_argument("--minutes", type=float, default=2.0)
     parser.add_argument("--clients", type=int, default=16)
     parser.add_argument("--seats", type=int, default=5)
+    parser.add_argument("--max-leases", type=int, default=0)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--p-busy", type=float, default=0.1)
     parser.add_argument("--workdir", default=str(Path(os.environ.get("TMPDIR", "/tmp")) / "broker_stress"))
     parser.add_argument("--broker-port", type=int, default=18596)
     parser.add_argument("--engine-port", type=int, default=18590)
     args = parser.parse_args()
-    sys.exit(asyncio.run(main_async(args)))
+    sys.exit(asyncio.run(long_wait_async(args) if args.profile == "long_wait" else flight_async(args) if args.profile == "flight" else main_async(args)))
 
 
 if __name__ == "__main__":

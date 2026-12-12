@@ -1638,6 +1638,8 @@ class Broker:
         async with self.lock:
             self._expire_photo_reservation()
             self._expire_runtime_maintenance()
+            for lease_key in {call["lease_id"] for call in self.calls.values()}:
+                self.keep_lease_alive(lease_key)
             rows = self.db.execute("SELECT * FROM leases WHERE state IN ('starting','active','expiring') AND expires<=? ORDER BY created", (time.time(),)).fetchall()
             targets = [dict(row) for row in rows]
             ids = {row["id"] for row in targets}

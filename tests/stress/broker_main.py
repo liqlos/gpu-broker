@@ -46,6 +46,7 @@ def main():
     models[name]["host_port"] = args.engine_port
     models[name].pop("stats_url", None)
     broker.config.update(json.loads(args.overrides))
+    broker.max_agent_leases = int(broker.config.get("max_agent_leases", broker.max_agent_leases))
     broker.config["gpu_queue"] = dict(broker.config.get("gpu_queue") or {})
 
     log = {"violations": [], "acquired": {}, "dropped": {}, "notified": {}, "takes": [], "max_seats": 0, "max_queue": 0, "max_inflight": 0, "samples": 0}
