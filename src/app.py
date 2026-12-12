@@ -2645,6 +2645,26 @@ class Broker:
             with contextlib.suppress(BaseException):
                 await monitor_task
 
+    @staticmethod
+    async def release_upstream(upstream):
+        await upstream.aclose()
+        node = upstream
+        for name in ("stream", "_stream", "_httpcore_stream", "_stream", "_connection"):
+            node = getattr(node, name, None)
+            if node is None:
+                return
+        if getattr(getattr(node, "_state", None), "name", "") == "ACTIVE":
+            await node._response_closed()
+
+    @classmethod
+    async def close_upstream(cls, upstream):
+        closing = asyncio.ensure_future(cls.release_upstream(upstream))
+        try:
+            await asyncio.shield(closing)
+        except BaseException:
+            closing.add_done_callback(lambda task: task.cancelled() or task.exception())
+            raise
+
     async def send_until_client_disconnect_or_headers(self, lease_id, call_id, request, client_request):
         send_task = asyncio.create_task(self.client.send(client_request, stream=True))
         disconnect_task = None
@@ -3008,7 +3028,7 @@ class Broker:
                         raise
                 finally:
                     try:
-                        await upstream.aclose()
+                        await self.close_upstream(upstream)
                     finally:
                         state = getattr(request, "state", None) if request is not None else None
                         disconnect_event = getattr(state, "codex_client_disconnect_event", None) if state is not None else None
@@ -3027,7 +3047,7 @@ class Broker:
         except BaseException:
             if upstream is not None:
                 with contextlib.suppress(Exception):
-                    await upstream.aclose()
+                    await self.close_upstream(upstream)
             await self.close_client_disconnect_monitor(request)
             self.calls.pop(task, None)
             self.release_inference_reservation(reservation_id)
