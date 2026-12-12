@@ -1196,6 +1196,11 @@ class Broker:
         manager = globals().get("batch_manager")
         batches = list(getattr(manager, "tasks", {})) if manager is not None else []
         calls = list(self.calls.values())
+        seats = []
+        if include_waiting:
+            idle = float(self.config.get("conversation_idle_seconds", 900))
+            moment = time.monotonic()
+            seats = [key for key, seat in self.seats.items() if seat["inflight"] > 0 or moment - seat["last"] < idle]
         if gpus is not None and not set(self.gpu_indices) <= set(gpus):
             affected = {name for name in self.configured_models() if set(self.model_gpus(name)) & set(gpus)}
             default = next(iter(self.configured_models()), None)
@@ -1212,11 +1217,12 @@ class Broker:
             calls = [call for call in calls if lease_model(call.get("lease_id")) in affected]
             models_of = getattr(manager, "batch_models", None)
             batches = [batch_id for batch_id in batches if not callable(models_of) or set(models_of(batch_id)) & affected]
-            if jobs or leases or calls or batches:
-                return {"active_jobs": [row["id"] for row in jobs], "active_leases": [lease["id"] for lease in leases], "active_requests": len(calls), "active_batches": batches, "gpus": list(gpus), "affected_models": sorted(affected)}
+            seats = [key for key in seats if self.seats[key]["model"] in affected]
+            if jobs or leases or calls or batches or seats:
+                return {"active_jobs": [row["id"] for row in jobs], "active_leases": [lease["id"] for lease in leases], "active_requests": len(calls), "active_batches": batches, "gpus": list(gpus), "affected_models": sorted(affected), **({"active_seats": seats} if seats else {})}
             return None
-        if jobs or leases or calls or batches:
-            return {"active_jobs": [row["id"] for row in jobs], "active_leases": [lease["id"] for lease in leases], "active_requests": len(calls), "active_batches": batches}
+        if jobs or leases or calls or batches or seats:
+            return {"active_jobs": [row["id"] for row in jobs], "active_leases": [lease["id"] for lease in leases], "active_requests": len(calls), "active_batches": batches, **({"active_seats": seats} if seats else {})}
         return None
 
     @staticmethod
@@ -2221,7 +2227,8 @@ class Broker:
             min_output = min(output_tokens, min_clip)
             if choices == 1 and prompt_tokens + output_tokens > overflow_limit and overflow_limit - prompt_tokens >= min_output:
                 output_tokens = overflow_limit - prompt_tokens
-            request_total = prompt_tokens + output_tokens * choices
+            admission_output = min(output_tokens, max(1, int(self.config.get("admission_output_tokens", 8192))))
+            request_total = prompt_tokens + admission_output * choices
             limiting_factor = None
             seat = seat_key or lease_id
             ticket = (counted if counted is not None else {}).setdefault("seat_ticket", f"seat:{seat}")

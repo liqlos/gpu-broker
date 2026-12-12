@@ -251,7 +251,7 @@ class DirectRuntimeTests(unittest.IsolatedAsyncioTestCase):
         broker.kv_capacity_tokens = AsyncMock(return_value=100000)
         body = {"messages": [{"role": "user", "content": "long history"}], "max_tokens": 32768, "thinking_token_budget": 12288}
         reservation_id, input_tokens, output_tokens, reserved_tokens = await broker.reserve_inference("lease-1", body, "chat/completions", auto_output=True)
-        self.assertEqual((input_tokens, output_tokens, reserved_tokens), (34901, 30635, 65536))
+        self.assertEqual((input_tokens, output_tokens, reserved_tokens), (34901, 30635, 43093))
         self.assertEqual(body["max_tokens"], 30635)
         broker.release_inference_reservation(reservation_id)
 

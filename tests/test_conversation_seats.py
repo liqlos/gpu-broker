@@ -336,3 +336,84 @@ class SeatTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AdmissionReserveTests(unittest.IsolatedAsyncioTestCase):
+    def make(self, kv=100000, window=100000):
+        broker = SeatTests.make(None)
+        broker.model = AsyncMock(return_value={"id": "qwen3.8-27b", "name": "qwen3.8-27b", "replicas": 1, "ready_replicas": 1, "backend_parameters": [f"--max-model-len={window}", "--max-num-seqs=8"]})
+        broker.kv_capacity_tokens = AsyncMock(return_value=kv)
+        broker.db.execute("UPDATE leases SET context_length=?", (window,))
+        return broker
+
+    async def reserve(self, broker, max_tokens, lease="lease-0"):
+        body = {"messages": [{"role": "user", "content": "x"}], "max_tokens": max_tokens}
+        return body, await broker.reserve_inference(lease, body, "chat/completions")
+
+    async def test_a_large_request_reserves_the_admission_figure(self):
+        broker = self.make()
+        body, (call_id, prompt, output, total) = await self.reserve(broker, 32768)
+        self.assertEqual(total, prompt + 8192)
+        self.assertEqual(broker.inference_reservations[call_id]["reserved_tokens"], prompt + 8192)
+        self.assertEqual(output, 32768)
+        self.assertEqual(body["max_tokens"], 32768)
+
+    async def test_the_admission_figure_is_configurable_and_never_raises_a_small_request(self):
+        broker = self.make()
+        broker.config["admission_output_tokens"] = 1000
+        self.assertEqual((await self.reserve(broker, 32768))[1][3], 10 + 1000)
+        self.assertEqual((await self.reserve(broker, 50, "lease-1"))[1][3], 10 + 50)
+
+    async def test_kv_pool_admission_uses_the_smaller_reserve(self):
+        broker = self.make(kv=2 * (10 + 8192))
+        await self.reserve(broker, 32768)
+        await self.reserve(broker, 32768, "lease-1")
+        broker = self.make(kv=2 * (10 + 8192) - 1)
+        await self.reserve(broker, 32768)
+        with self.assertRaises(HTTPException) as caught:
+            await self.reserve(broker, 32768, "lease-1")
+        self.assertEqual(caught.exception.detail["limiting_factor"], "measured_kv_capacity")
+
+    async def test_the_window_clamp_and_context_check_are_unchanged(self):
+        broker = self.make(kv=100000, window=20000)
+        body, (_, prompt, output, total) = await self.reserve(broker, 32768)
+        self.assertEqual(output, 20000 - prompt)
+        self.assertEqual(total, prompt + 8192)
+        broker = self.make(kv=100000, window=12)
+        with self.assertRaises(HTTPException) as caught:
+            await self.reserve(broker, 32768)
+        self.assertEqual(caught.exception.detail["code"], "context_length_exceeded")
+
+
+class SeatBusyTests(unittest.IsolatedAsyncioTestCase):
+    def make(self):
+        broker = SeatTests.make(None)
+        broker.model_gpus = lambda name: [0, 1]
+        broker.configured_models = lambda: ["qwen3.8-27b"]
+        broker._expire_photo_reservation = lambda: None
+        broker.active_leases = lambda: []
+        return broker
+
+    async def test_a_recent_seat_without_a_request_counts_as_busy(self):
+        broker = self.make()
+        call_id = (await broker.reserve_inference("lease-0", dict(BODY), "chat/completions"))[0]
+        broker.release_inference_reservation(call_id)
+        self.assertEqual(broker.calls, {})
+        self.assertEqual(broker._photo_reservation_busy()["active_seats"], ["lease-0"])
+        self.assertEqual(broker._photo_reservation_busy([0, 1])["active_seats"], ["lease-0"])
+
+    async def test_the_seat_stops_counting_after_the_conversation_idle_time(self):
+        broker = self.make()
+        call_id = (await broker.reserve_inference("lease-0", dict(BODY), "chat/completions"))[0]
+        broker.release_inference_reservation(call_id)
+        broker.seats["lease-0"]["last"] -= IDLE - 5
+        self.assertIsNotNone(broker._photo_reservation_busy())
+        broker.seats["lease-0"]["last"] -= 10
+        self.assertIsNone(broker._photo_reservation_busy())
+
+    async def test_now_class_checks_ignore_seats(self):
+        broker = self.make()
+        call_id = (await broker.reserve_inference("lease-0", dict(BODY), "chat/completions"))[0]
+        broker.release_inference_reservation(call_id)
+        self.assertIsNone(broker._photo_reservation_busy(include_waiting=False))
+        self.assertIsNone(broker._photo_reservation_busy([0, 1], include_waiting=False))

@@ -20,6 +20,7 @@ agent_max_runtime_seconds = 21600
 agent_max_queue_wait_seconds = 21600
 agent_queue_retry_seconds = 5
 default_inference_output_tokens = 32768
+admission_output_tokens = 8192
 default_reasoning_level = "medium"
 container_stop_timeout_seconds = 60
 gpu_release_timeout_seconds = 45
