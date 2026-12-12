@@ -144,8 +144,8 @@ def backend_out_of_memory(response):
 def tokenizer_unavailable(exc):
     response = getattr(exc, "response", None)
     if backend_out_of_memory(response):
-        return HTTPException(503, {"reason": "backend_out_of_memory", "message": response.text[:300], "requested": {}, "available": {}, "limiting_factor": "backend_vram", "retryable": True, "alternatives": [{"action": "retry"}]})
-    return HTTPException(503, {"reason": "tokenizer_unavailable", "requested": {}, "available": {}, "limiting_factor": "backend_tokenizer", "retryable": True, "alternatives": [{"action": "retry"}]})
+        return HTTPException(503, {"reason": "backend_out_of_memory", "message": response.text[:300], "requested": {}, "available": {}, "limiting_factor": "backend_vram", "retryable": True, "alternatives": [{"action": "retry"}]}, headers={"Retry-After": "5"})
+    return HTTPException(503, {"reason": "tokenizer_unavailable", "requested": {}, "available": {}, "limiting_factor": "backend_tokenizer", "retryable": True, "alternatives": [{"action": "retry"}]}, headers={"Retry-After": "5"})
 
 
 def reserve_fraction(broker, spec):

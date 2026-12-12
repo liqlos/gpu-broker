@@ -2953,7 +2953,10 @@ class Broker:
                 client_request.headers["X-QE-Session"] = seat_key or lease_id
             if ctx is not None:
                 ctx["sent"] = time.monotonic()
-            upstream = await self.send_until_client_disconnect_or_headers(lease_id, call_id, request, client_request)
+            try:
+                upstream = await self.send_until_client_disconnect_or_headers(lease_id, call_id, request, client_request)
+            except httpx.TransportError as exc:
+                raise HTTPException(503, {"reason": "backend_unavailable", "requested": {"operation": "inference"}, "available": {}, "limiting_factor": "backend_connection", "retryable": True, "alternatives": [{"action": "retry"}]}, headers={"Retry-After": "5"}) from exc
             if ctx is not None:
                 ctx["status"] = upstream.status_code
             if upstream.status_code >= 400:
