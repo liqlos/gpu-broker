@@ -454,6 +454,56 @@ class AgentUnitTests(IsolatedAsyncioTestCase):
             self.assertTrue((root / "reports" / "job-1.json").exists())
             broker.release.assert_awaited_once()
 
+    async def finish_adopted_agent(self, inflight=0, shared=None, seat_key="lease-1"):
+        import json
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        broker = self.make_broker()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            repo.mkdir()
+            run = lambda *args: subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+            run("init", "-q")
+            run("config", "user.email", "a@b")
+            run("config", "user.name", "a")
+            (repo / "a.txt").write_text("one\n")
+            run("add", "-A")
+            run("commit", "-qm", "base")
+            run("worktree", "add", "-q", "-b", "codex-agent-job-1", str(root / "wt"))
+            spec = self.insert_adoptable(broker, root)
+            spec["shared_lease_id"] = shared
+            broker.config["agent_unit_root"] = str(root / "units")
+            broker.config["agent_report_root"] = str(root / "reports")
+            unit_dir = root / "units" / "job-1"
+            unit_dir.mkdir(parents=True)
+            (unit_dir / "out").write_text(json.dumps({"type": "text", "part": {"text": "all done"}}) + "\n" + json.dumps({"type": "step_finish", "part": {"reason": "stop"}}) + "\n")
+            (unit_dir / "err").write_text("")
+            (unit_dir / "exit").write_text("0\n")
+            broker.renew = AsyncMock()
+            broker.release = AsyncMock()
+            broker.notify_session_end = MagicMock()
+            broker.seats[seat_key] = {"inflight": inflight, "last": 0, "since": 0, "model": "qwen3.8-27b", "lease_id": "lease-1"}
+            await broker.run_agent("job-1", "", str(repo), "qwen3.8-27b", 2048, [], None, "medium", adopt={**spec, "repo_root": str(repo)})
+            self.assertEqual(broker.agent_job("job-1")["state"], "completed")
+        return broker
+
+    async def test_finished_agent_drops_its_seat_and_tells_the_engine(self):
+        broker = await self.finish_adopted_agent()
+        self.assertNotIn("lease-1", broker.seats)
+        broker.notify_session_end.assert_called_once_with("qwen3.8-27b", "lease-1")
+
+    async def test_finished_agent_with_a_request_in_flight_keeps_its_seat(self):
+        broker = await self.finish_adopted_agent(inflight=1)
+        self.assertIn("lease-1", broker.seats)
+        broker.notify_session_end.assert_not_called()
+
+    async def test_finished_agent_in_a_shared_lane_keeps_the_lane_seat(self):
+        broker = await self.finish_adopted_agent(shared="group-1")
+        self.assertIn("lease-1", broker.seats)
+        broker.notify_session_end.assert_not_called()
+
     async def test_shutdown_leaves_a_running_unit_alone(self):
         import agent_units
         broker = self.make_broker()

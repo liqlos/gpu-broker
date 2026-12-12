@@ -2161,6 +2161,11 @@ class Broker:
             self.notify_session_end(seat["model"], key)
             self.revise_budget()
 
+    def seat_drop_idle(self, key):
+        seat = self.seats.get(key)
+        if seat is not None and seat["inflight"] == 0 and not any(call["lease_id"] == key for call in self.calls.values()):
+            self.seat_drop(key)
+
     def notify_session_end(self, model_name, key):
         async def send():
             with contextlib.suppress(Exception):
@@ -3503,6 +3508,8 @@ class Broker:
                 output_path = [out_text]
                 error_tail[0] = (out_text + err_text)[-4000:]
                 detached = False
+                if not shared_lease_id:
+                    self.seat_drop_idle(lease_id)
             else:
                 process = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, cwd=str(worktree_path), env=agent_env, start_new_session=True)
                 self.agent_processes[agent_id] = process
@@ -3521,6 +3528,8 @@ class Broker:
                     await self.renew(lease_id, lease_ttl)
                 return_code = await waiter
                 await asyncio.gather(*capture_tasks)
+                if not shared_lease_id:
+                    self.seat_drop_idle(lease_id)
             result, event_error = parse_events("".join(output_path))
             row = self.lease(lease_id)
             test_error = None
@@ -3586,6 +3595,7 @@ class Broker:
                     getattr(self, "agent_temperatures", {}).pop(lease_id, None)
                     getattr(self, "agent_output_limits", {}).pop(lease_id, None)
                 if lease_id and not shared_lease_id:
+                    self.seat_drop_idle(lease_id)
                     with contextlib.suppress(Exception):
                         row = self.lease(lease_id)
                         if row["state"] in ("active", "starting"):
