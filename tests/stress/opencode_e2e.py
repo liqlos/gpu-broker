@@ -20,7 +20,7 @@ from opencode_agent import agent_config  # noqa: E402
 from reasoning import default_output_tokens  # noqa: E402
 
 MODEL = "qwen4-35b-a3b-qengine"
-os.environ.setdefault("FAKE_ENGINE_POOL", "996147")
+os.environ.setdefault("FAKE_ENGINE_POOL", "1048576")
 WINDOW = 199229
 TASK = "You are a local coding subagent in an isolated Git worktree. Complete only the assigned task. Task: in notes.txt replace the word alpha by beta, run the check script ./check.sh, and report."
 

@@ -417,3 +417,58 @@ class SeatBusyTests(unittest.IsolatedAsyncioTestCase):
         broker.release_inference_reservation(call_id)
         self.assertIsNone(broker._photo_reservation_busy(include_waiting=False))
         self.assertIsNone(broker._photo_reservation_busy([0, 1], include_waiting=False))
+
+
+class AgentWindowTests(unittest.IsolatedAsyncioTestCase):
+    POOL = 1048576
+    HANDOUT = int(POOL * 0.95)
+    WINDOW = HANDOUT // 5
+
+    def make(self):
+        broker = SeatTests.make(None)
+        broker.config.pop("agent_default_context_tokens")
+        broker.config["container_runtime"] = {"models": {"qwen3.8-27b": {"backend": "vllm", "max_concurrency": 5, "max_context_tokens": self.HANDOUT}}}
+        broker.model = AsyncMock(return_value={"id": "qwen3.8-27b", "name": "qwen3.8-27b", "replicas": 1, "ready_replicas": 1, "backend_parameters": [f"--max-model-len={self.HANDOUT}", "--max-num-seqs=5"]})
+        broker.kv_capacity_tokens = AsyncMock(return_value=self.HANDOUT)
+        broker.kv_capacity_by_model = {"qwen3.8-27b": self.HANDOUT}
+        broker.db.execute("UPDATE leases SET context_length=?, context_mode='remaining'", (self.HANDOUT,))
+        return broker
+
+    async def prompt_of(self, broker, prompt_tokens):
+        broker.client = TokenClient(10)
+        call_id, probe, _, _ = await broker.reserve_inference("lease-0", {"messages": [{"role": "user", "content": "x"}], "max_tokens": 1}, "chat/completions")
+        broker.release_inference_reservation(call_id)
+        broker.client = TokenClient(prompt_tokens - (probe - 10))
+        return {"messages": [{"role": "user", "content": "x"}], "max_tokens": 4096}
+
+    async def test_the_default_window_is_one_seat_share_of_the_handout(self):
+        broker = self.make()
+        self.assertEqual(broker.default_agent_context("qwen3.8-27b"), self.WINDOW)
+        self.assertEqual(self.WINDOW, 199229)
+
+    async def test_a_prompt_that_fills_the_window_minus_the_reply_is_accepted(self):
+        broker = self.make()
+        body = await self.prompt_of(broker, self.WINDOW - 4096)
+        _, prompt, output, _ = await broker.reserve_inference("lease-1", body, "chat/completions")
+        self.assertEqual((prompt, output), (self.WINDOW - 4096, 4096))
+
+    async def test_one_more_prompt_token_is_refused_with_context_length_exceeded(self):
+        broker = self.make()
+        body = await self.prompt_of(broker, self.WINDOW - 4095)
+        with self.assertRaises(HTTPException) as caught:
+            await broker.reserve_inference("lease-1", body, "chat/completions")
+        self.assertEqual(caught.exception.status_code, 400)
+        self.assertEqual(caught.exception.detail["code"], "context_length_exceeded")
+        self.assertEqual(caught.exception.detail["available"]["context_tokens"], self.WINDOW)
+
+    async def test_the_opencode_config_and_the_enforced_limit_agree(self):
+        from opencode_agent import agent_config
+        broker = self.make()
+        told = broker.default_agent_context("qwen3.8-27b", self.HANDOUT)
+        config = agent_config("http://x/v1", "local", told, 16384, False)
+        advertised = config["provider"]["local-broker"]["models"]["local"]["limit"]["context"]
+        body = await self.prompt_of(broker, advertised - 4096)
+        await broker.reserve_inference("lease-1", body, "chat/completions")
+        body = await self.prompt_of(broker, advertised - 4095)
+        with self.assertRaises(HTTPException):
+            await broker.reserve_inference("lease-2", body, "chat/completions")
