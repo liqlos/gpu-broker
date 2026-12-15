@@ -342,6 +342,13 @@ def run_one(suite, run, call, model, log=print, poll=20):
     if report.get("history_reads"):
         flags.append({"kind": "history-read", "commands": report["history_reads"][:5]})
     worktree = job.get("worktree_path")
+    branch = job.get("branch") or report.get("branch")
+    if not (worktree and os.path.isdir(worktree)) and branch and git(suite["repo"], "rev-parse", "--verify", "--quiet", branch).returncode == 0:
+        worktree = os.path.join(suite["dir"], "work", f"result-{agent_id}")
+        shutil.rmtree(worktree, ignore_errors=True)
+        git(suite["repo"], "worktree", "prune")
+        git(suite["repo"], "worktree", "add", "--detach", worktree, branch, timeout=300)
+        git(worktree, "reset", "--soft", task["base"])
     score = None
     patch_path = None
     if worktree and os.path.isdir(worktree):
@@ -353,7 +360,7 @@ def run_one(suite, run, call, model, log=print, poll=20):
             handle.write(diff.stdout)
         if job["state"] == "succeeded" and task["score"]:
             score = score_worktree(suite, task, worktree)
-    cleanup(suite["repo"], worktree, job.get("branch"))
+    cleanup(suite["repo"], worktree, branch)
     row = {
         "time": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
         "model": model,
