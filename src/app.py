@@ -3393,6 +3393,36 @@ class Broker:
     def agent_executable(self, runner):
         return runners.executable(self.config, self.broker_root(), runner)
 
+    async def wait_agent_seat(self, agent_id, lease_id, model_name, lease_ttl):
+        ticket = f"seat:{lease_id}"
+        renew_interval = float(self.config.get("agent_renew_interval_seconds", 120))
+        poll = float(self.config.get("agent_seat_poll_seconds", 1))
+        last_renew = time.monotonic()
+        cap = None
+        cap_checked = 0.0
+        shown = None
+        while True:
+            if cap is None or time.monotonic() - cap_checked >= 30:
+                cap = self.seat_cap(self.backend_limits(await self.model(model_name)))
+                cap_checked = time.monotonic()
+            async with self.lock:
+                now = time.monotonic()
+                if not self.seat_blocked(lease_id, ticket, cap, now):
+                    self.seat_take(lease_id, ticket, model_name, lease_id, now)
+                    self.seat_finished(lease_id)
+                    break
+                ahead = list(self.seat_queue).index(ticket) if ticket in self.seat_queue else 0
+            progress = f"waiting for an LLM seat ({ahead} ahead, {len(self.seats)} of {cap} in use)"
+            if progress != shown:
+                self.update_agent_job(agent_id, state="queued", progress=progress)
+                shown = progress
+            if time.monotonic() - last_renew >= renew_interval:
+                await self.renew(lease_id, lease_ttl)
+                last_renew = time.monotonic()
+            await asyncio.sleep(poll)
+        if shown is not None:
+            self.update_agent_job(agent_id, state="starting", progress="LLM seat granted, starting the agent")
+
     def pi_agent_dir(self, agent_id):
         return Path(self.config.get("pi_agent_root") or ROOT / "var" / "agents" / "pi") / agent_id
 
@@ -3559,7 +3589,7 @@ class Broker:
                     vision = self.model_has_vision(model_name)
                     agent_dir = pi_agent.write_agent_dir(self.pi_agent_dir(agent_id), granted_servers, base_url, model_name, context_length, output_limit, display_name=self.model_label(model_name, True), vision=vision, timeout_seconds=int(self.config.get("agent_mcp_timeout_seconds", 1800)), reasoning_level=reasoning_level)
                     worker_prompt = opencode_worker_prompt(vision)
-                    args = pi_agent.agent_args(executable, agent_dir, model_name, worker_prompt, instructions, ask_mode, pi_agent.context_files(worktree_path), [worktree_path / value for value in selected_files])
+                    args = pi_agent.agent_args(executable, agent_dir, model_name, worker_prompt, instructions, ask_mode, pi_agent.context_files(worktree_path), [worktree_path / value for value in selected_files], pi_agent.excluded_tools(granted_servers))
                     agent_env["PI_OFFLINE"] = "1"
                     agent_env.pop("PI_CODING_AGENT_DIR", None)
                 else:
@@ -3571,6 +3601,9 @@ class Broker:
                     agent_env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
                     agent_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(agent_config(base_url, model_name, context_length, output_limit, ask_mode, (), servers=granted_servers, display_name=self.model_label(model_name, True), vision=self.model_has_vision(model_name), read_dirs=self.config.get("agent_external_read_dirs", ())))
                 spec = {"lease_id": lease_id, "label": label, "worktree_path": str(worktree_path), "branch": branch, "model_name": model_name, "context_length": context_length, "reasoning_level": reasoning_level, "temperature": temperature, "output_limit": output_limit, "shared_lease_id": shared_lease_id, "test_command": test_command, "repo_root": repo_root, "runner": runner, "started_at": time.time()}
+                if not shared_lease_id:
+                    await self.wait_agent_seat(agent_id, lease_id, model_name, lease_ttl)
+                    spec["started_at"] = time.time()
             else:
                 spec = adopt
                 lease_id = spec["lease_id"]

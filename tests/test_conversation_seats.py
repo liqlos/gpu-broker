@@ -75,6 +75,31 @@ class SeatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.detail["limiting_factor"], "conversation_seats")
         self.assertTrue(caught.exception.detail["retryable"])
 
+    async def test_an_agent_starts_only_once_it_holds_a_seat(self):
+        broker = self.make(seats=2)
+        broker.config["agent_seat_poll_seconds"] = 0.01
+        broker.update_agent_job = MagicMock()
+        broker.renew = AsyncMock()
+        await self.fill(broker, 2)
+        waiter = asyncio.create_task(broker.wait_agent_seat("agent-5", "lease-5", "qwen3.8-27b", 300))
+        await asyncio.sleep(0.1)
+        self.assertFalse(waiter.done())
+        self.assertEqual(broker.seat_state("lease-5"), "queued")
+        self.assertEqual(broker.update_agent_job.call_args_list[0].kwargs, {"state": "queued", "progress": "waiting for an LLM seat (0 ahead, 2 of 2 in use)"})
+        broker.seat_drop("lease-0")
+        await asyncio.wait_for(waiter, 2)
+        self.assertEqual(broker.seat_state("lease-5"), "active")
+        self.assertEqual(broker.seats["lease-5"]["inflight"], 0)
+        self.assertEqual(broker.update_agent_job.call_args_list[-1].kwargs["state"], "starting")
+        await self.pause(broker, "lease-5", counted={})
+
+    async def test_an_agent_with_a_free_seat_starts_at_once(self):
+        broker = self.make(seats=2)
+        broker.update_agent_job = MagicMock()
+        await broker.wait_agent_seat("agent-0", "lease-0", "qwen3.8-27b", 300)
+        self.assertEqual(broker.seat_state("lease-0"), "active")
+        broker.update_agent_job.assert_not_called()
+
     async def test_sixth_conversation_waits_while_five_are_paused(self):
         broker = self.make()
         await self.fill(broker)

@@ -184,3 +184,12 @@ class PiEventTests(TestCase):
         facts = run_facts(events(assistant("a", "toolUse", {"input": 100, "output": 50, "reasoning": 20, "cacheRead": 1000}), {"type": "tool_execution_start", "toolName": "bash", "args": {"command": "git log -5"}}, assistant("b", usage={"input": 10, "output": 5, "cacheRead": 2000})))
         self.assertEqual(facts["usage"], {"steps": 2, "input": 110, "output": 35, "reasoning": 20, "cache_read": 3000, "total": 3165})
         self.assertEqual(facts["history_reads"], ["git log -5"])
+
+
+class PiDenyTests(TestCase):
+    def test_denied_mcp_tools_are_excluded_from_the_run(self):
+        entries = [{"name": "mifblender", "deny": ["run_python"]}, {"name": "searxng", "deny": ["agent_*", "searxng_x"]}, {"name": "my-tool", "deny": []}]
+        self.assertEqual(pi_agent.excluded_tools(entries), ["mcp__mifblender__run_python", "mcp__searxng__agent_*", "mcp__searxng__x"])
+        args = pi_agent.agent_args("/pi", "/d", "local", "w", "Task", False, exclude=pi_agent.excluded_tools(entries))
+        self.assertEqual(args[args.index("--exclude-tools") + 1], "mcp__mifblender__run_python,mcp__searxng__agent_*,mcp__searxng__x")
+        self.assertNotIn("--exclude-tools", pi_agent.agent_args("/pi", "/d", "local", "w", "Task", False))

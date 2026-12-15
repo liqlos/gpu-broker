@@ -110,12 +110,28 @@ def write_agent_dir(root, entries, base_url, model_name, context_length, output_
     return root
 
 
-def agent_args(executable, agent_dir, model_name, prompt, instructions, ask_mode, contexts=(), files=()):
+def tool_prefix(name):
+    return "mcp__" + re.sub(r"[^A-Za-z0-9_]", "_", name) + "__"
+
+
+def excluded_tools(entries=()):
+    found = []
+    for item in entries:
+        prefix = tool_prefix(item["name"])
+        for pattern in item.get("deny") or []:
+            pattern = pattern[len(item["name"]) + 1:] if pattern.startswith(item["name"] + "_") else pattern
+            found.append(prefix + pattern)
+    return found
+
+
+def agent_args(executable, agent_dir, model_name, prompt, instructions, ask_mode, contexts=(), files=(), exclude=()):
     args = [executable, "--agent-dir", str(agent_dir), "--mode", "json", "--no-session", "--no-approve", "--offline", "--no-context-files", "--no-skills", "--no-prompt-templates", "--model", f"{PROVIDER}/{model_name}", "--append-system-prompt", prompt]
     for path in contexts:
         args.extend(["--append-system-prompt", str(path)])
     if ask_mode:
         args.extend(["--tools", ASK_TOOLS])
+    if exclude:
+        args.extend(["--exclude-tools", ",".join(exclude)])
     args.append("--")
     args.extend(f"@{path}" for path in files)
     args.append(instructions)
