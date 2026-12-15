@@ -42,6 +42,17 @@ agent_dirty_worktrees_max_bytes = 8589934592
 [cloud_agents]
 enabled = false
 
+[gpu_queue.profiles.nightly]
+class = "background"
+window = "01:00-08:00"
+signal_before = 300
+preemptible = true
+
+[gpu_queue.profiles.deadline-soft]
+class = "background"
+deadline = "24h"
+escalate_to = "normal"
+
 [gpu_sharing]
 use_measured_peak = true
 

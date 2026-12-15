@@ -1,9 +1,12 @@
 import asyncio
+import copy
+import inspect
 import json
 import os
 import re
 import sqlite3
 import time
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -12,11 +15,12 @@ from fastapi import HTTPException
 import card_share
 
 
-from resources import CLASSES, Policy, holders, llm_gate_reason, plan_preemption, would_yield
+from resources import CLASSES, DEFAULT_WEIGHTS, MAX_RETRIES, Policy, apply_patch, apply_profile, batch_compatible, chunk_for, compose_patch, decay_weight, decayed_point, decayed_seconds, escalation, estimate_sequence, holders, in_window, linger_applies, llm_gate_reason, lost_work, misses_deadline, normalize_window, owner_of, parse_deadline, patch_shape_problems, plan_preemption, policy_tree, queue_order_key, rate_limit_reached, read_topic, recent_stamps, tree_settings, unload_limit_reason, validate_tree, would_yield
 FINAL_STATES = ("succeeded", "failed", "timed_out", "cancelled")
 ACTIVE_STATES = ("starting", "running", "preempting", "cancelling")
 NAME_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 SESSION_PATTERN = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+SIGNALS = {"term": "SIGTERM", "sigterm": "SIGTERM", "usr1": "SIGUSR1", "sigusr1": "SIGUSR1"}
 ENV_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 BLOCKED_ENV = ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "NVIDIA_VISIBLE_DEVICES")
 
@@ -73,8 +77,9 @@ class SystemdRunner:
             "bash -l \"$GPUQ_DIR/command.sh\" &\n"
             "child=$!\n"
             "stopping=0\n"
-            "trap 'stopping=1; kill -TERM -- \"-$child\" 2>/dev/null' TERM INT HUP\n"
-            "while true; do wait \"$child\"; code=$?; kill -0 \"$child\" 2>/dev/null || break; done\n"
+            "trap 'trapped=1; stopping=1; kill -TERM -- \"-$child\" 2>/dev/null' TERM INT HUP\n"
+            "trap 'trapped=1; stopping=1; kill -USR1 -- \"-$child\" 2>/dev/null' USR1\n"
+            "while true; do trapped=0; wait \"$child\"; code=$?; [ \"$trapped\" = 1 ] || break; done\n"
             "if [ \"$stopping\" = 1 ]; then while kill -0 -- \"-$child\" 2>/dev/null; do sleep 0.2; done; fi\n"
             "echo \"$code\" > \"$GPUQ_DIR/exit.tmp\" && mv \"$GPUQ_DIR/exit.tmp\" \"$GPUQ_DIR/exit\"\n"
             "exit \"$code\"\n",
@@ -107,7 +112,7 @@ class SystemdRunner:
         return "unknown"
 
     async def signal(self, unit, signal_name):
-        whom = "main" if signal_name == "SIGTERM" else "all"
+        whom = "main" if signal_name in ("SIGTERM", "SIGUSR1") else "all"
         await run_command(["systemctl", "--user", "kill", f"--kill-whom={whom}", f"--signal={signal_name}", unit], timeout=15, env=self.env)
 
 
@@ -190,9 +195,9 @@ class NvidiaProbe:
 
 
 class GpuQueue:
-    def __init__(self, broker, config, runner=None, probe=None, clock=None, waker=None):
+    def __init__(self, broker, config, runner=None, probe=None, clock=None, waker=None, notifier=None):
         self.broker = broker
-        settings = dict(config.get("gpu_queue") or {})
+        settings = copy.deepcopy(dict(config.get("gpu_queue") or {}))
         self.settings = settings
         self.state_dir = Path(settings.get("state_dir") or Path(__file__).resolve().parent.parent / "var" / "queue")
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -263,6 +268,17 @@ class GpuQueue:
             self.db.execute("ALTER TABLE queue_jobs ADD COLUMN peak_vram_mb INTEGER")
         if "share_profile" not in columns:
             self.db.execute("ALTER TABLE queue_jobs ADD COLUMN share_profile TEXT")
+        if "deadline" not in columns:
+            self.db.execute("ALTER TABLE queue_jobs ADD COLUMN deadline REAL")
+        if "escalate_to" not in columns:
+            self.db.execute("ALTER TABLE queue_jobs ADD COLUMN escalate_to TEXT")
+        if "deadline_from" not in columns:
+            self.db.execute("ALTER TABLE queue_jobs ADD COLUMN deadline_from REAL")
+        if "preemptions" not in columns:
+            self.db.execute("ALTER TABLE queue_jobs ADD COLUMN preemptions INTEGER NOT NULL DEFAULT 0")
+        for name, ddl in (("signal_before_seconds", "INTEGER"), ("signal_name", "TEXT"), ("total_budget_seconds", "INTEGER"), ("used_seconds", "REAL NOT NULL DEFAULT 0"), ("min_chunk_seconds", "INTEGER"), ("attempt_limit_seconds", "INTEGER"), ("run_window", "TEXT"), ("profile", "TEXT"), ("retries", "INTEGER NOT NULL DEFAULT 0"), ("retry_count", "INTEGER NOT NULL DEFAULT 0"), ("not_before", "REAL"), ("warned", "TEXT")):
+            if name not in columns:
+                self.db.execute(f"ALTER TABLE queue_jobs ADD COLUMN {name} {ddl}")
         self.share_rules = card_share.settings(getattr(broker, "config", None) or config)
         self.over_declared = set()
         self.runner = runner or SystemdRunner()
@@ -275,9 +291,20 @@ class GpuQueue:
         self.probe_seconds = float(settings.get("probe_seconds", 5))
         self.foreign_mb = int(settings.get("foreign_memory_mb", 1500))
         self.foreign_total_mb = int(settings.get("foreign_total_memory_mb", 6000))
-        self.llm_idle = {"now": 0, "normal": int(settings.get("normal_llm_idle_seconds", 60)), "background": int(settings.get("background_llm_idle_seconds", 600))}
-        self.demand_quiet = int(settings.get("background_after_llm_demand_seconds", 900))
-        self.policy = Policy.from_config(getattr(broker, "config", None) or config, self.llm_idle, self.demand_quiet)
+        self.rules_config = getattr(broker, "config", None) or config
+        self.notifier = notifier or self.send_ntfy
+        self.policy_path = self.state_dir / "policy.json"
+        self.policy_override = {}
+        self.load_policy_override()
+        self.apply_settings()
+        self.unload_stamps = []
+        self.preempt_stamps = []
+        self.penalties = {}
+        self.started_class = {}
+        self.last_effective = {}
+        self.refused_logged = {}
+        self.last_warn_check = 0.0
+        self.eta_cache = None
         self.max_seconds_cap = int(settings.get("max_runtime_seconds", 7 * 86400))
         self.default_max_seconds = int(settings.get("default_max_runtime_seconds", 3600))
         self.default_grace = int(settings.get("default_grace_seconds", 60))
@@ -304,11 +331,109 @@ class GpuQueue:
         self.wake_tasks = set()
         self.lock = asyncio.Lock()
         self.closing = False
+        self.rebuild_counters()
+        for problem in self.policy_problems:
+            self.event(None, "policy_override_ignored", problem=problem)
+
+    def rebuild_counters(self):
+        since = self.now() - 3600
+        self.unload_stamps, self.preempt_stamps = [], []
+        for row in self.db.execute("SELECT kind,ts,detail FROM queue_events WHERE kind IN ('llm_unloaded_for_job','queue_preemption') AND ts>=? ORDER BY seq", (since,)).fetchall():
+            if row["kind"] == "llm_unloaded_for_job":
+                self.unload_stamps.append(row["ts"])
+            else:
+                detail = json.loads(row["detail"] or "{}")
+                if detail.get("victim_class") == "background":
+                    self.preempt_stamps.append(row["ts"])
+
+    def load_policy_override(self):
+        self.policy_problems = []
+        try:
+            raw = json.loads(self.policy_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as exc:
+            self.policy_problems.append(f"{self.policy_path}: {exc}")
+            return
+        problems = patch_shape_problems(raw) if raw else []
+        if not problems and raw:
+            tree = apply_patch(policy_tree(self.settings, self.base_yield()), raw)
+            problems = validate_tree(tree)
+        if problems:
+            self.policy_problems.extend(problems)
+            return
+        self.policy_override = raw or {}
+        self.settings.update(tree_settings(apply_patch(policy_tree(self.settings, {}), {key: value for key, value in self.policy_override.items() if key != "yield"})))
+
+    def base_yield(self):
+        return (self.rules_config.get("resources") or {}).get("yield") or {}
+
+    def build_policy(self, config):
+        table = apply_patch((config.get("resources") or {}).get("yield") or {}, self.policy_override.get("yield") or {})
+        return Policy(table, self.llm_idle, self.demand_quiet)
+
+    def apply_settings(self):
+        settings = self.settings
+        self.llm_idle = {"now": 0, "normal": int(settings.get("normal_llm_idle_seconds", 60)), "background": int(settings.get("background_llm_idle_seconds", 600))}
+        self.demand_quiet = int(settings.get("background_after_llm_demand_seconds", 900))
+        self.policy = self.build_policy(self.rules_config)
+        self.half_life = float(settings.get("usage_half_life_seconds", 86400))
+        self.fair_cap = float(settings.get("fair_cap_gpu_seconds", 14400))
+        self.start_penalty = float(settings.get("start_penalty_gpu_seconds", 600))
+        self.min_run = float(settings.get("min_run_seconds", 600))
+        self.now_ignores_min_run = bool(settings.get("now_ignores_min_run", False))
+        self.max_preemptions = int(settings.get("max_preemptions", 3))
+        self.window_idle = int(settings.get("window_llm_idle_seconds", 60))
+        self.max_unloads_per_hour = int(settings.get("max_llm_unloads_per_hour", 0))
+        self.max_preemptions_per_hour = int(settings.get("max_preemptions_per_hour", 0))
+        self.weights = {**DEFAULT_WEIGHTS, **(settings.get("weights") or {})}
+        self.profiles = settings.get("profiles") or {}
+        self.warn_enabled = bool(settings.get("warn_enabled", False))
+        self.warn_check_seconds = float(settings.get("warn_check_seconds", 300))
+        self.warn_wait_seconds = float(settings.get("warn_wait_seconds", 21600))
+        self.retry_backoff = float(settings.get("retry_backoff_seconds", 60))
+        self.batch_linger = float(settings.get("batch_linger_seconds", 120))
+        self.refused_log_seconds = float(settings.get("reserve_refused_log_seconds", 300))
+        self.eta_cache = None
+
+    def policy_view(self):
+        view = policy_tree(self.settings, self.policy.table)
+        view["override"] = copy.deepcopy(self.policy_override)
+        return view
+
+    def change_policy(self, patch):
+        problems = patch_shape_problems(patch)
+        if problems:
+            raise HTTPException(422, {"code": "invalid_policy", "problems": problems})
+        tree = apply_patch(policy_tree(self.settings, self.policy.table), patch)
+        problems = validate_tree(tree)
+        if problems:
+            raise HTTPException(422, {"code": "invalid_policy", "problems": problems})
+        override = compose_patch(self.policy_override, patch)
+        text = json.dumps(override, ensure_ascii=False, indent=2, sort_keys=True)
+        temporary = self.policy_path.with_name(self.policy_path.name + ".tmp")
+        try:
+            temporary.write_text(text + "\n", encoding="utf-8")
+            os.replace(temporary, self.policy_path)
+        except OSError as exc:
+            raise HTTPException(500, {"code": "policy_not_saved", "message": str(exc)})
+        self.policy_override = override
+        self.settings.update(tree_settings(tree))
+        self.apply_settings()
+        self.event(None, "policy_changed", keys=sorted(patch))
+        return self.policy_view()
+
+    def job_settings(self, job):
+        profile = self.profiles.get(job.get("profile")) if job.get("profile") else None
+        if profile and "age_after_seconds" in profile:
+            return {**self.settings, "age_after_seconds": profile["age_after_seconds"]}
+        return self.settings
 
     def now(self):
         return self.clock()
 
     def notify(self):
+        self.eta_cache = None
         self.changed.set()
         self.changed = asyncio.Event()
 
@@ -341,13 +466,14 @@ class GpuQueue:
         return sorted(int(card) for card in self.broker.gpu_indices)
 
     def validate(self, spec):
+        spec, applied, profile_name = self.with_profile(spec)
         command = str(spec.get("command") or "").strip()
         if not command or len(command) > 20000:
             raise HTTPException(422, {"code": "invalid_command", "message": "command must hold 1 to 20000 characters"})
-        for key in ("idempotency_key", "note", "session_id", "host_session_id", "name", "project", "session_cwd", "after", "wake", "class", "priority_class"):
+        for key in ("idempotency_key", "note", "session_id", "host_session_id", "name", "project", "session_cwd", "after", "wake", "class", "priority_class", "window", "signal"):
             if spec.get(key) is not None and not isinstance(spec[key], str):
                 raise HTTPException(422, {"code": "invalid_field", "field": key, "message": "must be a string"})
-        for key in ("max_runtime", "grace", "hold"):
+        for key in ("max_runtime", "grace", "hold", "signal_before", "total_budget", "min_chunk"):
             if spec.get(key) is not None and (isinstance(spec[key], bool) or not isinstance(spec[key], (str, int, float))):
                 raise HTTPException(422, {"code": "invalid_field", "field": key, "message": "must be seconds or a duration string"})
         if spec.get("session_id") is not None and not SESSION_PATTERN.match(str(spec["session_id"])):
@@ -419,6 +545,16 @@ class GpuQueue:
             raise HTTPException(422, {"code": "invalid_field", "field": "shareable", "message": "must be true or false"})
         if shareable and not vram_mb:
             raise HTTPException(422, {"code": "invalid_vram", "message": "a shareable job must declare vram, the memory it needs on each card"})
+        if "escalate_to" in applied and spec.get("escalate_to") in CLASSES and CLASSES[spec["escalate_to"]] < CLASSES[cls]:
+            spec.pop("escalate_to")
+        if "signal_before" in applied and parse_duration(spec["signal_before"]) >= max_seconds:
+            spec.pop("signal_before")
+        retries = spec.get("retries", 0)
+        if isinstance(retries, bool) or not isinstance(retries, int) or not 0 <= retries <= MAX_RETRIES:
+            raise HTTPException(422, {"code": "invalid_retries", "retries": retries, "allowed": [0, MAX_RETRIES]})
+        deadline, escalate_to = self.check_deadline(spec, cls, self.now())
+        chunking = self.check_chunking(spec, max_seconds)
+        run_window = self.check_window(spec.get("window"))
         session_cwd = spec.get("session_cwd") or cwd
         if roots and not any(str(Path(session_cwd).resolve()) == root or str(Path(session_cwd).resolve()).startswith(root.rstrip("/") + "/") for root in roots):
             session_cwd = cwd
@@ -427,19 +563,87 @@ class GpuQueue:
                 "preemptible": int(preemptible), "grace_seconds": grace, "hold_seconds": hold, "after_job": after,
                 "session_id": spec.get("session_id") or None, "host_session_id": spec.get("host_session_id") or None,
                 "session_cwd": session_cwd, "wake": wake, "note": (spec.get("note") or None), "vram_mb": vram_mb, "shareable": int(shareable),
-                "share_profile": json.dumps(profile) if profile else None}
+                "share_profile": json.dumps(profile) if profile else None, "deadline": deadline, "escalate_to": escalate_to, "run_window": run_window, "profile": profile_name, "retries": retries, **chunking}
+
+    def with_profile(self, spec):
+        name = spec.get("profile")
+        if name is None:
+            return dict(spec), [], None
+        if not isinstance(name, str):
+            raise HTTPException(422, {"code": "invalid_field", "field": "profile", "message": "must be a string"})
+        profile = self.profiles.get(name)
+        if profile is None:
+            raise HTTPException(422, {"code": "unknown_profile", "profile": name, "known": sorted(self.profiles)})
+        merged, applied = apply_profile(spec, profile)
+        return merged, applied, name
+
+    def check_window(self, value):
+        if value is None:
+            return None
+        try:
+            return normalize_window(value)
+        except ValueError as exc:
+            raise HTTPException(422, {"code": "invalid_window", "window": value, "message": str(exc)})
+
+    def check_chunking(self, spec, max_seconds):
+        fields = {"signal_before_seconds": None, "signal_name": None, "total_budget_seconds": None, "min_chunk_seconds": None}
+        before = parse_duration(spec.get("signal_before"))
+        signal = spec.get("signal")
+        budget = parse_duration(spec.get("total_budget"))
+        chunk = parse_duration(spec.get("min_chunk"))
+        if before is None:
+            for key, value in (("signal", signal), ("total_budget", budget), ("min_chunk", chunk)):
+                if value is not None:
+                    raise HTTPException(422, {"code": "signal_before_required", "field": key, "message": f"{key} needs signal_before: the job must be told to stop and save a checkpoint"})
+            return fields
+        if not 1 <= before < max_seconds:
+            raise HTTPException(422, {"code": "invalid_signal_before", "signal_before": before, "allowed": [1, max_seconds - 1]})
+        name = SIGNALS.get(str(signal or "term").lower())
+        if name is None:
+            raise HTTPException(422, {"code": "invalid_signal", "signal": signal, "allowed": ["term", "usr1"]})
+        if budget is None:
+            budget = min(3 * max_seconds, self.max_seconds_cap)
+        elif not max_seconds <= budget <= self.max_seconds_cap:
+            raise HTTPException(422, {"code": "invalid_total_budget", "total_budget": budget, "allowed": [max_seconds, self.max_seconds_cap]})
+        if chunk is not None and not max(10, before + 1) <= chunk <= max_seconds:
+            raise HTTPException(422, {"code": "invalid_min_chunk", "min_chunk": chunk, "allowed": [max(10, before + 1), max_seconds]})
+        fields.update({"signal_before_seconds": before, "signal_name": name, "total_budget_seconds": budget, "min_chunk_seconds": chunk})
+        return fields
+
+    def check_deadline(self, spec, cls, now):
+        deadline, escalate_to = None, None
+        if spec.get("deadline") is not None:
+            try:
+                deadline = parse_deadline(spec["deadline"], now)
+            except ValueError as exc:
+                raise HTTPException(422, {"code": "invalid_deadline", "deadline": spec["deadline"], "message": str(exc)})
+            if deadline <= now:
+                raise HTTPException(422, {"code": "invalid_deadline", "deadline": spec["deadline"], "message": "the deadline is in the past"})
+        if spec.get("escalate_to") is not None:
+            escalate_to = spec["escalate_to"]
+            if not isinstance(escalate_to, str) or escalate_to.lower() not in CLASSES:
+                raise HTTPException(422, {"code": "invalid_escalate_to", "escalate_to": escalate_to, "allowed": list(CLASSES)})
+            escalate_to = escalate_to.lower()
+            if CLASSES[escalate_to] < CLASSES[cls]:
+                raise HTTPException(422, {"code": "invalid_escalate_to", "escalate_to": escalate_to, "message": f"escalate_to is lower than the class {cls}"})
+        return deadline, escalate_to
 
     async def submit(self, spec):
         key = spec.get("idempotency_key")
         if key is not None and (not isinstance(key, str) or len(key) > 200):
             raise HTTPException(422, {"code": "invalid_idempotency_key"})
-        if key:
+        dry_run = spec.get("dry_run")
+        if dry_run is not None and not isinstance(dry_run, bool):
+            raise HTTPException(422, {"code": "invalid_field", "field": "dry_run", "message": "must be true or false"})
+        if key and not dry_run:
             prior = self.db.execute("SELECT id FROM queue_jobs WHERE idempotency_key=?", (key,)).fetchone()
             if prior is not None:
                 return self.public(self.job(prior["id"]))
         fields = self.validate(spec)
         job_id = uuid.uuid4().hex[:12]
         now = self.now()
+        if dry_run:
+            return self.dry_run_report({**fields, "id": job_id, "state": "queued", "submitted": now, "deadline_from": None, "attempts": 0, "not_before": None, "retry_count": 0})
         fields.update({"id": job_id, "idempotency_key": key or None, "state": "queued", "submitted": now, "updated": now})
         job_dir = self.job_dir(job_id)
         (job_dir / "command.sh").write_text(fields["command"] + "\n", encoding="utf-8")
@@ -447,13 +651,42 @@ class GpuQueue:
         columns = ",".join(fields)
         self.db.execute(f"INSERT INTO queue_jobs({columns}) VALUES({','.join('?' for _ in fields)})", tuple(fields.values()))
         self.event(job_id, "submitted", cls=fields["class"], gpus=fields["gpus_count"], project=fields["project"])
-        return self.public(self.job(job_id))
+        item = self.public(self.job(job_id))
+        if item.get("will_miss_deadline"):
+            item["warning"] = f"at the current queue this job is estimated to finish {time.strftime('%Y-%m-%d %H:%M', time.localtime(item['eta']['finish']))}, after its deadline {time.strftime('%Y-%m-%d %H:%M', time.localtime(item['due_by']))}"
+        return item
+
+    def dry_run_report(self, job):
+        estimate = self.estimate_for_new(job)
+        report = {"dry_run": True, "created": False, "name": job["name"], "project": job["project"], "class": job["class"], "effective_class": self.public_class(job, self.now()), "profile": job["profile"], "gpus": job["gpus_count"], "gpu_ids": json.loads(job["gpu_ids"]) if job["gpu_ids"] else None,
+                  "max_seconds": job["max_seconds"], "preemptible": bool(job["preemptible"]), "retries": job["retries"], "window": job["run_window"], "due_by": job["deadline"], "escalate_to": job["escalate_to"],
+                  "signal_before_seconds": job["signal_before_seconds"], "eta": estimate, "will_miss_deadline": misses_deadline(estimate, job["deadline"])}
+        if report["will_miss_deadline"]:
+            report["warning"] = "at the current queue this job is estimated to finish after its deadline"
+        return report
 
     def public(self, job, log_lines=0):
         if job is None:
             return None
         now = self.now()
         item = {key: job[key] for key in ("id", "name", "project", "class", "priority", "state", "attempts", "exit_code", "submitted", "started", "finished", "max_seconds", "preemptible", "grace_seconds", "hold_seconds", "after_job", "wake", "note", "cwd", "command", "session_id")}
+        item["effective_class"] = self.public_class(job, now)
+        item["due_by"] = job.get("deadline")
+        item["escalate_to"] = job.get("escalate_to")
+        item["preemptions"] = job.get("preemptions", 0)
+        item["window"] = job.get("run_window")
+        item["profile"] = job.get("profile")
+        item["retries"] = job.get("retries", 0)
+        item["retry_count"] = job.get("retry_count", 0)
+        item["not_before"] = job.get("not_before")
+        if job["state"] == "queued":
+            item["eta"] = self.eta_for(job["id"])
+            item["will_miss_deadline"] = misses_deadline(item["eta"], job.get("deadline")) if job.get("deadline") else None
+        item["signal_before_seconds"] = job.get("signal_before_seconds")
+        item["signal_name"] = job.get("signal_name")
+        item["total_budget_seconds"] = job.get("total_budget_seconds")
+        item["min_chunk_seconds"] = job.get("min_chunk_seconds")
+        item["used_seconds"] = round(job.get("used_seconds") or 0)
         item["gpus"] = job["gpus_count"]
         item["gpu_ids"] = json.loads(job["gpu_ids"]) if job["gpu_ids"] else None
         item["cards"] = json.loads(job["cards"]) if job["cards"] else None
@@ -466,7 +699,7 @@ class GpuQueue:
         if job["started"]:
             item["ran_seconds"] = round((job["finished"] or now) - job["started"])
             if job["state"] in ACTIVE_STATES:
-                item["deadline"] = job["started"] + job["max_seconds"]
+                item["deadline"] = job["started"] + self.attempt_limit(job)
         job_dir = self.state_dir / job["id"]
         item["log_path"] = str(job_dir / "log")
         item["result_path"] = str(job_dir / "result.md")
@@ -519,27 +752,158 @@ class GpuQueue:
         params.append(int(limit))
         return [self.public(dict(row)) for row in self.db.execute(query, params).fetchall()]
 
-    def usage(self, project, window=86400):
+    def eta_job(self, job):
+        parent = job.get("after_job")
+        if parent:
+            row = self.job(parent)
+            if row is None or row["state"] in FINAL_STATES:
+                parent = None
+        return {"id": job["id"], "gpus_count": job["gpus_count"], "gpu_ids": job.get("gpu_ids"), "max_seconds": job["max_seconds"], "vram_mb": job.get("vram_mb"), "after_job": parent, "not_before": job.get("not_before")}
+
+    def estimate_state(self, view=None):
+        view = self.card_snapshot() if view is None else view
         now = self.now()
-        since = now - window
-        total = 0.0
-        for row in self.db.execute("SELECT started,finished,cards,state,gpu_seconds,updated FROM queue_jobs WHERE project=? AND (started IS NOT NULL OR gpu_seconds>0) AND (finished IS NULL OR finished>?)", (project, since)).fetchall():
+        busy, finished = {}, {}
+        for card, info in view.items():
+            state = info["state"]
+            if state == "free":
+                continue
+            if state == "queue":
+                if "job_id" in info:
+                    busy[card] = {"until": info["deadline"], "why": f"card {card} runs job {info['job_id']}"}
+                    finished[info["job_id"]] = info["deadline"]
+                else:
+                    busy[card] = {"until": info["until"], "why": f"card {card} is held for a follow-up"}
+            elif state == "reserved":
+                expires = info.get("expires_at")
+                busy[card] = {"until": expires, "why": f"card {card} is reserved by {info.get('owner')}; no end is known"}
+            else:
+                busy[card] = {"until": None, "why": self.card_reason(card, info) + "; its end is not known"}
+        return {"now": now, "cards": sorted(view), "busy": busy, "finished": finished, "card_memory": {card: self.card_memory(card) for card in view}}
+
+    def eta_map(self):
+        stamp = int(self.now())
+        if self.eta_cache is not None and self.eta_cache[0] == stamp:
+            return self.eta_cache[1]
+        try:
+            state = self.estimate_state()
+            queue = self.ordered_queue()
+            results = estimate_sequence(state, [self.eta_job(job) for job in queue])
+            table = {job["id"]: result for job, result in zip(queue, results)}
+        except Exception:
+            table = {}
+        self.eta_cache = (stamp, table)
+        return table
+
+    def eta_for(self, job_id):
+        return self.eta_map().get(job_id)
+
+    def estimate_for_new(self, job):
+        state = self.estimate_state()
+        rows = [dict(row) for row in self.db.execute("SELECT * FROM queue_jobs WHERE state='queued'").fetchall()]
+        ordered = self.order_rows(rows + [job])
+        ahead = ordered[:[row["id"] for row in ordered].index(job["id"])]
+        results = estimate_sequence(state, [self.eta_job(row) for row in ahead] + [self.eta_job(job)])
+        return results[-1]
+
+    def usage_table(self):
+        now = self.now()
+        half = self.half_life
+        table = {}
+        horizon = now - 12 * half
+        for row in self.db.execute("SELECT project,cwd,session_cwd,started,finished,cards,gpu_seconds,updated FROM queue_jobs WHERE (started IS NOT NULL OR gpu_seconds>0) AND (finished IS NULL OR finished>?)", (horizon,)).fetchall():
+            owner = owner_of(dict(row))
             cards = len(json.loads(row["cards"])) if row["cards"] else 1
+            total = 0.0
             if row["started"] is not None:
-                end = row["finished"] or now
-                total += max(0.0, end - max(row["started"], since)) * cards
-            if row["finished"] is None and row["updated"] > since and row["gpu_seconds"]:
-                total += row["gpu_seconds"]
-        return total
+                total += decayed_seconds(row["started"], row["finished"] or now, now, half) * cards
+            if row["finished"] is None and row["gpu_seconds"]:
+                total += decayed_point(row["gpu_seconds"], row["updated"], now, half)
+            table[owner] = table.get(owner, 0.0) + total
+        for owner, items in list(self.penalties.items()):
+            items[:] = [(at, amount) for at, amount in items if now - at < 12 * half]
+            if not items:
+                del self.penalties[owner]
+                continue
+            table[owner] = table.get(owner, 0.0) + sum(decayed_point(amount, at, now, half) for at, amount in items)
+        return table
+
+    def usage(self, owner):
+        return self.usage_table().get(owner, 0.0)
+
+    def charge_start(self, job):
+        if self.start_penalty > 0:
+            self.penalties.setdefault(owner_of(job), []).append((self.now(), self.start_penalty))
+
+    def effective_view(self, job, now=None):
+        now = self.now() if now is None else now
+        if job["state"] in ACTIVE_STATES:
+            stored = job["class"]
+            return {**job, "class": self.started_class.get(job["id"], stored), "stored_class": stored, "deadline_due": False}
+        cls, due = escalation(job, now, self.job_settings(job), job["max_seconds"])
+        return {**job, "class": cls, "stored_class": job["class"], "deadline_due": due}
+
+    def public_class(self, job, now):
+        if job["state"] in FINAL_STATES:
+            return job["class"]
+        return self.effective_view(job, now)["class"]
+
+    def link_dependencies(self, rows):
+        for job in rows:
+            if job["after_job"] and job.get("deadline_from") is None:
+                parent = self.job(job["after_job"])
+                if parent is not None and parent["state"] == "succeeded":
+                    since = parent["finished"] or self.now()
+                    self.db.execute("UPDATE queue_jobs SET deadline_from=? WHERE id=?", (since, job["id"]))
+                    job["deadline_from"] = since
 
     def ordered_queue(self):
         rows = [dict(row) for row in self.db.execute("SELECT * FROM queue_jobs WHERE state='queued'").fetchall()]
-        usage = {}
+        self.link_dependencies(rows)
+        return self.order_rows(rows)
+
+    def order_rows(self, rows):
+        now = self.now()
+        rows = [self.effective_view(job, now) for job in rows]
+        usage = self.usage_table()
+        peers = {}
         for job in rows:
-            if job["project"] not in usage:
-                usage[job["project"]] = self.usage(job["project"])
-        rows.sort(key=lambda job: (-CLASSES[job["class"]], -job["priority"], usage[job["project"]], job["submitted"]))
+            peers.setdefault(job["class"], set()).add(owner_of(job))
+        rows.sort(key=lambda job: queue_order_key(job, usage, now, self.weights, peers[job["class"]], self.fair_cap))
         return rows
+
+    def note_promotions(self, queue):
+        seen = set()
+        for job in queue:
+            seen.add(job["id"])
+            last = self.last_effective.get(job["id"])
+            current = (job["stored_class"], job["class"])
+            if last is not None and last[0] == current[0] and last[1] != current[1]:
+                self.event(job["id"], "promoted", old=last[1], new=current[1], stored=current[0])
+            elif last is None and current[0] != current[1]:
+                self.event(job["id"], "promoted", old=current[0], new=current[1], stored=current[0])
+            self.last_effective[job["id"]] = current
+        for job_id in set(self.last_effective) - seen:
+            del self.last_effective[job_id]
+
+    def attempt_limit(self, job):
+        return int(job.get("attempt_limit_seconds") or job["max_seconds"])
+
+    @staticmethod
+    def stop_codes(job):
+        return (0, 143, 138) if job.get("signal_name") == "SIGUSR1" else (0, 143)
+
+    def saved_at(self, job_id):
+        try:
+            return (self.state_dir / job_id / "checkpoint" / ".saved").stat().st_mtime
+        except OSError:
+            return None
+
+    def signaled_attempt(self, job_id):
+        try:
+            return int((self.state_dir / job_id / "signaled").read_text().strip())
+        except (OSError, ValueError):
+            return None
 
     def running_jobs(self):
         return [dict(row) for row in self.db.execute(f"SELECT * FROM queue_jobs WHERE state IN ({','.join('?' for _ in ACTIVE_STATES)})", ACTIVE_STATES).fetchall()]
@@ -548,7 +912,8 @@ class GpuQueue:
         held = {}
         now = self.now()
         for job in self.running_jobs():
-            deadline = (job["started"] or now) + job["max_seconds"]
+            job = self.effective_view(job)
+            deadline = (job["started"] or now) + self.attempt_limit(job)
             if job["state"] in ("preempting", "cancelling"):
                 deadline = min(deadline, now + job["grace_seconds"] + 5)
             for card in json.loads(job["cards"] or "[]"):
@@ -562,6 +927,7 @@ class GpuQueue:
         if not force and time.monotonic() - self.last_probe < self.probe_seconds:
             return
         self.last_probe = time.monotonic()
+        self.eta_cache = None
         try:
             sample = await self.probe.sample()
         except Exception as exc:
@@ -605,7 +971,8 @@ class GpuQueue:
         if info["state"] == "queue":
             return f"card {card} runs queue job {info['job_id']}" if "job_id" in info else f"card {card} is held for a follow-up of session {str(info.get('hold'))[:8]}"
         if info["state"] == "reserved":
-            return f"card {card} is reserved by {info.get('owner')}"
+            expires = info.get("expires_at")
+            return f"card {card} is reserved by {info.get('owner')}" + (f" until {time.strftime('%H:%M:%S', time.localtime(expires))} unless it is renewed" if expires else "")
         if info["state"] == "foreign":
             names = ", ".join(f"{item['name']} {item['mb']} MiB" for item in info.get("processes", []))
             return f"card {card} is used outside the broker ({names})"
@@ -621,8 +988,21 @@ class GpuQueue:
     def big_enough(self, job, card):
         return not job.get("vram_mb") or self.card_memory(card) >= int(job["vram_mb"])
 
+    def hold_for(self, job):
+        own = self.holds.get(job["session_id"]) if job.get("session_id") else None
+        if own is not None:
+            return own
+        cls = self.started_class.get(job.get("id"), job["class"])
+        for hold in self.holds.values():
+            if hold.get("batch") and batch_compatible({**job, "class": cls}, hold["gpus"], hold["class"], self.card_memory):
+                return hold
+        return None
+
+    def hold_key(self, hold):
+        return next((key for key, value in self.holds.items() if value is hold), None)
+
     def pick_cards(self, job, view):
-        hold = self.holds.get(job["session_id"]) if job["session_id"] else None
+        hold = self.hold_for(job)
         small = [card for card in view if not self.big_enough(job, card)]
         if len(view) - len(small) < job["gpus_count"]:
             return None, f"needs {job['gpus_count']} card(s) with {job['vram_mb']} MiB; " + ", ".join(f"card {card} has {self.card_memory(card)} MiB" for card in small)
@@ -650,7 +1030,8 @@ class GpuQueue:
         return sorted((held_first + rest)[:job["gpus_count"]]), None
 
     def share_kwargs(self, job):
-        extra = {"reservation_class": job["class"]} if job.get("class") in ("now", "background") else {}
+        cls = self.started_class.get(job.get("id"), job.get("class"))
+        extra = {"reservation_class": cls} if cls in ("now", "background") else {}
         if job.get("shareable") and job.get("vram_mb"):
             return {"vram_mb": job["vram_mb"], "shareable": True, **extra}
         return extra
@@ -670,7 +1051,7 @@ class GpuQueue:
         return loaded
 
     async def llm_gate(self, job, cards):
-        hold = self.holds.get(job["session_id"]) if job["session_id"] else None
+        hold = self.hold_for(job)
         if hold and set(cards) <= set(hold["gpus"]):
             return None
         full = set(self.all_cards()) <= set(cards)
@@ -678,10 +1059,18 @@ class GpuQueue:
             busy = self.broker._photo_reservation_busy(None if full else cards, include_waiting=False)
         else:
             busy = self.broker._photo_reservation_busy(None if full else cards)
-        loaded = bool(self.policy.llm_idle.get(job["class"])) and bool(await self.models_on(cards)) if not busy else False
+        windowed = job["class"] == "background" and in_window(job.get("run_window"), self.now())
+        profile = self.profiles.get(job.get("profile")) if job.get("profile") else None
+        own_idle = profile.get("llm_idle_seconds") if profile and not windowed else None
+        idle_needed = self.window_idle if windowed else (int(own_idle) if own_idle is not None else self.policy.llm_idle.get(job["class"], 0))
+        limited = job["class"] != "now" and self.max_unloads_per_hour > 0
+        present = bool(await self.models_on(cards)) if not busy and (idle_needed or limited) else False
         idle = time.monotonic() - float(getattr(self.broker, "last_model_activity", 0.0))
         quiet = time.monotonic() - self.llm_demand_at
-        return llm_gate_reason(self.policy, job["class"], busy, loaded, idle, quiet, bool(self.llm_demand_at))
+        reason = llm_gate_reason(self.policy, job["class"], busy, present, idle, quiet, bool(self.llm_demand_at), idle_needed=idle_needed if windowed or own_idle is not None else None, ignore_demand=windowed)
+        if reason is None and present and limited:
+            reason = unload_limit_reason(self.max_unloads_per_hour, self.unload_stamps, self.now())
+        return reason
 
     def shadow_time(self, job, view):
         if job["gpu_ids"]:
@@ -709,6 +1098,7 @@ class GpuQueue:
             return
         view = self.card_snapshot()
         queue = self.ordered_queue()
+        self.note_promotions(queue)
         reasons = {}
         drain = {}
         top, shadow, top_retrying = None, None, False
@@ -722,13 +1112,16 @@ class GpuQueue:
             if dependency == "waiting":
                 reasons[job["id"]] = f"waits for job {job['after_job']}"
                 continue
+            if job.get("not_before") and job["not_before"] > self.now():
+                reasons[job["id"]] = f"retry {job['retry_count']} of {job['retries']} after exit {job['exit_code']}: starts after {time.strftime('%H:%M:%S', time.localtime(job['not_before']))}"
+                continue
             if self.retry_after.get(job["id"], 0) > time.monotonic():
                 reasons[job["id"]] = self.reasons.get(job["id"]) or "retrying shortly"
                 if top is None:
                     top, shadow, top_retrying = job, None, True
                 continue
             cards, why = self.pick_cards(job, view)
-            blocked_by_urgent = top is not None and top["class"] == "now" and shadow is not None and self.now() + job["max_seconds"] > shadow
+            blocked_by_urgent = top is not None and top["class"] == "now" and shadow is not None and chunk_for(job, shadow, self.now()) is None
             if cards is None and job["class"] in ("now", "normal") and not blocked_by_urgent:
                 preempted = await self.preempt_for(job, view)
                 if preempted:
@@ -741,9 +1134,12 @@ class GpuQueue:
                 if top is None:
                     top, shadow = job, self.shadow_time(job, view)
                 continue
-            if top is not None and shadow is not None and self.now() + job["max_seconds"] > shadow:
-                reasons[job["id"]] = f"waits behind job {top['id']} (cards for it free up by {time.strftime('%H:%M', time.localtime(shadow))}; this job's limit is longer)"
-                continue
+            attempt_limit = job["max_seconds"]
+            if top is not None and shadow is not None:
+                attempt_limit = chunk_for(job, shadow, self.now())
+                if attempt_limit is None:
+                    reasons[job["id"]] = f"waits behind job {top['id']} (cards for it free up by {time.strftime('%H:%M', time.localtime(shadow))}; this job's limit is longer)"
+                    continue
             if top is not None and top_retrying and top["class"] == "now" and not job["preemptible"] and job["class"] != "now":
                 reasons[job["id"]] = f"waits behind the urgent job {top['id']}"
                 continue
@@ -761,7 +1157,7 @@ class GpuQueue:
                 reasons.setdefault(other["id"], f"waits while job {job['id']} starts")
             self.reasons = reasons
             self.set_drain(drain)
-            self.start_task = asyncio.create_task(self.start_job(job, cards))
+            self.start_task = asyncio.create_task(self.start_job(job, cards, attempt_limit))
             return
         self.reasons = reasons
         self.set_drain(drain)
@@ -781,7 +1177,8 @@ class GpuQueue:
 
     def reload_rules(self, config):
         self.share_rules = card_share.settings(config)
-        self.policy = Policy.from_config(config, self.llm_idle, self.demand_quiet)
+        self.rules_config = config
+        self.policy = self.build_policy(config)
 
     def settings_drain(self):
         return bool(((getattr(self.broker, "config", None) or {}).get("resources") or {}).get("now_drains_llm", True))
@@ -799,17 +1196,30 @@ class GpuQueue:
             self.event(None, "llm_drain", cards=sorted(drain), jobs=sorted({item["job_id"] for item in drain.values()}))
             self.notify()
 
+    def victim_jobs(self, view):
+        return {info["job_id"]: {**self.effective_view(self.job(info["job_id"])), "saved_at": self.saved_at(info["job_id"])} for info in view.values() if info["state"] == "queue" and "job_id" in info}
+
+    def preempt_limits(self, requester=None):
+        limits = {"now": self.now(), "min_run": self.min_run, "now_ignores_min_run": self.now_ignores_min_run, "protect_background": rate_limit_reached(self.max_preemptions_per_hour, self.preempt_stamps, self.now())}
+        if requester is not None and requester.get("deadline_due") and requester.get("deadline") is not None:
+            limits["requester_deadline"] = requester["deadline"]
+        return limits
+
     async def preempt_for(self, job, view):
         wanted = set(json.loads(job["gpu_ids"])) if job["gpu_ids"] else None
         need = len(wanted) if wanted is not None else job["gpus_count"]
-        jobs = {info["job_id"]: self.job(info["job_id"]) for info in view.values() if info["state"] == "queue" and "job_id" in info}
-        plan = plan_preemption(self.policy, job["class"], job["session_id"], wanted, need, view, jobs)
+        jobs = self.victim_jobs(view)
+        plan = plan_preemption(self.policy, job["class"], job["session_id"], wanted, need, view, jobs, **self.preempt_limits(job))
         for session in plan["release_holds"]:
             await self.release_hold(session, f"released for {job['class']} job {job['id']}")
         chosen = []
         for victim_id in plan["victims"]:
             if await self.preempt(victim_id, f"preempted for {job['class']} job {job['id']}"):
                 chosen.append(victim_id)
+                victim_class = jobs[victim_id]["class"]
+                if victim_class == "background":
+                    self.preempt_stamps.append(self.now())
+                self.event(victim_id, "queue_preemption", by=job["id"], requester_class=job["class"], victim_class=victim_class)
         return chosen
 
     def child_env(self, job, cards, attempt):
@@ -826,18 +1236,21 @@ class GpuQueue:
             "GPUQ_ATTEMPT": str(attempt),
             "GPUQ_DIR": str(job_dir),
             "GPUQ_CHECKPOINT_DIR": str(job_dir / "checkpoint"),
+            "GPUQ_CHECKPOINT_MARK": str(job_dir / "checkpoint" / ".saved"),
             "GPUQ_RESULT_FILE": str(job_dir / "result.md"),
-            "GPUQ_DEADLINE": str(int(self.now() + job["max_seconds"])),
+            "GPUQ_DEADLINE": str(int(self.now() + self.attempt_limit(job))),
             "GPUQ_GRACE_SECONDS": str(job["grace_seconds"]),
             "GPUQ_PREEMPTIBLE": "1" if job["preemptible"] else "0",
         })
         return env
 
-    async def start_job(self, job, cards):
+    async def start_job(self, job, cards, attempt_limit=None):
         job_id = job["id"]
         self.starting_job = job_id
+        self.started_class[job_id] = job["class"]
+        self.charge_start(job)
         try:
-            await self.run_start(job_id, cards)
+            await self.run_start(job_id, cards, attempt_limit)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -847,15 +1260,16 @@ class GpuQueue:
             self.starting_job = None
             self.notify()
 
-    async def run_start(self, job_id, cards):
+    async def run_start(self, job_id, cards, attempt_limit=None):
         job = self.job(job_id)
         if job is None or job["state"] != "queued":
             return
-        hold = self.holds.get(job["session_id"]) if job["session_id"] else None
+        hold = self.hold_for(job)
         attempt = job["attempts"] + 1
         unit = f"gpuq-{job_id}-{attempt}.service"
-        self.update(job_id, state="starting", reason="taking the cards", cards=json.dumps(cards), attempts=attempt, unit=unit)
-        for stale in ("exit", "exit.tmp", "service-result"):
+        limit = int(attempt_limit or job["max_seconds"])
+        self.update(job_id, state="starting", reason="taking the cards", cards=json.dumps(cards), attempts=attempt, unit=unit, attempt_limit_seconds=limit if limit != job["max_seconds"] else None)
+        for stale in ("exit", "exit.tmp", "service-result", "signaled"):
             (self.job_dir(job_id) / stale).unlink(missing_ok=True)
         if not await self.take_cards(job, cards, hold):
             return
@@ -870,20 +1284,21 @@ class GpuQueue:
             (job_dir / stale).unlink(missing_ok=True)
         with open(job_dir / "log", "a", encoding="utf-8") as log:
             log.write(f"=== gpuq attempt {attempt} on GPU {','.join(map(str, cards))} at {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
-        await self.runner.launch(unit, job_dir, job["cwd"], self.child_env(job, cards, attempt), job["max_seconds"], max(5, job["grace_seconds"]))
+        await self.runner.launch(unit, job_dir, job["cwd"], self.child_env({**job, "attempt_limit_seconds": limit}, cards, attempt), limit, max(5, job["grace_seconds"]))
         current = self.job(job_id)
         if current["state"] == "cancelling":
             self.update(job_id, started=self.now())
             self.kill_tasks[job_id] = asyncio.create_task(self.kill_sequence(job_id))
             return
         self.update(job_id, state="running", started=self.now(), finished=None, exit_code=None, reason=None)
+        self.refused_logged.pop(job_id, None)
         self.event(job_id, "started", cards=cards, attempt=attempt, unit=unit)
 
     async def take_cards(self, job, cards, hold):
         job_id = job["id"]
         try:
             if hold and set(cards) <= set(hold["gpus"]):
-                self.holds.pop(job["session_id"], None)
+                self.holds.pop(self.hold_key(hold), None)
                 await self.broker.renew_photo_gpu(hold["reservation_id"], self.reservation_ttl)
                 self.update(job_id, reservation_id=hold["reservation_id"])
                 extra = [card for card in hold["gpus"] if card not in cards]
@@ -892,17 +1307,24 @@ class GpuQueue:
                 self.event(job_id, "hold_used", cards=cards)
             else:
                 if hold:
-                    await self.release_hold(job["session_id"], "follow-up needs other cards")
+                    await self.release_hold(self.hold_key(hold), "follow-up needs other cards")
                 reservation_id = uuid.uuid4().hex
                 self.update(job_id, reservation_id=reservation_id)
+                unloading = bool(await self.models_on(cards))
                 await self.broker.reserve_photo_gpu(f"gpuq:{job['name']}"[:100], self.reservation_ttl, reservation_id, gpus=cards, **self.share_kwargs(job))
+                if unloading:
+                    self.unload_stamps.append(self.now())
+                    self.event(job_id, "llm_unloaded_for_job", cards=cards)
             return True
         except asyncio.CancelledError:
             raise
         except HTTPException as exc:
             detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
             await self.requeue_start(job, f"broker refused the cards: {detail.get('code') or detail.get('message')}", 15)
-            self.event(job_id, "reserve_refused", detail=detail)
+            last = self.refused_logged.get(job_id)
+            if last is None or self.now() - last >= self.refused_log_seconds:
+                self.refused_logged[job_id] = self.now()
+                self.event(job_id, "reserve_refused", detail=detail)
         except Exception as exc:
             await self.requeue_start(job, f"could not take the cards: {exc}", 30)
             self.event(job_id, "reserve_failed", error=str(exc)[:300])
@@ -911,6 +1333,7 @@ class GpuQueue:
     async def requeue_start(self, job, reason, backoff):
         job_id = job["id"]
         current = self.job(job_id)
+        self.started_class.pop(job_id, None)
         await self.release_reservation(current["reservation_id"])
         if current["state"] == "cancelling":
             self.update(job_id, state="cancelled", reservation_id=None, unit=None, cards=None, finished=self.now(), reason="cancelled before start")
@@ -930,6 +1353,7 @@ class GpuQueue:
                     await self.runner.signal(job["unit"], "SIGKILL")
             except Exception:
                 pass
+        self.started_class.pop(job_id, None)
         await self.release_reservation(job["reservation_id"])
         if job["state"] in FINAL_STATES:
             return
@@ -995,6 +1419,21 @@ class GpuQueue:
         finally:
             self.kill_tasks.pop(job_id, None)
 
+    async def send_signals(self):
+        now = self.now()
+        for job in self.running_jobs():
+            before = job.get("signal_before_seconds")
+            if job["state"] != "running" or not before or not job["unit"] or job["started"] is None or job["id"] == self.starting_job:
+                continue
+            at = job["started"] + self.attempt_limit(job) - before
+            if now < at or self.signaled_attempt(job["id"]) == job["attempts"]:
+                continue
+            if await self.runner.state(job["unit"]) != "active":
+                continue
+            (self.job_dir(job["id"]) / "signaled").write_text(str(job["attempts"]))
+            self.event(job["id"], "signal_sent", signal=job["signal_name"], attempt=job["attempts"], seconds_before_limit=before)
+            await self.runner.signal(job["unit"], job["signal_name"] or "SIGTERM")
+
     async def reap(self):
         for job in self.running_jobs():
             if job["id"] == self.starting_job:
@@ -1040,28 +1479,57 @@ class GpuQueue:
         cards = json.loads(job["cards"] or "[]")
         ran = max(0.0, now - (job["started"] or now))
         gpu_seconds = job["gpu_seconds"] + ran * len(cards)
+        used = (job.get("used_seconds") or 0.0) + ran
         if job["state"] == "preempting":
-            self.update(job_id, state="queued", reason=None, cards=None, unit=None, reservation_id=None, gpu_seconds=gpu_seconds, started=None)
-            self.event(job_id, "preempted_requeued", ran_seconds=round(ran), reason=job["reason"], exit_code=code)
+            self.started_class.pop(job_id, None)
+            count = job["preemptions"] + 1
+            fields = {}
+            limit_reached = self.max_preemptions > 0 and count >= self.max_preemptions and job["preemptible"]
+            if limit_reached:
+                fields["preemptible"] = 0
+            self.update(job_id, state="queued", reason=None, cards=None, unit=None, reservation_id=None, gpu_seconds=gpu_seconds, used_seconds=used, started=None, preemptions=count, **fields)
+            self.event(job_id, "preempted_requeued", ran_seconds=round(ran), reason=job["reason"], exit_code=code, preemptions=count)
+            if limit_reached:
+                self.event(job_id, "preemption_limit", preemptions=count, limit=self.max_preemptions)
             await self.release_reservation(job["reservation_id"])
             self.notify()
             return
         if job["state"] == "cancelling":
             final, reason = "cancelled", "cancelled while running"
-        elif service_result == "timeout" or (service_result is None and ran >= job["max_seconds"]):
-            final, reason = "timed_out", f"stopped at the limit of {job['max_seconds']} s"
+        elif service_result == "timeout" or (service_result is None and ran >= self.attempt_limit(job)):
+            final, reason = "timed_out", f"stopped at the limit of {self.attempt_limit(job)} s"
+        elif job.get("signal_before_seconds") and code in self.stop_codes(job) and self.signaled_attempt(job_id) == job["attempts"]:
+            budget = job.get("total_budget_seconds") or 0
+            if used < budget:
+                self.started_class.pop(job_id, None)
+                self.update(job_id, state="queued", reason=None, cards=None, unit=None, reservation_id=None, gpu_seconds=gpu_seconds, used_seconds=used, started=None, attempt_limit_seconds=None)
+                self.event(job_id, "requeued_before_limit", ran_seconds=round(ran), used_seconds=round(used), total_budget_seconds=budget, exit_code=code, attempt=job["attempts"])
+                await self.release_reservation(job["reservation_id"])
+                self.notify()
+                return
+            final, reason = "timed_out", f"total budget of {budget} s used up after {round(used)} s"
         elif code == 0:
             final, reason = "succeeded", None
         elif code is not None:
             final, reason = "failed", f"exit code {code}"
         else:
             final, reason = "failed", "the process was killed or the unit vanished without an exit code"
-        self.update(job_id, state=final, reason=reason, exit_code=code, finished=now, gpu_seconds=gpu_seconds)
+        if final == "failed" and code != 143 and (job.get("retry_count") or 0) < (job.get("retries") or 0):
+            count = job.get("retry_count") or 0
+            backoff = self.retry_backoff * (2 ** count)
+            self.started_class.pop(job_id, None)
+            self.update(job_id, state="queued", reason=None, cards=None, unit=None, reservation_id=None, gpu_seconds=gpu_seconds, used_seconds=used, started=None, finished=None, exit_code=code, attempt_limit_seconds=None, retry_count=count + 1, not_before=self.now() + backoff)
+            self.event(job_id, "retry_scheduled", exit_code=code, ran_seconds=round(ran), retry=count + 1, retries=job["retries"], backoff_seconds=backoff, attempt=job["attempts"])
+            await self.release_reservation(job["reservation_id"])
+            self.notify()
+            return
+        self.update(job_id, state=final, reason=reason, exit_code=code, finished=now, gpu_seconds=gpu_seconds, used_seconds=used)
         self.event(job_id, final, exit_code=code, ran_seconds=round(ran))
         if final == "succeeded":
             self.keep_peak(self.job(job_id))
-        if not await self.maybe_hold(self.job(job_id)):
+        if not await self.maybe_hold(self.job(job_id)) and not await self.maybe_batch(self.job(job_id)):
             await self.release_reservation(job["reservation_id"])
+        self.started_class.pop(job_id, None)
         await self.finished(self.job(job_id))
 
     async def maybe_hold(self, job):
@@ -1069,7 +1537,8 @@ class GpuQueue:
             return False
         if self.llm_demand_at and time.monotonic() - self.llm_demand_at < 60:
             return False
-        rank = CLASSES[job["class"]]
+        job_class = self.started_class.get(job["id"], job["class"])
+        rank = CLASSES[job_class]
         for other in self.ordered_queue():
             if other["session_id"] != job["session_id"] and CLASSES[other["class"]] >= rank and self.dependency_state(other) == "ready":
                 return False
@@ -1082,14 +1551,48 @@ class GpuQueue:
         prior = self.holds.pop(job["session_id"], None)
         if prior is not None:
             await self.release_reservation(prior["reservation_id"])
-        self.holds[job["session_id"]] = {"reservation_id": job["reservation_id"], "gpus": json.loads(job["cards"]), "until": self.now() + job["hold_seconds"], "class": job["class"], "job_id": job["id"], "renewed": time.monotonic()}
+        self.holds[job["session_id"]] = {"reservation_id": job["reservation_id"], "gpus": json.loads(job["cards"]), "until": self.now() + job["hold_seconds"], "class": job_class, "job_id": job["id"], "renewed": time.monotonic()}
         self.event(job["id"], "hold_started", seconds=job["hold_seconds"], cards=json.loads(job["cards"]))
+        return True
+
+    def batch_waiting(self, cards, hold_class):
+        ready = [other for other in self.ordered_queue() if self.dependency_state(other) == "ready"]
+        waiting = [other for other in ready if batch_compatible(other, cards, hold_class, self.card_memory)]
+        urgent = any(CLASSES[other["class"]] > CLASSES[hold_class] for other in ready)
+        return waiting, urgent
+
+    async def maybe_batch(self, job):
+        if self.batch_linger <= 0 or job["state"] == "cancelled" or not job["reservation_id"] or not job["cards"]:
+            return False
+        cards = json.loads(job["cards"])
+        job_class = self.started_class.get(job["id"], job["class"])
+        waiting, urgent = self.batch_waiting(cards, job_class)
+        demand_age = time.monotonic() - self.llm_demand_at if self.llm_demand_at else None
+        if not linger_applies(self.batch_linger, self.now(), self.now(), len(waiting), demand_age, urgent):
+            return False
+        try:
+            await self.broker.renew_photo_gpu(job["reservation_id"], self.reservation_ttl)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False
+        self.holds[f"batch:{job['id']}"] = {"reservation_id": job["reservation_id"], "gpus": cards, "until": self.now() + self.batch_linger, "class": job_class, "job_id": job["id"], "renewed": time.monotonic(), "batch": True}
+        self.event(job["id"], "batch_hold_started", seconds=self.batch_linger, cards=cards, waiting=[other["id"] for other in waiting][:5])
         return True
 
     async def expire_holds(self):
         for session, hold in list(self.holds.items()):
             if self.now() >= hold["until"]:
                 await self.release_hold(session, "no follow-up in time")
+                continue
+            if hold.get("batch"):
+                if self.start_task is not None and not self.start_task.done():
+                    continue
+                waiting, urgent = self.batch_waiting(hold["gpus"], hold["class"])
+                if not waiting:
+                    await self.release_hold(session, "no queued job can use the cards")
+                elif urgent:
+                    await self.release_hold(session, "a job of a higher class is waiting")
                 continue
             rank = CLASSES[hold["class"]]
             for other in self.ordered_queue():
@@ -1215,6 +1718,26 @@ class GpuQueue:
             if not 10 <= value <= self.max_seconds_cap:
                 raise HTTPException(422, {"code": "invalid_max_runtime"})
             fields["max_seconds"] = value
+        if spec.get("deadline") is not None or spec.get("escalate_to") is not None:
+            current_class = fields.get("class", job["class"])
+            clearing = isinstance(spec.get("deadline"), str) and spec["deadline"].strip().lower() == "none"
+            probe = {"deadline": None if clearing else spec.get("deadline"), "escalate_to": spec.get("escalate_to") or job.get("escalate_to")}
+            deadline, escalate_to = self.check_deadline(probe, current_class, self.now())
+            if clearing:
+                fields["deadline"] = None
+            elif deadline is not None:
+                fields["deadline"] = deadline
+            if spec.get("escalate_to") is not None:
+                fields["escalate_to"] = escalate_to
+        if spec.get("window") is not None:
+            if not isinstance(spec["window"], str):
+                raise HTTPException(422, {"code": "invalid_field", "field": "window", "message": "must be a string"})
+            fields["run_window"] = None if spec["window"].strip().lower() == "none" else self.check_window(spec["window"])
+        if spec.get("retries") is not None:
+            retries = spec["retries"]
+            if isinstance(retries, bool) or not isinstance(retries, int) or not 0 <= retries <= MAX_RETRIES:
+                raise HTTPException(422, {"code": "invalid_retries", "retries": retries, "allowed": [0, MAX_RETRIES]})
+            fields["retries"] = retries
         if spec.get("note") is not None:
             fields["note"] = str(spec["note"])[:2000]
         if fields:
@@ -1227,8 +1750,8 @@ class GpuQueue:
             return
         if reservation_class == "now" and not self.broker._photo_reservation_busy(sorted(set(gpus)), include_waiting=False):
             view = self.card_snapshot()
-            jobs = {info["job_id"]: self.job(info["job_id"]) for info in view.values() if info["state"] == "queue" and "job_id" in info}
-            plan = plan_preemption(self.policy, "now", None, set(gpus), len(set(gpus)), view, jobs)
+            jobs = self.victim_jobs(view)
+            plan = plan_preemption(self.policy, "now", None, set(gpus), len(set(gpus)), view, jobs, **self.preempt_limits())
             for victim in plan["victims"]:
                 await self.preempt(victim, f"preempted for a now reservation by {owner}")
         for session, hold in list(self.holds.items()):
@@ -1272,6 +1795,7 @@ class GpuQueue:
             if set(hold["gpus"]) & cards and self.policy.can_release_hold("llm", hold["class"]):
                 await self.release_hold(session, "an LLM request needs the cards")
         for job in self.running_jobs():
+            job = self.effective_view(job)
             if job["state"] == "running" and self.policy.can_preempt("llm", job["class"], job["preemptible"]) and set(json.loads(job["cards"] or "[]")) & cards:
                 await self.preempt(job["id"], "an LLM request needs the cards")
 
@@ -1325,7 +1849,7 @@ class GpuQueue:
             raise
         except HTTPException as exc:
             self.event(job_id, "reservation_lost", detail=exc.detail if isinstance(exc.detail, dict) else str(exc.detail))
-            if job["state"] == "running" and job["preemptible"] and job["class"] == "background" and not self.reservation_alive(job["reservation_id"]):
+            if job["state"] == "running" and job["preemptible"] and self.started_class.get(job["id"], job["class"]) == "background" and not self.reservation_alive(job["reservation_id"]):
                 await self.preempt(job_id, "the cards were taken after the reservation expired")
             return False
         except Exception as exc:
@@ -1449,14 +1973,78 @@ class GpuQueue:
                     await self.preempt(job["id"], f"used {used} MiB on shared card {card} after declaring {job['vram_mb']} MiB, and the card has {free} MiB left; requeued without sharing")
                     break
 
+    def ntfy_topic(self):
+        return self.settings.get("ntfy_topic") or os.environ.get("GPUQ_NTFY_TOPIC") or read_topic(self.settings.get("ntfy_env_file") or "/etc/gpu-broker-ntfy.env")
+
+    def post_ntfy(self, title, message, priority):
+        topic = self.ntfy_topic()
+        if not topic:
+            raise RuntimeError("no ntfy topic: set ntfy_topic in [gpu_queue], GPUQ_NTFY_TOPIC in config/local/service.env, or make ntfy_env_file readable")
+        base = str(self.settings.get("ntfy_url") or "https://ntfy.sh").rstrip("/")
+        request = urllib.request.Request(f"{base}/{topic}", data=message.encode("utf-8"), method="POST", headers={"Title": title, "Priority": priority, "Tags": "warning"})
+        with urllib.request.urlopen(request, timeout=10):
+            pass
+
+    async def send_ntfy(self, title, message, priority="default"):
+        await asyncio.to_thread(self.post_ntfy, title, message, priority)
+
+    def warning_kinds(self, job, estimate, now):
+        kinds = []
+        if job.get("deadline") and misses_deadline(estimate, job["deadline"]):
+            kinds.append("deadline")
+        if now - max(job["submitted"], job.get("deadline_from") or 0) > self.warn_wait_seconds:
+            kinds.append("wait")
+        return kinds
+
+    async def check_warnings(self):
+        if not self.warn_enabled:
+            return
+        now = self.now()
+        if now - self.last_warn_check < self.warn_check_seconds:
+            return
+        self.last_warn_check = now
+        etas = self.eta_map()
+        for job in self.ordered_queue():
+            sent = set(filter(None, (job.get("warned") or "").split(",")))
+            for kind in self.warning_kinds(job, etas.get(job["id"]), now):
+                if kind in sent:
+                    continue
+                name = " ".join(str(job["name"]).split())[:60]
+                if kind == "deadline":
+                    estimate = etas[job["id"]]
+                    title = "GPU queue: deadline will be missed"
+                    message = f"Job {job['id']} \"{name}\" is estimated to finish {time.strftime('%d.%m %H:%M', time.localtime(estimate['finish']))}, after its deadline {time.strftime('%d.%m %H:%M', time.localtime(job['deadline']))}."
+                else:
+                    title = "GPU queue: job waits long"
+                    message = f"Job {job['id']} \"{name}\" has waited {int((now - max(job['submitted'], job.get('deadline_from') or 0)) // 3600)} h in the queue."
+                try:
+                    result = self.notifier(title, message, "default")
+                    if inspect.isawaitable(result):
+                        await result
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.event(job["id"], "warn_failed", warning=kind, error=str(exc)[:300])
+                    continue
+                sent.add(kind)
+                self.db.execute("UPDATE queue_jobs SET warned=? WHERE id=?", (",".join(sorted(sent)), job["id"]))
+                self.event(job["id"], "warning_sent", warning=kind)
+
     async def tick(self):
         async with self.lock:
             await self.refresh_probe()
             self.record_peaks()
             await self.watch_shared()
             await self.renew()
+            await self.send_signals()
             await self.reap()
             await self.expire_holds()
+            try:
+                await self.check_warnings()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.event(None, "warn_check_failed", error=repr(exc)[:300])
             await self.dispatch()
 
     async def run(self):
