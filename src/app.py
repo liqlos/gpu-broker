@@ -3997,6 +3997,56 @@ def hardware_facts():
             "where": where, "seats": spec.get("max_concurrency") or "several", "context": spec.get("max_context_tokens") or "the model limit", "agent_window": broker.default_agent_context(name) if spec.get("max_context_tokens") else "a share of the pool"}
 
 
+def _mcp_instructions(hardware):
+    instructions = (
+        f"Local GPU broker of the owner's machine ({hardware['machine']}). Clients should address the model by the stable alias `local` (GET /v1/models lists it with resolves_to, display_name, backend and context_length, the largest window one session can get); the broker maps it to whatever model runs on the cards, so a new engine or model needs no client changes. It serves {hardware['model']} by default: {hardware['label']} "
+        f"on {hardware['backend']}, {hardware['where']}, up to {hardware['seats']} requests decoded at once. "
+        "Call gpu_status or read broker://live for speed and the usable context pool. All seats are shared; when all are busy, new requests wait in order (nothing is lost). Repeated prefixes"
+        " come from the prompt cache, so reuse the same system prompt and history across turns. Call gpu_status first; it shows "
+        "whether the model is loaded, starting or idle and, per card, which model occupies it and who reserved it (a cold start "
+        "takes minutes and requests wait for it). Use gpu_agent_start or gpu_agents_start for coding agents (Pi in a Git "
+        "worktree), gpu_batch_submit for independent prompts, cloud_agent_start only when the user asks for cloud agents. "
+        "Reasoning: reasoning_level off, low, medium or xhigh (high and max are aliases of xhigh; the default is medium). Off "
+        "disables thinking; low, medium and xhigh pass the model's own effort levels low, high and xhigh (medium is high) and the"
+        " broker does not cap thinking separately. On the OpenAI-compatible endpoint /v1/chat/completions send reasoning_effort (none, low, "
+        "medium, high, xhigh, max) or reasoning_level; chat_template_kwargs.enable_thinking is overridden by the broker. "
+        "Sampling: leave temperature unset; the engine then uses the model's recommended sampling (model-specific defaults belong to the engine configuration). "
+        "gpu_agent_start, gpu_agents_start and each gpu_batch_submit item accept temperature from 0 to 2 only to override it (0 is greedy and makes reasoning loop until the output limit); for agents it overrides what the agent harness sends. Context is one shared pool per loaded model (measured at start; the broker "
+        f"hands out 95 percent); gpu_status context_grants shows what is free. Agents get a window of {hardware['agent_window']} tokens by default, one seat's share of the pool (pass "
+        f"context_length up to {hardware['context']} for more). A request whose prompt plus 4096 tokens of reply exceeds its window or the pool "
+        "gets HTTP 400 context_length_exceeded (OpenAI format), so OpenCode and other clients compact and retry; when only the "
+        "reply does not fit its window, max_tokens is lowered to the room left (at least 4096). When the pool or seats are busy, "
+        "the request waits for room (up to 15 minutes, then HTTP 409). n>1 and "
+        "strict tool schemas are rejected; /v1/responses is not served. Tools that "
+        "manage their own reservation (see the exceptions below) reserve GPU cards with gpu_reserve (some cards or all; disjoint "
+        "reservations may run at once): it unloads the models on those cards and is refused while work runs on them; while a card is reserved, requests for a model on it wait"
+        " or get a retryable 409, and a model on other cards keeps working. Renew with gpu_reservation_renew and give cards "
+        "back with gpu_release. Do not unload models, reserve cards for others or cancel jobs you did not start. "
+        "Settings per task type, task templates (prompt agent_task, forms F1-F5) and acceptance rules for local agents are in the resources broker://guidance/levels and broker://guidance/acceptance; measured speed, seats and pool in broker://live."
+    )
+    instructions += (
+        " GPU job queue: any non-LLM GPU work (training, evaluation, video, image or 3D generation, your own model servers) goes "
+        "through the queue, not through gpu_reserve: submit a shell command with the gpuq CLI (it records the Claude session id and"
+        " directory itself) or gpu_queue_submit, and it runs in a systemd user unit with CUDA_VISIBLE_DEVICES set when its cards are"
+        " free. Classes: now (the owner said it is urgent; preempts background jobs), normal (the owner waits for the result; the "
+        "default), background (an idea worth running only when nothing else needs the cards; it starts after the LLM has been idle"
+        " for 10 minutes and is preempted, SIGTERM then SIGKILL after its grace, and requeued, when an LLM request or a now job "
+        "needs the cards; it must resume from GPUQ_CHECKPOINT_DIR). Cards used by a process outside the broker (over the foreign memory limits in gpu_queue settings) are not handed out."
+        " When the job ends the cards stay held for the same session for hold_seconds (180 by default) so a quick follow-up starts"
+        " at once; jobs of other sessions with an equal or higher class and any LLM request end the hold. To get the result back "
+        "into the session run `gpuq wait <id>` as a background command (wake resume or auto, which restart the session by itself, is "
+        "off by default and untested). Prefer the gpuq CLI to gpu_queue_submit: the tool cannot see the Claude session, so there "
+        "is no hold and no wake. All gpuq options go before `--`; pass a compound command or one using $GPUQ_* as one single-quoted "
+        "string. --max is a hard kill per attempt (default 1h; a bare number is seconds), so always set it. A now job preempts "
+        "background jobs and a normal job preempts background jobs too; a normal job never preempts another normal job. If the "
+        "queue is unreachable do not fall back to gpu_reserve: tell the owner. Helper tools that manage their own reservation "
+        "are run as before and not "
+        "wrapped in a queue job; the queue sees their reservation and waits. A job may write a short summary to GPUQ_RESULT_FILE. gpu_queue_status shows cards, running and queued jobs "
+        "with the reason each waits."
+    )
+    return instructions
+
+
 HARDWARE = hardware_facts()
 MCP_INSTRUCTIONS = (
     f"Local GPU broker of the owner's machine ({HARDWARE['machine']}). Clients should address the model by the stable alias `local` (GET /v1/models lists it with resolves_to, display_name, backend and context_length, the largest window one session can get); the broker maps it to whatever model runs on the cards, so a new engine or model needs no client changes. It serves {HARDWARE['model']} by default: {HARDWARE['label']} "
@@ -4425,6 +4475,13 @@ async def config_reload():
         raise HTTPException(422, {"code": "invalid_config", "problems": exc.problems, "message": "The running configuration was not changed"}) from exc
     apply_network_config(CONFIG)
     broker.model_cache = {}
+    getattr(broker, "kv_capacity_by_instance", {}).clear()
+    getattr(broker, "kv_capacity_by_model", {}).clear()
+    getattr(broker, "backend_snapshots", {}).clear()
+    global HARDWARE, MCP_INSTRUCTIONS
+    HARDWARE = await asyncio.to_thread(hardware_facts)
+    MCP_INSTRUCTIONS = _mcp_instructions(HARDWARE)
+    mcp._mcp_server.instructions = MCP_INSTRUCTIONS
     return result
 
 
