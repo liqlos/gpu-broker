@@ -1,0 +1,104 @@
+# Evaluate the local model on this project
+
+You are a coding agent working in a project folder on a machine that runs the GPU broker (`gpu status` answers). Your job: find out which work of this project the local model behind the broker alias `local` does well enough to hand over, and write that down as rules in the project's `AGENTS.md`, so that every agent working here later delegates the right work and writes tasks the way that succeeds.
+
+The point is cost and speed: work done by the local model costs no cloud tokens and runs in parallel with you. Your own tokens are well spent on judgement (understanding the project, picking tasks, judging results, drawing rules), not on reading every file: look things up with search and read files in chunks.
+
+The rules you write must hold for the project's future work, not only for the tasks you measure. So the tasks must cover the kinds of work this project really has, and the rules must be stated in terms of kinds of work, sizes and how a task is written, not in terms of the measured tasks.
+
+Everything you produce lives in `.gpu-eval/` in the project folder; add `/<path to it from the repository root>/` to the repository's `.git/info/exclude` so it never gets committed. Every `gpu eval` subcommand below has `--help`; all take `--repo <project folder>` (default: the current directory) and run check commands from the project folder. Outcomes in `results.jsonl`: `pass`, `pass-flagged` (changed checks or constants, touched other files, or read the git history), `fail`, `agent-failed`, `unscored` (no `score`; you judge by reading).
+
+## 0. Check the ground
+
+- `gpu status`: the model is loaded or can load, and no other agents are running. The measurement runs one local agent at a time; if other agents are busy, tell the user and stop.
+- `gpu eval`: shows what is already measured here and with which model. If the `AGENTS.md` section is current for this model and the user did not ask to measure again, show it and stop. If it is stale (another model now) and tasks exist in `.gpu-eval/tasks/`, reuse them: go to step 3. If the project changed a lot since the tasks were picked, start from step 1.
+- Tell the user roughly how long it will take (each local run takes 10 to 60 minutes; twelve tasks with retries is an afternoon) and that the work can be interrupted and resumed.
+
+## 1. Understand the project
+
+Read `AGENTS.md` or `CLAUDE.md`, `README`, build and test files, the folder layout, plans or TODO files, and the history (`git log --oneline -300`, `git log --stat` over a sample). Then write `.gpu-eval/profile.md`, at most a page:
+
+- what the project is, languages, frameworks;
+- the command that runs its fast automated checks, run from the project folder; run it once now and note that it passes and how long it takes;
+- a regular expression for the paths of files that hold checks;
+- the main areas of the code;
+- the kinds of work of the last months with rough shares (fixes, features, refactors, tuning, content, tests, docs) and their usual size in lines and files;
+- what the project's own rules ask of agents (style, forbidden things, how to test).
+
+## 2. Pick the tasks
+
+Pick 10 to 14 tasks that together look like the project's real work: its areas, kinds and sizes in about the shares you found, plus two or three a size above the usual to find where the model stops coping. Leave out kinds of work you cannot score or judge.
+
+Prefer replaying past changes, because their checks judge objectively:
+
+1. `gpu eval candidates --tests '<regex>'` lists past commits that changed code together with check files, with size, kind and area.
+2. For a commit you want, `gpu eval validate <sha> --test '<command>' --tests '<regex>'` confirms its checks fail on the parent and pass on the commit, twice. Use only commits that pass this.
+
+Where the history has no usable commit for a kind of work that matters, write a task yourself against the current `HEAD`: a real, small improvement the project could use, with hidden checks you write (they must fail on `HEAD`; make sure they can pass) or, when no automated check fits, no score at all; you will then judge it by reading the result.
+
+For each task create `.gpu-eval/tasks/<id>/` with:
+
+- `task.md`: the text the local agent receives. Write it the way a good agent of this project would hand work over: the goal as the user or caller sees it, the files to change, the public names the checks call, concrete acceptance cases with numbers, the test command. Do not include solution code or describe the implementation. End with: "Do not read the git history (git log, git show, other branches or commits). Do not change or delete existing checks; if a check looks wrong, answer blocked. Commit when the test passes. Answer in at most 10 lines: done, partial or blocked, and what you did not do."
+- To learn what task wording works, write two or three tasks in a looser form (goal and acceptance only, no files) and mark them in `task.json`.
+- `task.json`:
+
+```json
+{
+  "title": "short title",
+  "source": "history or authored",
+  "commit": "sha of the replayed commit, for history tasks",
+  "base": "sha the agent starts from: the parent for history tasks, the current HEAD sha for authored ones",
+  "kind": "fix | feature | refactor | tuning | test | other",
+  "area": "area of the code",
+  "size": 1,
+  "lines": 40,
+  "spec": "full or loose",
+  "files": ["paths the agent may change, from the repository root"],
+  "test_command": "visible check the agent runs, from the repository root, e.g. cd app && pytest -q",
+  "hidden": [{"source": "hidden/<path>", "target": "<path from the repository root>"}],
+  "score": "hidden check command from the repository root; exit code 0 = pass; omit to judge by reading",
+  "timeout": 5400
+}
+```
+
+`size`: 1 up to 30 changed lines in 1 file, 2 up to 120 lines in up to 3 files, 3 up to 400 lines in up to 6 files, 4 larger. Hidden files go to `.gpu-eval/tasks/<id>/hidden/`; for history tasks take them from the commit (`git show <sha>:<path>`).
+
+## 3. Run them on the local model
+
+For each task, one at a time: `gpu eval task <id>`. It starts a local agent from `base`, waits for it (up to `timeout`), puts the hidden checks in place, scores, saves the patch to `.gpu-eval/runs/<agent>.patch` and appends a line to `.gpu-eval/results.jsonl` (outcome, minutes, tokens, flags, report path). It blocks for the whole run: run it in the background if your environment allows and wait for it to finish; do not poll in a tight loop.
+
+- After a run that did not cleanly pass, judge it (step 4), then run it once more with `--reasoning xhigh`: that is how failures are handled in daily use.
+- If most tasks pass on the first try, run three or four of them with `--reasoning low` to see whether the cheaper setting is enough.
+- `gpu eval` shows the progress at any time; after an interruption continue with the tasks that have no run yet.
+
+## 4. Judge every run
+
+For each line of `results.jsonl` for the current model, read the patch, the agent's last message (in the report JSON at `report`), the score output and the flags, and the task. Write `.gpu-eval/verdicts/<agent>.json`:
+
+```json
+{
+  "verdict": "solved | partial | failed",
+  "acceptable_as_is": true,
+  "fix_minutes": 0,
+  "failure": "none | misread the task | wrong place | broke other code | incomplete | gave up | timed out | tool trouble | changed the checks | read the history",
+  "notes": "one or two sentences: what went right or wrong, and what in the task text helped or misled"
+}
+```
+
+Be strict: green checks with wrong or fragile logic is `partial`; a run flagged for reading the git history or changing checks is `failed`. For tasks without a score your reading is the only judgement, so read the diff carefully.
+
+## 5. Draw the rules and write them
+
+From the verdicts, work out for this project:
+
+- which kinds of work and sizes the local model solves (count `acceptable_as_is` or a small fix), with the first-try rate and the rate after one retry;
+- at which reasoning level; whether low was enough;
+- how a task must be written to succeed here (compare full and loose tasks; what information the successful ones had);
+- what to keep away from it, and its typical mistakes the reviewer must look for;
+- typical minutes and tokens per task.
+
+Write `.gpu-eval/report.md` for people: the table of tasks, runs and verdicts, and the reasoning behind the rules.
+
+Write `.gpu-eval/conclusion.md`: the section for `AGENTS.md`, at most 40 lines, in the project's language for its docs, addressed to the agents who will work here. It starts with a heading such as `## Local model: what to delegate`, then one line saying when, with which model and on how many tasks it was measured, and that if `gpu status` shows another model behind `local` the rules are stale and `gpu eval` should be rerun. Then the rules: what to hand to a local agent (`gpu_agent_start` or `gpu agent start`) and with which settings, how to write the task (a short template that fits this project), the retry policy (one retry at xhigh, then a cloud subagent or yourself), what to keep, what to check when accepting (by tests and diff, never by the agent's summary). State rules in terms of kinds of work and sizes, so they apply to tasks nobody measured.
+
+Then `gpu eval write .gpu-eval/conclusion.md`: it replaces only the marked section of the project's `AGENTS.md` (or `CLAUDE.md` if only that exists) and labels it with the current model. Do not commit; tell the user what changed and show the section.

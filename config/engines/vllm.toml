@@ -1,0 +1,16 @@
+image = "vllm/vllm-openai@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286"
+container_port = 8000
+ipc_host = true
+shm_size = "16g"
+ulimits = ["memlock=-1:-1"]
+log_driver = "local"
+gpu = true
+stop_timeout = 60
+stop_timeout_seconds = 60
+start_timeout_seconds = 1200
+
+[environment]
+NCCL_P2P_DISABLE = "1"
+NCCL_CUMEM_ENABLE = "0"
+VLLM_USE_RUST_FRONTEND = "1"
+TRITON_CACHE_DIR = "/root/.cache/triton"

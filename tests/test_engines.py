@@ -1,0 +1,103 @@
+import unittest
+from unittest.mock import AsyncMock, MagicMock
+
+from fastapi import HTTPException
+
+from engines import ENGINES, engine_for, engine_named
+
+
+class Response:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self.payload
+
+
+class EngineTests(unittest.IsolatedAsyncioTestCase):
+    def test_known_engines_and_default(self):
+        self.assertEqual(sorted(ENGINES), ["llamacpp", "openai", "qengine", "vllm"])
+        self.assertEqual(engine_for({}).name, "vllm")
+        self.assertEqual(engine_named(None).name, "vllm")
+        self.assertEqual(engine_for({"backend": "openai"}).name, "openai")
+
+    def test_unknown_engine_is_a_configuration_error(self):
+        with self.assertRaises(HTTPException) as raised:
+            engine_for({"backend": "nosuch"})
+        self.assertEqual(raised.exception.detail["code"], "unknown_engine")
+
+    def test_openai_engine_uses_declared_limits(self):
+        spec = {"backend": "openai", "max_context_tokens": 1000, "max_concurrency": 3}
+        self.assertEqual(engine_for(spec).limits(spec), {"max-model-len": 1000, "max-num-seqs": 3})
+
+    async def test_openai_engine_capacity_is_ceiling_or_pool(self):
+        broker = MagicMock()
+        broker.config = {}
+        spec = {"backend": "openai", "max_context_tokens": 1000, "max_concurrency": 3}
+        engine = engine_for(spec)
+        self.assertEqual(await engine.kv_capacity(broker, {"name": "m"}, spec), 3000)
+        spec["kv_pool_tokens"] = 2000
+        self.assertEqual(await engine.kv_capacity(broker, {"name": "m"}, spec), 1900)
+
+    def test_vllm_limits_come_from_backend_parameters(self):
+        model = {"backend_parameters": ["--max-model-len=4096", "--max-num-seqs=8", "--other=1"]}
+        self.assertEqual(engine_for({}).limits({}, model), {"max-model-len": 4096, "max-num-seqs": 8})
+
+    async def test_openai_engine_counts_tokens_through_tokenizer(self):
+        broker = MagicMock()
+        broker.client.post = AsyncMock(return_value=Response({"count": 10}))
+        route = {"base_url": "http://x"}
+        lease = {"model_name": "m"}
+        count = await engine_for({"backend": "openai"}).count_prompt_tokens(broker, route, lease, {"messages": [{"role": "user", "content": "hi"}]}, "chat/completions")
+        self.assertEqual(count, 74)
+        self.assertEqual(broker.client.post.await_args.args[0], "http://x/tokenize")
+
+    async def test_tokenizer_failure_is_retryable_503(self):
+        broker = MagicMock()
+        broker.client.post = AsyncMock(return_value=Response({}))
+        with self.assertRaises(HTTPException) as raised:
+            await engine_for({"backend": "openai"}).count_prompt_tokens(broker, {"base_url": "http://x"}, {"model_name": "m"}, {"messages": [{"role": "user", "content": "hi"}]}, "chat/completions")
+        self.assertEqual(raised.exception.status_code, 503)
+
+    async def test_qengine_counts_tokens_through_anthropic_endpoint(self):
+        broker = MagicMock()
+        broker.client.post = AsyncMock(return_value=Response({"input_tokens": 10}))
+        body = {"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "function": {"name": "f", "arguments": "{\"a\": 1}"}}]}, {"role": "tool", "tool_call_id": "1", "content": "ok"}], "tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}], "reasoning_effort": "low"}
+        count = await engine_for({"backend": "qengine"}).count_prompt_tokens(broker, {"base_url": "http://x"}, {"model_name": "m"}, body, "chat/completions")
+        self.assertEqual(count, 74)
+        url, payload = broker.client.post.await_args.args[0], broker.client.post.await_args.kwargs["json"]
+        self.assertEqual(url, "http://x/v1/messages/count_tokens")
+        self.assertEqual(payload["messages"][1]["content"], [{"type": "tool_use", "id": "1", "name": "f", "input": {"a": 1}}])
+        self.assertEqual(payload["messages"][2]["content"][0]["type"], "tool_result")
+        self.assertEqual(payload["tools"][0]["name"], "f")
+        self.assertEqual(payload["reasoning_effort"], "low")
+
+    async def test_qengine_capacity_is_pool_minus_reserve_and_cached(self):
+        broker = MagicMock()
+        broker.config = {}
+        broker.kv_capacity_by_instance = {}
+        broker.route = AsyncMock(return_value={"base_url": "http://x"})
+        broker.client.get = AsyncMock(return_value=Response({"data": [{"id": "m", "max_model_len": 500000, "max_num_seqs": 4, "kv_pool_tokens": 1000000}]}))
+        spec = {"backend": "qengine", "served_model_id": "m", "max_context_tokens": 1048576, "max_concurrency": 4}
+        engine = engine_for(spec)
+        self.assertEqual(await engine.kv_capacity(broker, {"name": "m"}, spec), 950000)
+        self.assertEqual(await engine.kv_capacity(broker, {"name": "m"}, spec), 950000)
+        self.assertEqual(broker.client.get.await_count, 1)
+
+    def test_flags(self):
+        self.assertFalse(engine_for({"backend": "llamacpp"}).responses_api)
+        self.assertTrue(engine_for({"backend": "llamacpp"}).single_completion)
+        self.assertTrue(engine_for({}).responses_api)
+
+    def test_reasoning_dispatch(self):
+        body = engine_for({"backend": "llamacpp"}).apply_reasoning({}, "off", "chat/completions")
+        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
+        body = engine_for({"backend": "openai"}).apply_reasoning({"x": 1}, "xhigh", "chat/completions")
+        self.assertEqual(body, {"x": 1})
+
+
+if __name__ == "__main__":
+    unittest.main()
