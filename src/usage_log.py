@@ -93,7 +93,7 @@ class UsageLog:
                 path.unlink()
                 path = target
             files.append((day, path))
-        files.sort()
+        files = sorted(set(files))
         total = sum(path.stat().st_size for _, path in files)
         for day, path in files:
             if total <= self.cap_bytes or day >= today:

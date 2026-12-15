@@ -171,3 +171,5 @@ class QEngineImageCountTests(unittest.TestCase):
         error = httpx.HTTPStatusError("400", request=response.request, response=response)
         self.assertEqual(tokenizer_unavailable(error).detail["reason"], "backend_out_of_memory")
         self.assertEqual(tokenizer_unavailable(ValueError("x")).detail["reason"], "tokenizer_unavailable")
+        self.assertEqual(tokenizer_unavailable(ValueError("x")).headers["Retry-After"], "5")
+        self.assertEqual(tokenizer_unavailable(error).headers["Retry-After"], "5")

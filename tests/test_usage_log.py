@@ -5,6 +5,7 @@ import os
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import usage_log as ul
@@ -108,6 +109,22 @@ class StorageTests(unittest.TestCase):
             sink.maintain(now)
             self.assertEqual(sorted(p.name for p in d.iterdir()), [f"requests-{day(0)}.jsonl"])
 
+    def test_maintain_counts_a_merged_archive_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            now = time.time()
+            yesterday = ul.day_of(now - 86400)
+            gz = d / f"requests-{yesterday}.jsonl.gz"
+            with gzip.open(gz, "wb") as sink:
+                sink.write(os.urandom(3000))
+            (d / f"requests-{yesterday}.jsonl").write_text(json.dumps({"ts": now - 86400}) + "\n")
+            sink = ul.UsageLog(tmp)
+            real = Path.iterdir
+            with unittest.mock.patch.object(Path, "iterdir", lambda self: iter(sorted(real(self), key=lambda x: not x.name.endswith(".gz")))):
+                sink.cap_bytes = gz.stat().st_size * 3 // 2
+                sink.maintain(now)
+            self.assertTrue(gz.exists())
+
     def test_write_failure_logged_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             blocker = Path(tmp) / "file"
@@ -143,6 +160,34 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("SECRET-TEXT", json.dumps(row))
             seats = list(ul.read_records(tmp, "seats", today, today))
             self.assertEqual([item["event"] for item in seats], ["acquired", "released"])
+
+
+class EngineDownTests(unittest.IsolatedAsyncioTestCase):
+    async def test_connect_error_before_headers_is_503_with_retry_after_and_frees_state(self):
+        import httpx
+        from fastapi import HTTPException
+        with tempfile.TemporaryDirectory() as tmp:
+            broker = base.DirectRuntimeTests.make_broker(None)
+            broker.config.update({"usage_log_dir": tmp, "conversation_seats": 5, "agent_default_context_tokens": 1000, "container_runtime": {"models": {"qwen3.8-27b": {"backend": "vllm"}}}})
+            broker.model = AsyncMock(return_value={"id": "qwen3.8-27b", "name": "qwen3.8-27b", "replicas": 1, "ready_replicas": 1, "backend_parameters": ["--max-model-len=2048", "--max-num-seqs=8"]})
+            broker.kv_capacity_tokens = AsyncMock(return_value=100000)
+            broker.notify_session_end = MagicMock()
+            base.DirectRuntimeTests.add_lease(None, broker, "lease-0")
+            client = base.StreamClient(10, None)
+
+            async def refuse(*args, **kwargs):
+                raise httpx.ConnectError("All connection attempts failed")
+
+            client.send = refuse
+            broker.client = client
+            with self.assertRaises(HTTPException) as caught:
+                await broker.proxy("lease-0", {"messages": [{"role": "user", "content": "x"}], "stream": True}, None, seat_key="session:s")
+            broker.usage_log.flush()
+            self.assertEqual(caught.exception.status_code, 503)
+            self.assertEqual(caught.exception.headers["Retry-After"], "5")
+            self.assertEqual(caught.exception.detail["reason"], "backend_unavailable")
+            self.assertEqual(broker.inference_reservations, {})
+            self.assertEqual(broker.calls, {})
 
 
 if __name__ == "__main__":

@@ -1638,6 +1638,8 @@ class Broker:
         async with self.lock:
             self._expire_photo_reservation()
             self._expire_runtime_maintenance()
+            for lease_key in {call["lease_id"] for task, call in self.calls.items() if not task.done()}:
+                self.keep_lease_alive(lease_key)
             rows = self.db.execute("SELECT * FROM leases WHERE state IN ('starting','active','expiring') AND expires<=? ORDER BY created", (time.time(),)).fetchall()
             targets = [dict(row) for row in rows]
             ids = {row["id"] for row in targets}
@@ -2597,25 +2599,26 @@ class Broker:
             while not await request.is_disconnected():
                 await asyncio.sleep(0.05)
             return True
-        monitor_task = getattr(state, "codex_client_disconnect_monitor", None)
-        if monitor_task is None:
-            monitor_task = asyncio.create_task(self.monitor_client_disconnect(request, event))
-            state.codex_client_disconnect_monitor = monitor_task
-        if event.is_set():
-            return True
-        event_task = asyncio.create_task(event.wait())
-        try:
-            done, _ = await asyncio.wait({event_task, monitor_task}, return_when=asyncio.FIRST_COMPLETED)
-            if monitor_task in done:
-                await monitor_task
+        while True:
             if event.is_set():
                 return True
-            raise RuntimeError("client disconnect monitor stopped before disconnect")
-        finally:
-            if not event_task.done():
-                event_task.cancel()
-            with contextlib.suppress(BaseException):
-                await event_task
+            monitor_task = getattr(state, "codex_client_disconnect_monitor", None)
+            if monitor_task is None or monitor_task.done():
+                monitor_task = asyncio.create_task(self.monitor_client_disconnect(request, event))
+                state.codex_client_disconnect_monitor = monitor_task
+            event_task = asyncio.create_task(event.wait())
+            try:
+                done, _ = await asyncio.wait({event_task, monitor_task}, return_when=asyncio.FIRST_COMPLETED)
+                if event.is_set():
+                    return True
+                if monitor_task in done and not monitor_task.cancelled():
+                    monitor_task.result()
+                    raise RuntimeError("client disconnect monitor stopped before disconnect")
+            finally:
+                if not event_task.done():
+                    event_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await event_task
 
     async def monitor_client_disconnect(self, request, event):
         while not event.is_set():
@@ -2641,6 +2644,29 @@ class Broker:
         if monitor_task is not None:
             with contextlib.suppress(BaseException):
                 await monitor_task
+
+    @staticmethod
+    async def release_upstream(upstream):
+        node = upstream
+        for name in ("stream", "_stream", "_httpcore_stream", "_stream", "_connection"):
+            node = getattr(node, name, None)
+            if node is None:
+                break
+        count = getattr(node, "_request_count", None)
+        try:
+            await upstream.aclose()
+        finally:
+            if node is not None and getattr(getattr(node, "_state", None), "name", "") == "ACTIVE" and getattr(node, "_request_count", None) == count:
+                await node._response_closed()
+
+    @classmethod
+    async def close_upstream(cls, upstream):
+        closing = asyncio.ensure_future(cls.release_upstream(upstream))
+        try:
+            await asyncio.shield(closing)
+        except BaseException:
+            closing.add_done_callback(lambda task: task.cancelled() or task.exception())
+            raise
 
     async def send_until_client_disconnect_or_headers(self, lease_id, call_id, request, client_request):
         send_task = asyncio.create_task(self.client.send(client_request, stream=True))
@@ -2907,6 +2933,8 @@ class Broker:
                         break
                     except HTTPException as exc:
                         detail = exc.detail if isinstance(exc.detail, dict) else {}
+                        if detail.get("retryable") is False:
+                            raise
                         if detail.get("limiting_factor") in QUEUE_LIMITS:
                             wait_deadline = max(wait_deadline, wait_started + float(self.config.get("agent_max_queue_wait_seconds", 21600)))
                             self.keep_lease_alive(lease_id)
@@ -2950,7 +2978,10 @@ class Broker:
                 client_request.headers["X-QE-Session"] = seat_key or lease_id
             if ctx is not None:
                 ctx["sent"] = time.monotonic()
-            upstream = await self.send_until_client_disconnect_or_headers(lease_id, call_id, request, client_request)
+            try:
+                upstream = await self.send_until_client_disconnect_or_headers(lease_id, call_id, request, client_request)
+            except httpx.TransportError as exc:
+                raise HTTPException(503, {"reason": "backend_unavailable", "requested": {"operation": "inference"}, "available": {}, "limiting_factor": "backend_connection", "retryable": True, "alternatives": [{"action": "retry"}]}, headers={"Retry-After": "5"}) from exc
             if ctx is not None:
                 ctx["status"] = upstream.status_code
             if upstream.status_code >= 400:
@@ -3002,7 +3033,7 @@ class Broker:
                         raise
                 finally:
                     try:
-                        await upstream.aclose()
+                        await self.close_upstream(upstream)
                     finally:
                         state = getattr(request, "state", None) if request is not None else None
                         disconnect_event = getattr(state, "codex_client_disconnect_event", None) if state is not None else None
@@ -3021,7 +3052,7 @@ class Broker:
         except BaseException:
             if upstream is not None:
                 with contextlib.suppress(Exception):
-                    await upstream.aclose()
+                    await self.close_upstream(upstream)
             await self.close_client_disconnect_monitor(request)
             self.calls.pop(task, None)
             self.release_inference_reservation(reservation_id)
