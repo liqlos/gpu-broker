@@ -309,6 +309,28 @@ def cmd_stats(args):
         print(f"{name:26} {row['avg']:12.2f} {row['min']:12.2f} {row['max']:12.2f} {row['samples']:8d}")
 
 
+def cmd_usage(args):
+    import datetime
+    sys.path.insert(0, HERE)
+    import usage_log
+    today = datetime.date.today()
+    if args.day:
+        start = end = datetime.date.fromisoformat(args.day)
+    elif args.start:
+        start = datetime.date.fromisoformat(args.start)
+        end = datetime.date.fromisoformat(args.end) if args.end else today
+    else:
+        end = today
+        start = today - datetime.timedelta(days=args.days - 1)
+    directory = args.dir or os.path.join(ROOT, "var", "metrics")
+    data = usage_log.summarise(directory, start, end)
+    if args.json:
+        show(data)
+        print()
+    else:
+        print(usage_log.format_summary(data))
+
+
 def cmd_model_ls(args):
     status = call("/v1/status")
     for model in status.get("models") or []:
@@ -580,6 +602,13 @@ def build_parser():
     p = add("stats", cmd_stats, "metric summary")
     p.add_argument("--hours", type=float, default=24)
     p.add_argument("--day", action="store_const", const=24.0, dest="hours")
+    p = add("usage", cmd_usage, "request, seat and engine usage from var/metrics/*.jsonl (no broker call)")
+    p.add_argument("--day", help="one day, YYYY-MM-DD")
+    p.add_argument("--from", dest="start", help="first day, YYYY-MM-DD")
+    p.add_argument("--to", dest="end", help="last day, default today")
+    p.add_argument("--days", type=int, default=1, help="last N days including today (default 1)")
+    p.add_argument("--dir", help="metrics directory (default var/metrics)")
+    p.add_argument("--json", action="store_true")
     p = add("resources", cmd_resources, "who holds the cards; --as shows who would yield to a requester")
     p.add_argument("--as", dest="requester", choices=["now", "normal", "background", "llm"])
     p = add("docs", cmd_docs, "guidance for local agents from config/guidance.toml (markdown for AGENTS.md)")

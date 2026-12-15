@@ -2,6 +2,7 @@ import asyncio
 from typing import Literal
 import codecs
 import contextlib
+import copy
 import hashlib
 import json
 import os
@@ -17,7 +18,7 @@ import sys
 import threading
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from fractions import Fraction
 from pathlib import Path
@@ -43,10 +44,22 @@ from resources import Policy
 import agent_units
 import config_loader
 import metrics as metrics_module
+import usage_log as usage_module
 from engines import count_image_parts, engine_for, engine_named, llamacpp_template_body
 from reasoning import default_output_tokens, normalize_reasoning_level, normalize_temperature
 
-WAITABLE_LIMITS = ("measured_kv_capacity", "max_num_seqs", "owner_priority", "lease_sequence_limit")
+ENGINE_BUSY_CODES = ("engine_busy_protected", "engine_no_room")
+
+
+class EngineBusy(Exception):
+    def __init__(self, code, retry_after):
+        super().__init__(code)
+        self.code = code
+        self.retry_after = retry_after
+
+
+QUEUE_LIMITS = ("conversation_seats", "engine_busy_protected", "max_num_seqs", "measured_kv_capacity", "owner_priority", "lease_sequence_limit")
+WAITABLE_LIMITS = ("measured_kv_capacity", "max_num_seqs", "owner_priority", "lease_sequence_limit", "conversation_seats", "engine_busy_protected")
 from opencode_agent import agent_config, clean_config_home, cloud_agent_config, mcp_servers, parse_events, run_facts, web_server
 
 
@@ -629,12 +642,40 @@ class Broker:
         self.metrics.record(values, now)
         return values
 
+    async def sample_engine_snapshot(self):
+        name = getattr(self, "active_model", None)
+        if self.usage_log is None or not name or not getattr(self, "model_ready", False) or self.model_state != "ready" or not self.client:
+            return
+        spec = self.container_spec(name)
+        route = await self.route(name)
+        stats_url = spec.get("stats_url") or route["base_url"] + "/api/stats"
+        stats = None
+        try:
+            response = await self.client.get(stats_url, timeout=2)
+            if response.status_code == 200:
+                stats = response.json()
+        except (httpx.HTTPError, ValueError):
+            pass
+        entry = None
+        with contextlib.suppress(httpx.HTTPError, ValueError, StopIteration, TypeError):
+            response = await self.client.get(route["base_url"] + "/v1/models", timeout=2)
+            served = spec.get("served_model_id", name)
+            entry = next((item for item in response.json().get("data") or [] if item.get("id") == served), None)
+        if stats is None and entry is None:
+            return
+        self.usage_emit("engine", usage_module.engine_snapshot_record(name, stats, entry))
+
     async def monitor_metrics(self):
         interval = float(self.config.get("metrics_interval_seconds", 5))
         if interval <= 0:
             return
         last_rollup = 0.0
+        last_snapshot = 0.0
         while True:
+            if time.monotonic() - last_snapshot >= float(self.config.get("usage_snapshot_seconds", 60)):
+                last_snapshot = time.monotonic()
+                with contextlib.suppress(Exception):
+                    await self.sample_engine_snapshot()
             with contextlib.suppress(Exception):
                 await self.sample_metrics_once()
                 if time.monotonic() - last_rollup >= 3600:
@@ -1155,6 +1196,11 @@ class Broker:
         manager = globals().get("batch_manager")
         batches = list(getattr(manager, "tasks", {})) if manager is not None else []
         calls = list(self.calls.values())
+        seats = []
+        if include_waiting:
+            idle = float(self.config.get("conversation_idle_seconds", 900))
+            moment = time.monotonic()
+            seats = [key for key, seat in self.seats.items() if seat["inflight"] > 0 or moment - seat["last"] < idle]
         if gpus is not None and not set(self.gpu_indices) <= set(gpus):
             affected = {name for name in self.configured_models() if set(self.model_gpus(name)) & set(gpus)}
             default = next(iter(self.configured_models()), None)
@@ -1171,11 +1217,12 @@ class Broker:
             calls = [call for call in calls if lease_model(call.get("lease_id")) in affected]
             models_of = getattr(manager, "batch_models", None)
             batches = [batch_id for batch_id in batches if not callable(models_of) or set(models_of(batch_id)) & affected]
-            if jobs or leases or calls or batches:
-                return {"active_jobs": [row["id"] for row in jobs], "active_leases": [lease["id"] for lease in leases], "active_requests": len(calls), "active_batches": batches, "gpus": list(gpus), "affected_models": sorted(affected)}
+            seats = [key for key in seats if self.seats[key]["model"] in affected]
+            if jobs or leases or calls or batches or seats:
+                return {"active_jobs": [row["id"] for row in jobs], "active_leases": [lease["id"] for lease in leases], "active_requests": len(calls), "active_batches": batches, "gpus": list(gpus), "affected_models": sorted(affected), **({"active_seats": seats} if seats else {})}
             return None
-        if jobs or leases or calls or batches:
-            return {"active_jobs": [row["id"] for row in jobs], "active_leases": [lease["id"] for lease in leases], "active_requests": len(calls), "active_batches": batches}
+        if jobs or leases or calls or batches or seats:
+            return {"active_jobs": [row["id"] for row in jobs], "active_leases": [lease["id"] for lease in leases], "active_requests": len(calls), "active_batches": batches, **({"active_seats": seats} if seats else {})}
         return None
 
     @staticmethod
@@ -1601,6 +1648,8 @@ class Broker:
             for task, call in list(self.calls.items()):
                 if call["lease_id"] in ids:
                     task.cancel()
+            for lease_key in ids:
+                self.seat_drop(lease_key)
             jobs = self.db.execute("SELECT id,lease_id FROM agent_jobs WHERE lease_id IN ({}) AND state IN ('queued','acquiring','starting','running','cancel_requested')".format(",".join("?" for _ in ids) or "NULL"), tuple(ids)).fetchall() if ids else []
         tasks = []
         for job in jobs:
@@ -1932,14 +1981,14 @@ class Broker:
         agents = []
         for row in rows:
             requests = [item for item in calls if item["lease_id"] == row["lease_id"]]
-            agents.append({"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": self.public_job_state(row["state"]), "context_tokens": row["context_length"], "updated": row["updated"], "workspace": row["workspace"], "progress": row["progress"], "error": row["error"], "cpu_state": "running" if row["state"] in ("starting", "running", "acquiring") else row["state"], "active_inference_requests": len(requests), "inference_state": "active" if requests else "idle"})
+            agents.append({"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": self.public_job_state(row["state"]), "context_tokens": row["context_length"], "updated": row["updated"], "workspace": row["workspace"], "progress": row["progress"], "error": row["error"], "cpu_state": "running" if row["state"] in ("starting", "running", "acquiring") else row["state"], "active_inference_requests": len(requests), "inference_state": "active" if requests else "idle", "seat": self.seat_state(row["lease_id"])})
         backend = self.container_spec(model_name).get("backend", "vllm") if model_name else None
         load_capacity = (backend_load or {}).get("capacity") or {}
         grants = self.context_grant_snapshot(model_name, load_capacity.get("kv_capacity_tokens"), load_capacity.get("kv_page_tokens")) if model_name else {}
         photo = self._active_photo_reservation()
         maintenance = self._active_runtime_maintenance()
         artifacts = await self.artifact_report()
-        return {"artifacts": artifacts, "runtime": {"kind": self.config.get("runtime_backend", "docker"), "backend": backend, "distribution": self.config["container_runtime"].get("distribution", "native"), "available": self.docker_available, "error": self.runtime_error}, "backend_load": backend_load, "backend_load_error": backend_load_error, "backend_recovery": {"state": getattr(self, "backend_recovery_state", "idle"), "attempt": getattr(self, "backend_recovery_attempt", 0), "retry_after_monotonic": getattr(self, "backend_recovery_after", 0.0)}, "context_grants": grants, "models": models, "instances": instances, "leases": self.active_leases(), "windows_gpu": external, "managed_container_names": self._managed_container_names(), "admission": {"draining": bool(self.draining), "drain_owner_kind": "runtime_maintenance" if str(self.drain_owner or "").startswith("runtime-maintenance:") else ("photo_gpu_reservation" if self.drain_owner and self.drain_owner != "unload" else ("unload" if self.drain_owner == "unload" else None)), "photo_gpu_reservation": {"active": bool(photo), "owner": photo["owner"] if photo else None, "expires_at": photo["expires"] if photo else None, "gpus": photo["gpus"] if photo else None}, "gpu_reservations": [self._reservation_public(item) for item in self._active_photo_reservations()], "runtime_maintenance": {"active": bool(maintenance), "owner": maintenance["owner"] if maintenance else None, "expires_at": maintenance["expires"] if maintenance else None}, "active_batches": self._active_batch_ids()}, "cards": self.card_states(models), "capacity_estimate": capacity, "runtime_gpu_observation_error": getattr(self, "runtime_gpu_error", None), "external_growth_pressure": {"active": self.external_pressure_active, "affected_lease_ids": sorted(self.external_pressure_leases)}, "budget_revision": getattr(self, "budget_revision", 0), "model_state": self.model_state, "requires_profile_change": False, "agents": agents, "queue": [{"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": self.public_job_state(row["state"]), "context_tokens": row["context_length"], "created": row["created"]} for row in rows if row["state"] in ("queued", "acquiring")], "inference": {"active_requests": len(calls), "active_sequences": sum(int(item["choices"]) for item in calls), "reserved_tokens": sum(int(item["reserved_tokens"]) for item in calls)}}
+        return {"artifacts": artifacts, "runtime": {"kind": self.config.get("runtime_backend", "docker"), "backend": backend, "distribution": self.config["container_runtime"].get("distribution", "native"), "available": self.docker_available, "error": self.runtime_error}, "backend_load": backend_load, "backend_load_error": backend_load_error, "backend_recovery": {"state": getattr(self, "backend_recovery_state", "idle"), "attempt": getattr(self, "backend_recovery_attempt", 0), "retry_after_monotonic": getattr(self, "backend_recovery_after", 0.0)}, "context_grants": grants, "models": models, "instances": instances, "leases": self.active_leases(), "windows_gpu": external, "managed_container_names": self._managed_container_names(), "admission": {"draining": bool(self.draining), "drain_owner_kind": "runtime_maintenance" if str(self.drain_owner or "").startswith("runtime-maintenance:") else ("photo_gpu_reservation" if self.drain_owner and self.drain_owner != "unload" else ("unload" if self.drain_owner == "unload" else None)), "photo_gpu_reservation": {"active": bool(photo), "owner": photo["owner"] if photo else None, "expires_at": photo["expires"] if photo else None, "gpus": photo["gpus"] if photo else None}, "gpu_reservations": [self._reservation_public(item) for item in self._active_photo_reservations()], "runtime_maintenance": {"active": bool(maintenance), "owner": maintenance["owner"] if maintenance else None, "expires_at": maintenance["expires"] if maintenance else None}, "active_batches": self._active_batch_ids()}, "cards": self.card_states(models), "capacity_estimate": capacity, "runtime_gpu_observation_error": getattr(self, "runtime_gpu_error", None), "external_growth_pressure": {"active": self.external_pressure_active, "affected_lease_ids": sorted(self.external_pressure_leases)}, "budget_revision": getattr(self, "budget_revision", 0), "model_state": self.model_state, "requires_profile_change": False, "seats": self.seat_summary(), "agents": agents, "queue": [{"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": self.public_job_state(row["state"]), "context_tokens": row["context_length"], "created": row["created"]} for row in rows if row["state"] in ("queued", "acquiring")], "inference": {"active_requests": len(calls), "active_sequences": sum(int(item["choices"]) for item in calls), "reserved_tokens": sum(int(item["reserved_tokens"]) for item in calls)}}
 
     def backend_limits(self, model):
         models = (getattr(self, "config", {}).get("container_runtime") or {}).get("models") or {}
@@ -2008,7 +2057,147 @@ class Broker:
         }
         return HTTPException(409, detail, headers={"Retry-After": "5"} if retryable else None)
 
-    async def reserve_inference(self, lease_id, body, api, auto_output=False, counted=None):
+    @property
+    def seats(self):
+        return self.__dict__.setdefault("_seats", {})
+
+    @property
+    def seat_queue(self):
+        return self.__dict__.setdefault("_seat_queue", OrderedDict())
+
+    def seat_cap(self, limits):
+        return max(1, int(self.config.get("conversation_seats") or limits["max-num-seqs"]))
+
+    @property
+    def usage_log(self):
+        sink = self.__dict__.get("_usage_log", False)
+        if sink is False:
+            directory = self.config.get("usage_log_dir")
+            if not directory and self.config.get("state_dir") and self.config.get("usage_log", True):
+                directory = Path(self.config["state_dir"]) / "metrics"
+            sink = self.__dict__["_usage_log"] = usage_module.UsageLog(directory) if directory else None
+        return sink
+
+    def usage_emit(self, kind, record):
+        sink = self.usage_log
+        if sink is not None:
+            with contextlib.suppress(Exception):
+                sink.emit(kind, record)
+
+    def usage_seat_event(self, event, key, seat, now, idle=None):
+        if self.usage_log is not None:
+            self.usage_emit("seats", usage_module.seat_record(event, key, seat["model"], held_s=now - seat.get("since", now) if event != "acquired" else None, queue_len=len(self.seat_queue), seats=len(self.seats), idle_s=idle))
+
+    def seat_purge(self, now):
+        stale = float(self.config.get("seat_ticket_stale_seconds", 20))
+        for ticket in [t for t, item in self.seat_queue.items() if now - item["seen"] > stale or item["key"] in self.seats]:
+            del self.seat_queue[ticket]
+        idle = float(self.config.get("conversation_idle_seconds", 900))
+        if self.seat_queue:
+            idle = min(idle, float(self.config.get("conversation_idle_busy_seconds", 180)))
+        gone = [key for key, seat in self.seats.items() if seat["inflight"] == 0 and now - seat["last"] >= idle]
+        for key in gone:
+            seat = self.seats.pop(key)
+            self.seat_returning[key] = now
+            self.event(None, "SEAT_RECLAIMED", seat=key, idle_seconds=round(now - seat["last"], 1))
+            self.usage_seat_event("reclaimed", key, seat, now, idle=now - seat["last"])
+            self.notify_session_end(seat["model"], key)
+        for key in [k for k, t in self.seat_returning.items() if now - t > 21600]:
+            del self.seat_returning[key]
+        self.reap_orphan_calls(now)
+
+    def reap_orphan_calls(self, now):
+        grace = float(self.config.get("orphan_call_grace_seconds", 300))
+        for task, call in list(self.calls.items()):
+            if task.done() and call.get("reservation_id") and now - call.get("since", now) > grace:
+                self.calls.pop(task, None)
+                self.event(call.get("lease_id"), "CALL_ORPHANED", call=call["call_id"])
+                self.release_inference_reservation(call["reservation_id"])
+
+    @property
+    def seat_waiters(self):
+        return self.__dict__.setdefault("_seat_waiters", {})
+
+    def keep_lease_alive(self, lease_id):
+        horizon = float(self.config.get("agent_lease_ttl_seconds", 900))
+        row = self.db.execute("SELECT expires,state FROM leases WHERE id=?", (lease_id,)).fetchone()
+        if row is not None and row["state"] == "active" and row["expires"] - time.time() < horizon / 2:
+            self.db.execute("UPDATE leases SET expires=? WHERE id=?", (time.time() + horizon, lease_id))
+
+    @property
+    def seat_returning(self):
+        return self.__dict__.setdefault("_seat_returning", {})
+
+    def seat_blocked(self, key, ticket, cap, now, queue=True, front=False):
+        self.seat_purge(now)
+        if key in self.seats:
+            self.seat_queue.pop(ticket, None)
+            return False
+        if not queue:
+            return len(self.seats) >= cap or bool(self.seat_queue)
+        if ticket not in self.seat_queue:
+            returning = self.seat_returning.pop(key, None) is not None
+            self.seat_queue[ticket] = {"key": key, "seen": now, "rank": 0 if front else 1 if returning else 2}
+            ordered = sorted(self.seat_queue.items(), key=lambda entry: entry[1]["rank"])
+            self.seat_queue.clear()
+            self.seat_queue.update(ordered)
+        self.seat_queue[ticket]["seen"] = now
+        head = next(iter(self.seat_queue))
+        return len(self.seats) >= cap or head != ticket
+
+    def seat_state(self, lease_id):
+        if lease_id in self.seats:
+            return "active"
+        if any(item["key"] == lease_id for item in self.seat_queue.values()):
+            return "queued"
+        return "none"
+
+    def seat_summary(self):
+        return {"cap": int(self.config.get("conversation_seats") or max([int(spec.get("max_concurrency") or 1) for spec in self.config["container_runtime"].get("models", {}).values()] or [1])), "in_use": len(self.seats), "queued": len(self.seat_queue)}
+
+    def seat_take(self, key, ticket, model_name, lease_id, now):
+        self.seat_queue.pop(ticket, None)
+        fresh = key not in self.seats
+        seat = self.seats.setdefault(key, {"inflight": 0, "last": now, "since": now, "model": model_name, "lease_id": lease_id})
+        if fresh:
+            self.usage_seat_event("acquired", key, seat, now)
+        seat["inflight"] += 1
+        seat["last"] = now
+        return fresh
+
+    def seat_finished(self, key):
+        seat = self.seats.get(key)
+        if seat is not None:
+            seat["inflight"] = max(0, seat["inflight"] - 1)
+            seat["last"] = time.monotonic()
+
+    def seat_drop(self, key):
+        seat = self.seats.pop(key, None)
+        if seat is not None:
+            self.event(None, "SEAT_RELEASED", seat=key)
+            self.usage_seat_event("released", key, seat, time.monotonic())
+            self.notify_session_end(seat["model"], key)
+            self.revise_budget()
+
+    def seat_drop_idle(self, key):
+        seat = self.seats.get(key)
+        if seat is not None and seat["inflight"] == 0 and not any(call["lease_id"] == key for call in self.calls.values()):
+            self.seat_drop(key)
+
+    def notify_session_end(self, model_name, key):
+        async def send():
+            with contextlib.suppress(Exception):
+                endpoint = await self.route(model_name)
+                response = await self.client.post(endpoint["base_url"] + "/v1/qe/session/finish", json={"session": key}, timeout=httpx.Timeout(5, connect=2))
+                if self.usage_log is not None:
+                    self.usage_emit("seats", usage_module.seat_record("finish_sent", key, model_name, queue_len=len(self.seat_queue), seats=len(self.seats)) | {"status": getattr(response, "status_code", None)})
+        with contextlib.suppress(RuntimeError):
+            task = asyncio.get_running_loop().create_task(send())
+            self.background_notes = getattr(self, "background_notes", set())
+            self.background_notes.add(task)
+            task.add_done_callback(self.background_notes.discard)
+
+    async def reserve_inference(self, lease_id, body, api, auto_output=False, counted=None, seat_key=None):
         lease = self.lease(lease_id)
         route = await self.route(lease["model_name"])
         engine = engine_named(route.get("backend"))
@@ -2026,6 +2215,10 @@ class Broker:
         limits = self.backend_limits(model)
         lease_limit = int(lease["context_length"] or limits["max-model-len"])
         lease_limit = min(lease_limit, int(limits["max-model-len"]))
+        if lease["context_mode"] == "remaining":
+            lease_limit = min(lease_limit, self.default_agent_context(lease["model_name"], lease_limit))
+        if counted is not None:
+            counted["window"] = lease_limit
         output_value = body.get("max_output_tokens", body.get("max_completion_tokens", body.get("max_tokens")))
         try:
             output_tokens = int(output_value if output_value is not None else self.config.get("default_inference_output_tokens", 1024))
@@ -2057,8 +2250,13 @@ class Broker:
             min_output = min(output_tokens, min_clip)
             if choices == 1 and prompt_tokens + output_tokens > overflow_limit and overflow_limit - prompt_tokens >= min_output:
                 output_tokens = overflow_limit - prompt_tokens
-            request_total = prompt_tokens + output_tokens * choices
+            admission_output = min(output_tokens, max(1, int(self.config.get("admission_output_tokens", 8192))))
+            request_total = prompt_tokens + admission_output * choices
             limiting_factor = None
+            seat = seat_key or lease_id
+            ticket = (counted if counted is not None else {}).setdefault("seat_ticket", f"seat:{seat}")
+            now_s = time.monotonic()
+            seat_blocked = self.seat_blocked(seat, ticket, self.seat_cap(limits), now_s, queue=counted is not None, front=lease["owner"] == "OpenCode owner")
             if prompt_tokens + min_output > overflow_limit:
                 limiting_factor = "lease_context" if overflow_limit == lease_limit else "engine_context" if overflow_limit == int(limits["max-model-len"]) else "kv_pool"
             elif prompt_tokens + output_tokens > lease_limit:
@@ -2073,6 +2271,8 @@ class Broker:
                 limiting_factor = "lease_sequence_limit"
             elif active_sequences + choices > max_sequences or (not interactive and other_sequences + choices > max_sequences - reserved_seats):
                 limiting_factor = "max_num_seqs"
+            elif seat_blocked:
+                limiting_factor = "conversation_seats"
             if limiting_factor in ("lease_context", "engine_context", "kv_pool"):
                 message = f"This model's maximum context length is {overflow_limit} tokens. However, you requested {prompt_tokens + output_tokens} tokens ({prompt_tokens} in the messages, {output_tokens} in the completion). Please reduce the length of the messages or completion."
                 raise HTTPException(400, {"error": {"message": message, "type": "invalid_request_error", "param": "messages", "code": "context_length_exceeded"}, "code": "context_length_exceeded", "limiting_factor": limiting_factor, "requested": {"input_tokens": prompt_tokens, "output_tokens": output_tokens}, "available": {"context_tokens": overflow_limit, "lease_context_tokens": lease_limit, "kv_capacity_tokens": kv_capacity, "max_model_len": int(limits["max-model-len"])}, "retryable": False})
@@ -2100,12 +2300,18 @@ class Broker:
             else:
                 body["max_tokens"] = output_tokens
             call_id = uuid.uuid4().hex
-            self.inference_reservations[call_id] = {"lease_id": lease_id, "input_tokens": prompt_tokens, "output_tokens": output_tokens, "choices": choices, "reserved_tokens": request_total, "interactive": interactive}
+            fresh_seat = self.seat_take(seat, ticket, lease["model_name"], lease_id, now_s)
+            self.inference_reservations[call_id] = {"lease_id": lease_id, "input_tokens": prompt_tokens, "output_tokens": output_tokens, "choices": choices, "reserved_tokens": request_total, "interactive": interactive, "seat": seat, "oneshot": bool(fresh_seat and not body.get("tools"))}
             self.revise_budget()
             return call_id, prompt_tokens, output_tokens, request_total
 
     def release_inference_reservation(self, call_id):
-        if self.inference_reservations.pop(call_id, None) is not None:
+        item = self.inference_reservations.pop(call_id, None)
+        if item is not None:
+            self.seat_finished(item.get("seat"))
+            held = self.seats.get(item.get("seat"))
+            if item.get("oneshot") and held is not None and held["inflight"] == 0:
+                self.seat_drop(item["seat"])
             self.revise_budget()
 
     def check_model_capacity(self, model, capacity):
@@ -2361,6 +2567,7 @@ class Broker:
         async with self.lock:
             self.db.execute("UPDATE leases SET state='released',updated=? WHERE id=?", (time.time(), lease_id))
             self.event(lease_id, "LEASE_RELEASED")
+            self.seat_drop(lease_id)
             if not self.active_leases():
                 self.last_model_activity = time.monotonic()
             self.revise_budget()
@@ -2530,7 +2737,123 @@ class Broker:
                 with contextlib.suppress(BaseException):
                     await disconnect_task
 
-    async def proxy(self, lease_id, body, request, api="chat/completions"):
+    @staticmethod
+    def first_frame_busy_code(held):
+        lines = [line for line in b"".join(held).decode("utf-8", "replace").splitlines() if line.strip() and not line.startswith(":")]
+        data = next((line for line in lines if line.startswith("data:")), None)
+        if data is None:
+            return False, None
+        try:
+            error = json.loads(data[5:].strip()).get("error")
+        except (ValueError, AttributeError):
+            return True, None
+        code = error.get("code") if isinstance(error, dict) else None
+        return True, code if isinstance(code, str) and (code.startswith("engine_busy") or code == "engine_no_room") else None
+
+    async def peek_engine_refusal(self, source):
+        iterator = source.__aiter__()
+        held = []
+        pending = None
+        busy = None
+        deadline = time.monotonic() + float(self.config.get("stream_busy_peek_seconds", 20))
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if pending is None:
+                pending = asyncio.ensure_future(iterator.__anext__())
+            done, _ = await asyncio.wait({pending}, timeout=remaining)
+            if not done:
+                break
+            try:
+                chunk = pending.result()
+            except StopAsyncIteration:
+                pending = None
+                break
+            except BaseException:
+                pending = None
+                raise
+            pending = None
+            held.append(chunk)
+            seen, busy = self.first_frame_busy_code(held)
+            if seen:
+                break
+        if busy is not None:
+            with contextlib.suppress(BaseException):
+                await source.aclose()
+            return busy, None
+
+        async def rest():
+            for chunk in held:
+                yield chunk
+            if pending is not None:
+                try:
+                    yield await pending
+                except StopAsyncIteration:
+                    return
+            async for chunk in iterator:
+                yield chunk
+
+        return None, rest()
+
+    def usage_context(self, lease_id, body, request, api, seat_key):
+        if self.usage_log is None:
+            return None
+        try:
+            model = self.lease(lease_id)["model_name"]
+        except Exception:
+            model = None
+        client = "batch" if request is None else "direct" if seat_key else "agent"
+        return {"start": time.monotonic(), "model": model, "client": client, "session": usage_module.session_hash(seat_key or lease_id), "lease_id": lease_id, "api": api, "stream": bool(body.get("stream")), "queue_wait": 0.0, "retries": 0, "status": None}
+
+    def usage_finish(self, ctx, scanner=None, **fields):
+        if ctx is None or ctx.get("done"):
+            return
+        ctx["done"] = True
+        ctx.update(fields)
+        with contextlib.suppress(Exception):
+            if scanner is not None:
+                scanner.close()
+            self.usage_emit("requests", usage_module.build_request_record(ctx, scanner))
+
+    def usage_failure(self, ctx, exc):
+        if isinstance(exc, HTTPException):
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            inner = detail.get("error") if isinstance(detail.get("error"), dict) else {}
+            self.usage_finish(ctx, status=exc.status_code, error_code=str(detail.get("code") or inner.get("code") or detail.get("reason") or exc.status_code))
+        elif isinstance(exc, asyncio.CancelledError):
+            self.usage_finish(ctx, finish_override="cancelled" if ctx and ctx.get("client") == "batch" else "client_gone")
+        else:
+            self.usage_finish(ctx, status=500, error_code=type(exc).__name__)
+
+    async def proxy(self, lease_id, body, request, api="chat/completions", seat_key=None):
+        deadline = time.monotonic() + float(self.config.get("inference_capacity_wait_seconds", 900))
+        queue_deadline = time.monotonic() + float(self.config.get("agent_max_queue_wait_seconds", 21600))
+        attempt = 0
+        ctx = self.usage_context(lease_id, body, request, api, seat_key)
+        try:
+            while True:
+                try:
+                    response = await self.proxy_once(lease_id, copy.deepcopy(body) if attempt else body, request, api, seat_key, deadline, ctx)
+                    if not isinstance(response, StreamingResponse):
+                        self.usage_finish(ctx, status=response.status_code)
+                    return response
+                except EngineBusy as busy:
+                    attempt += 1
+                    if ctx is not None:
+                        ctx["retries"] += 1
+                    changed = self.capacity_changed
+                    remaining = queue_deadline - time.monotonic()
+                    self.keep_lease_alive(lease_id)
+                    if remaining <= 0 or (request is not None and await request.is_disconnected()):
+                        raise HTTPException(409, {"code": busy.code, "reason": busy.code, "requested": {"operation": "inference"}, "available": {}, "limiting_factor": "engine_busy_protected", "retryable": True, "alternatives": [{"action": "retry_when_capacity_is_available"}]}, headers={"Retry-After": "5"})
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(changed.wait(), timeout=min(max(1.0, busy.retry_after), remaining))
+        except BaseException as exc:
+            self.usage_failure(ctx, exc)
+            raise
+
+    async def proxy_once(self, lease_id, body, request, api, seat_key, deadline, ctx=None):
         row = self.lease(lease_id)
         if row["kind"] != "agent" or row["state"] != "active":
             raise HTTPException(409, "Agent lease is not active for inference")
@@ -2569,19 +2892,29 @@ class Broker:
             agent_temperature = getattr(self, "agent_temperatures", {}).get(lease_id)
             if agent_temperature is not None:
                 body["temperature"] = agent_temperature
-            wait_deadline = time.monotonic() + float(self.config.get("inference_capacity_wait_seconds", 900))
+            wait_deadline = deadline
             counted = {}
             owner_waiting = False
+            requested_output = body.get("max_output_tokens", body.get("max_completion_tokens", body.get("max_tokens")))
+            wait_started = time.monotonic()
+            waiting_ticket = f"seat:{seat_key or lease_id}"
+            self.seat_waiters[waiting_ticket] = self.seat_waiters.get(waiting_ticket, 0) + 1
             try:
                 while True:
                     changed = self.capacity_changed
                     try:
-                        reservation_id, input_tokens, output_tokens, reserved_tokens = await self.reserve_inference(lease_id, body, api, auto_output=auto_output and lease_id in getattr(self, "agent_output_limits", {}), counted=counted)
+                        reservation_id, input_tokens, output_tokens, reserved_tokens = await self.reserve_inference(lease_id, body, api, auto_output=auto_output and lease_id in getattr(self, "agent_output_limits", {}), counted=counted, seat_key=seat_key)
                         break
                     except HTTPException as exc:
                         detail = exc.detail if isinstance(exc.detail, dict) else {}
+                        if detail.get("limiting_factor") in QUEUE_LIMITS:
+                            wait_deadline = max(wait_deadline, wait_started + float(self.config.get("agent_max_queue_wait_seconds", 21600)))
+                            self.keep_lease_alive(lease_id)
                         remaining = wait_deadline - time.monotonic()
-                        if exc.status_code != 409 or detail.get("limiting_factor") not in WAITABLE_LIMITS or remaining <= 0 or (request is not None and await request.is_disconnected()):
+                        if request is not None and await request.is_disconnected():
+                            counted["seat_keep"] = True
+                            raise
+                        if exc.status_code != 409 or detail.get("limiting_factor") not in WAITABLE_LIMITS or remaining <= 0:
                             raise
                         if not owner_waiting and row["owner"] in self.config.get("interactive_owners", ["OpenCode owner"]) and detail.get("limiting_factor") == "measured_kv_capacity":
                             owner_waiting = True
@@ -2589,11 +2922,19 @@ class Broker:
                         with contextlib.suppress(asyncio.TimeoutError):
                             await asyncio.wait_for(changed.wait(), timeout=min(5.0, remaining))
             finally:
+                self.seat_waiters[waiting_ticket] -= 1
+                if self.seat_waiters[waiting_ticket] <= 0:
+                    del self.seat_waiters[waiting_ticket]
+                    if not counted.get("seat_keep"):
+                        self.seat_queue.pop(counted.get("seat_ticket"), None)
                 if owner_waiting:
                     self.owner_waiting -= 1
                     self.revise_budget()
             call_id = reservation_id
-            self.calls[task] = {"lease_id": lease_id, "call_id": call_id, "reservation_id": reservation_id}
+            self.calls[task] = {"lease_id": lease_id, "call_id": call_id, "reservation_id": reservation_id, "since": time.monotonic()}
+            if ctx is not None:
+                ctx["queue_wait"] += time.monotonic() - wait_started
+                ctx.update(prompt_tokens=input_tokens, max_requested=requested_output, max_granted=output_tokens, window=counted.get("window"))
         except BaseException:
             self.calls.pop(task, None)
             if reservation_id:
@@ -2605,14 +2946,36 @@ class Broker:
             endpoint = await self.route(row["model_name"])
             suffix = "/v1/responses" if api == "responses" else "/v1/chat/completions"
             client_request = self.client.build_request("POST", endpoint["base_url"] + suffix, json=body, timeout=httpx.Timeout(1800, connect=5))
+            with contextlib.suppress(AttributeError, TypeError):
+                client_request.headers["X-QE-Session"] = seat_key or lease_id
+            if ctx is not None:
+                ctx["sent"] = time.monotonic()
             upstream = await self.send_until_client_disconnect_or_headers(lease_id, call_id, request, client_request)
+            if ctx is not None:
+                ctx["status"] = upstream.status_code
             if upstream.status_code >= 400:
                 content = await upstream.aread()
                 await upstream.aclose()
                 await self.close_client_disconnect_monitor(request)
                 self.calls.pop(task, None)
                 self.release_inference_reservation(reservation_id)
-                return JSONResponse(status_code=upstream.status_code, content=json.loads(content) if content.startswith(b"{") else {"error": content.decode("utf-8", "replace")[:1000]})
+                payload = json.loads(content) if content.startswith(b"{") else {"error": content.decode("utf-8", "replace")[:1000]}
+                busy_code = ((payload.get("error") or {}).get("code") if isinstance(payload.get("error"), dict) else None) or payload.get("code")
+                if upstream.status_code == 503 and busy_code in ENGINE_BUSY_CODES:
+                    try:
+                        retry_after = float(upstream.headers.get("retry-after", 5))
+                    except ValueError:
+                        retry_after = 5.0
+                    raise EngineBusy(busy_code, retry_after)
+                if ctx is not None:
+                    ctx["error_code"] = str(busy_code or upstream.status_code)
+                return JSONResponse(status_code=upstream.status_code, content=payload)
+
+            source = self.stream_until_client_disconnect(lease_id, call_id, request, upstream)
+            if body.get("stream") and upstream.status_code == 200:
+                busy_code, source = await self.peek_engine_refusal(source)
+                if busy_code is not None:
+                    raise EngineBusy(busy_code, 5.0)
 
             async def stream():
                 stream_task = asyncio.current_task()
@@ -2620,13 +2983,18 @@ class Broker:
                 if call:
                     self.calls[stream_task] = call
                 finished = False
+                scanner = usage_module.ResponseScanner() if ctx is not None else None
+                interrupted = False
                 try:
                     if self.lease(lease_id)["state"] != "active":
                         return
-                    async for chunk in self.stream_until_client_disconnect(lease_id, call_id, request, upstream):
+                    async for chunk in source:
+                        if scanner is not None:
+                            scanner.feed(chunk)
                         yield chunk
                     finished = True
                 except (httpx.HTTPError, OSError):
+                    interrupted = True
                     if body.get("stream"):
                         error = {"error": {"code": "backend_interrupted", "message": "The model backend stopped during this stream"}}
                         yield ("event: error\ndata: " + json.dumps(error, ensure_ascii=False) + "\n\n").encode("utf-8")
@@ -2641,6 +3009,10 @@ class Broker:
                         if not finished and disconnect_event is not None and disconnect_event.is_set():
                             self.record_client_disconnect(lease_id, call_id, request, "upstream_body")
                         await self.close_client_disconnect_monitor(request)
+                        if ctx is not None:
+                            gone = not finished and disconnect_event is not None and disconnect_event.is_set()
+                            override = None if finished else "error" if interrupted else "client_gone" if gone else "cancelled"
+                            self.usage_finish(ctx, scanner, finish_override=override, error_code="backend_interrupted" if interrupted else None)
                         self.calls.pop(stream_task, None)
                         self.release_inference_reservation(reservation_id)
 
@@ -3159,6 +3531,8 @@ class Broker:
                 output_path = [out_text]
                 error_tail[0] = (out_text + err_text)[-4000:]
                 detached = False
+                if not shared_lease_id:
+                    self.seat_drop_idle(lease_id)
             else:
                 process = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, cwd=str(worktree_path), env=agent_env, start_new_session=True)
                 self.agent_processes[agent_id] = process
@@ -3177,6 +3551,8 @@ class Broker:
                     await self.renew(lease_id, lease_ttl)
                 return_code = await waiter
                 await asyncio.gather(*capture_tasks)
+                if not shared_lease_id:
+                    self.seat_drop_idle(lease_id)
             result, event_error = parse_events("".join(output_path))
             row = self.lease(lease_id)
             test_error = None
@@ -3242,6 +3618,7 @@ class Broker:
                     getattr(self, "agent_temperatures", {}).pop(lease_id, None)
                     getattr(self, "agent_output_limits", {}).pop(lease_id, None)
                 if lease_id and not shared_lease_id:
+                    self.seat_drop_idle(lease_id)
                     with contextlib.suppress(Exception):
                         row = self.lease(lease_id)
                         if row["state"] in ("active", "starting"):
@@ -3728,7 +4105,7 @@ async def gpu_status():
     agents = []
     for row in jobs:
         requests = [item for item in active if item["lease_id"] == row["lease_id"]]
-        agents.append({"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": broker.public_job_state(row["state"]), "context_tokens": row["context_length"], "context_mode": row["context_mode"], "updated": row["updated"], "workspace": row["workspace"], "progress": row["progress"], "error": row["error"], "cpu_state": "running" if row["state"] in ("starting", "running", "acquiring") else row["state"], "active_inference_requests": len(requests), "inference_state": "active" if requests else "idle"})
+        agents.append({"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": broker.public_job_state(row["state"]), "context_tokens": row["context_length"], "context_mode": row["context_mode"], "updated": row["updated"], "workspace": row["workspace"], "progress": row["progress"], "error": row["error"], "cpu_state": "running" if row["state"] in ("starting", "running", "acquiring") else row["state"], "active_inference_requests": len(requests), "inference_state": "active" if requests else "idle", "seat": broker.seat_state(row["lease_id"])})
     grants = broker.context_grant_snapshot(name, kv_capacity, int((getattr(broker, "backend_snapshots", {}).get(((model or {}).get("container") or {}).get("Id") or name, {}).get("capacity") or {}).get("kv_page_tokens") or 1)) if name else {}
     return {
         "service_state": "draining" if broker.draining else model_state,
@@ -4115,6 +4492,30 @@ async def local_models():
     return {"object": "list", "data": entries}
 
 
+SESSION_HEADERS = ("x-session-affinity", "x-session-id", "x-conversation-id", "x-opencode-session")
+SESSION_BODY_KEYS = ("session_id", "conversation_id", "prompt_cache_key", "user")
+
+
+def session_key(request, body):
+    headers = getattr(request, "headers", None) or {}
+    for name in SESSION_HEADERS:
+        value = headers.get(name)
+        if value:
+            return "session:" + str(value)[:128]
+    for name in SESSION_BODY_KEYS:
+        value = body.get(name)
+        if isinstance(value, str) and value:
+            return "session:" + value[:128]
+    messages = [m for m in body.get("messages") or [] if isinstance(m, dict)]
+    first_system = next((m.get("content") for m in messages if m.get("role") in ("system", "developer")), None)
+    first_user = next((m.get("content") for m in messages if m.get("role") == "user"), None)
+    digest = hashlib.sha1()
+    for part in (first_system, first_user):
+        digest.update(hashlib.sha1(json.dumps(part, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8", "replace")).digest())
+    digest = digest.hexdigest()
+    return "session:" + digest[:24]
+
+
 @app.post("/v1/chat/completions")
 async def local_chat_completions(body: dict, request: Request):
     model_name = broker.canonical_model(body.get("model"))
@@ -4126,14 +4527,15 @@ async def local_chat_completions(body: dict, request: Request):
     body["reasoning_level"] = normalize_reasoning_level(effort, (((broker.config.get("container_runtime") or {}).get("models") or {}).get(model_name) or {}).get("default_reasoning_level", broker.config.get("default_reasoning_level", "medium")))
     owner = "OpenCode owner" if request is not None and request.headers.get("x-broker-seat", "").lower() == "owner" else "OpenAI-compatible client"
     lease_request = LeaseRequest(owner=owner, kind="agent", model_name=model_name, context_mode="remaining", ttl_seconds=1800)
+    seat = session_key(request, body)
     if not body.get("stream"):
         lease = await broker.acquire_waiting(lease_request)
-        return await run_with_lease(lease["lease_id"], body, request)
+        return await run_with_lease(lease["lease_id"], body, request, seat)
     task = asyncio.ensure_future(broker.acquire_waiting(lease_request))
     await asyncio.wait({task}, timeout=2.0)
     if task.done():
         lease = task.result()
-        return await run_with_lease(lease["lease_id"], body, request)
+        return await run_with_lease(lease["lease_id"], body, request, seat)
 
     def sse(payload):
         return ("data: " + json.dumps(payload, ensure_ascii=False) + "\n\n").encode("utf-8")
@@ -4163,7 +4565,7 @@ async def local_chat_completions(body: dict, request: Request):
                 lease_id = task.result()["lease_id"]
                 elapsed = int(time.monotonic() - started)
                 yield progress(f"[broker] model ready after {elapsed // 60}:{elapsed % 60:02d}, generating the answer.")
-                response = await broker.proxy(lease_id, body, request)
+                response = await broker.proxy(lease_id, body, request, seat_key=seat)
             except HTTPException as exc:
                 yield error_frame(exc)
                 yield b"data: [DONE]\n\n"
@@ -4194,9 +4596,9 @@ async def local_chat_completions(body: dict, request: Request):
     return StreamingResponse(loading_stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-async def run_with_lease(lease_id, body, request):
+async def run_with_lease(lease_id, body, request, seat_key=None):
     try:
-        response = await broker.proxy(lease_id, body, request)
+        response = await broker.proxy(lease_id, body, request, seat_key=seat_key)
         if isinstance(response, StreamingResponse):
             upstream_iterator = response.body_iterator
 

@@ -70,11 +70,12 @@ class DockerRuntime:
         inspected = await self.run("inspect", *ids)
         return json.loads(inspected)
 
-    async def start(self, name, image, command, port, mounts=(), environment=None, labels=None, gpu=True, ipc_host=False, log_driver=None, ulimits=(), shm_size=None, stop_timeout=None, gpu_device=None):
+    async def start(self, name, image, command, port, mounts=(), environment=None, labels=None, gpu=True, ipc_host=False, log_driver=None, ulimits=(), shm_size=None, stop_timeout=None, gpu_device=None, extra_ports=()):
         specification = {
             "image": image,
             "command": list(map(str, command)),
             "port": [int(port[0]), int(port[1])],
+            **({"extra_ports": [[int(h), int(c)] for h, c in extra_ports]} if extra_ports else {}),
             "mounts": list(mounts),
             "environment": environment or {},
             "labels": labels or {},
@@ -124,6 +125,8 @@ class DockerRuntime:
         if stop_timeout:
             args.extend(("--stop-timeout", str(int(stop_timeout))))
         args.extend(("--publish", f"127.0.0.1:{int(port[0])}:{int(port[1])}"))
+        for host, inner in extra_ports:
+            args.extend(("--publish", f"127.0.0.1:{int(host)}:{int(inner)}"))
         for item in mounts:
             mount_type = item.get("type", "bind")
             if mount_type not in ("bind", "volume"):
@@ -161,6 +164,7 @@ class DockerRuntime:
             ulimits=specification.get("ulimits") or (),
             shm_size=specification.get("shm_size"),
             stop_timeout=specification.get("stop_timeout"),
+            extra_ports=tuple(tuple(x) for x in specification.get("extra_ports") or ()),
         )
 
     async def stop_and_remove(self, name, timeout=30):
