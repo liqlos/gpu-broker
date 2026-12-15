@@ -334,6 +334,7 @@ class QEngineEngine(Engine):
         if pool > 0:
             capacity = min(capacity, int(pool * (1 - reserve_fraction(broker, spec))))
         broker.kv_capacity_by_instance[key] = capacity
+        broker.kv_capacity_by_model[model["name"]] = capacity
         return capacity
 
     def tokenize_request(self, route, lease, body, api):

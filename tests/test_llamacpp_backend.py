@@ -65,6 +65,13 @@ class LlamaCppBackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(broker.default_agent_context("test-model", 1000), 1000)
         self.assertEqual(broker.model_label("test-model", True), "Test model (local)")
 
+    def test_agent_default_context_follows_measured_pool(self):
+        broker = self.make_broker()
+        broker.kv_capacity_by_model = {"test-model": 1672000}
+        self.assertEqual(broker.default_agent_context("test-model"), min(498073, 1672000 // 4))
+        broker.kv_capacity_by_model["test-model"] = 200000
+        self.assertEqual(broker.default_agent_context("test-model"), 50000)
+
     def test_reasoning_levels_map_to_engine_efforts(self):
         expected = {"off": "off", "low": "low", "medium": "high", "xhigh": "xhigh", "high": "xhigh", "max": "xhigh"}
         for level, effort in expected.items():

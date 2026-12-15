@@ -118,6 +118,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         broker = MagicMock()
         broker.config = {}
         broker.kv_capacity_by_instance = {}
+        broker.kv_capacity_by_model = {}
         broker.route = AsyncMock(return_value={"base_url": "http://x"})
         broker.client.get = AsyncMock(return_value=Response({"data": [{"id": "m", "max_model_len": 500000, "max_num_seqs": 4, "kv_pool_tokens": 1000000}]}))
         spec = {"backend": "qengine", "served_model_id": "m", "max_context_tokens": 1048576, "max_concurrency": 4}
@@ -125,6 +126,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await engine.kv_capacity(broker, {"name": "m"}, spec), 950000)
         self.assertEqual(await engine.kv_capacity(broker, {"name": "m"}, spec), 950000)
         self.assertEqual(broker.client.get.await_count, 1)
+        self.assertEqual(broker.kv_capacity_by_model["m"], 950000)
 
     def test_flags(self):
         self.assertFalse(engine_for({"backend": "llamacpp"}).responses_api)

@@ -243,6 +243,7 @@ class Broker:
         self.agent_processes = {}
         self.agent_leases = {}
         self.kv_capacity_by_instance = {}
+        self.kv_capacity_by_model = {}
         self.model_cache = {}
         self.model_cache_ttl_seconds = 10.0
         self.external_snapshot = {"available": False, "external_memory_bytes": 0}
@@ -2820,7 +2821,12 @@ class Broker:
             share = int(configured)
         else:
             spec = self.container_spec(model_name)
-            share = int(spec.get("max_context_tokens") or 131072) // max(1, int(spec.get("max_concurrency") or 1))
+            seats = max(1, int(spec.get("max_concurrency") or 1))
+            measured = getattr(self, "kv_capacity_by_model", {}).get(model_name)
+            if measured:
+                share = min(int(spec.get("max_context_tokens") or measured), int(measured) // seats)
+            else:
+                share = int(spec.get("max_context_tokens") or 131072) // seats
         return min(share, int(fallback)) if fallback else share
 
     async def acquire_custom_group_leases(self, owner, model_name, lengths, max_context):
