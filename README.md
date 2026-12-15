@@ -13,6 +13,8 @@ Service `gpu-broker`, default port 8096, MCP at `/mcp`, CLI `gpu` and `gpuq`. Th
 
 - Linux with systemd (the broker service is a systemd unit); macOS is not supported for running the broker.
 - NVIDIA driver (`nvidia-smi`), Docker, and the NVIDIA Container Toolkit so containers can see the GPUs; `python3` 3.11 or newer with `python3-venv` (or `uv`), `git`, `curl`.
+- Docker and GPU access must work for the user that runs the service (not only root), for example:
+  `docker info` and `docker run --rm --gpus all ubuntu nvidia-smi`. With a correctly configured NVIDIA runtime, `nvidia-smi` is mounted into the container; if that command fails, fix the Docker/NVIDIA runtime or group membership (the base Ubuntu image is not expected to omit the tool when the runtime is configured).
 - A model available as a Docker image plus its weights (not included), or any OpenAI-compatible engine you configure.
 - Optional, only for local coding agents: **Pi** needs Node.js 22+ and npm (the installer puts Pi 1.10.0 in `var/pi` and verifies that exact version) or **OpenCode** as an executable you provide. A base installation without agents needs none of Node.js, Pi, OpenCode or personal agent settings.
 
@@ -52,12 +54,21 @@ EOF
 printf 'local = "my-model"\n' > config/local/aliases.toml
 ```
 
-Put weights under `models/<org>/<repo>/` next to the broker folder (the default `models_root` is `../models`, mounted as `/models`), e.g. with `hf download <repo> --local-dir models/<org>/<repo>`.
+Weights go under `<models_root>/<org>/<repo>/`; the default `models_root` is `../models` relative to the broker folder (`~/Projects/models` for the clone above), and that directory is mounted as `/models`. Thus `/models/<org>/<repo>/<weights>.gguf` in the model file is `../models/<org>/<repo>/<weights>.gguf` on the host. Prepare the Hugging Face CLI if `hf` is not installed, then download into that exact directory:
+
+```bash
+python3 -m venv ~/.local/hf-cli
+~/.local/hf-cli/bin/pip install -q -U huggingface_hub
+~/.local/hf-cli/bin/hf download <repo> --include "<files>" --local-dir ../models/<org>/<repo>
+```
+
+(If `hf` is already on `PATH`, use it directly; keep the destination equal to `<models_root>/<org>/<repo>`.)
 
 ```bash
 gpu doctor                   # validates merged config, enabled runner (none here) and MCP servers
 gpu config check             # same validation, non-zero on any problem
-sudo systemctl start gpu-broker
+./install.sh                 # re-run after the model exists: validates, enables and starts the service with this absolute config path
+sudo systemctl enable --now gpu-broker   # equivalent if the unit is already up to date
 gpu machine                  # GPUs, RAM, disks and whether the model's requirements fit
 gpu status                   # model state; the first request starts the container
 curl -s 127.0.0.1:8096/v1/chat/completions -H 'Content-Type: application/json' \

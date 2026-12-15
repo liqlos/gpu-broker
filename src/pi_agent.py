@@ -53,8 +53,12 @@ def agent_mcp(entries=(), timeout_seconds=1800):
             exact = [tool for tool in tools if "*" not in tool and not denied_tool(name, tool, deny)]
             patterns = [tool for tool in tools if "*" in tool]
             overrides = {tool: "direct" for tool in exact}
-            overrides.update({pattern: "direct" for pattern in patterns})
-            overrides.update({pattern: "hidden" for pattern in deny})
+            for pattern in deny:
+                overrides[pattern] = "hidden"
+            for pattern in patterns:
+                if pattern in deny or pattern in overrides:
+                    continue
+                overrides[pattern] = "direct"
             overrides.setdefault("*", "hidden")
             entry["exposure"] = "hidden"
             entry["toolExposure"] = overrides

@@ -11,7 +11,7 @@ Find out and summarise for the user in a few lines:
 - OS and init system (the broker needs Linux with systemd);
 - GPUs: model, VRAM each, driver version (`nvidia-smi`);
 - RAM, CPU threads, free disk space and disk type where the broker and model weights will live (at least 20 GiB must stay free on the system disk after the download);
-- Docker and whether it can run GPU containers (`docker run --rm --gpus all ubuntu nvidia-smi`; if not, nvidia-container-toolkit is missing);
+- Docker and whether it can run GPU containers as the user who will run the service (not only root): `docker info` and `docker run --rm --gpus all ubuntu nvidia-smi`. With a correct NVIDIA runtime, `nvidia-smi` is mounted into the container; a failure means the Docker/NVIDIA runtime or the user's docker group needs fixing, not that the Ubuntu image normally lacks the utility;
 - Python 3.11 or newer with python3-venv (or uv), git, curl;
 - whether the user wants local coding agents, and if so which runner: Pi (needs Node.js 22+ and npm; the broker installs pinned Pi 1.10.0) or OpenCode (install with `curl -fsSL https://opencode.ai/install | bash` or point `opencode_executable` at it). Neither is needed for the broker or the local LLM alone;
 - which coding agents the user works with (Claude Code, Codex, OpenCode, others).
@@ -37,9 +37,9 @@ Tell the user what you chose, why, and the download size.
 
 ## 4. Download, configure and start
 
-- Download the weights to `<models_root>/<org>/<repo>` (default `models_root` is `../models` next to the broker): `hf download <repo> [--include <files>] --local-dir <path>`. Check free space first.
+- Prepare the Hugging Face CLI if `hf` is missing (for example `python3 -m venv ~/.local/hf-cli && ~/.local/hf-cli/bin/pip install -U huggingface_hub`), then download the weights to `<models_root>/<org>/<repo>` (default `models_root` is `../models` relative to the broker folder): `~/.local/hf-cli/bin/hf download <repo> [--include <files>] --local-dir <models_root>/<org>/<repo>`. The model file's `/models/<org>/<repo>/...` path must match that directory. Check free space first.
 - `gpu doctor` and `gpu config check`: validation covers the merged config, the selected runner (if any) and the explicit MCP servers. Fix everything it reports.
-- `sudo systemctl start gpu-broker` (or `restart`). The installer reads the configured port; the default is 8096. For another port set `port` and `public_url` in `config/local/broker.toml`, restart, and use `GPU_BROKER_API=http://127.0.0.1:<port>` for the CLI.
+- `./install.sh` (or `sudo systemctl enable --now gpu-broker`) to enable autostart and start/restart with the checked absolute config path. The installer reads the configured port; the default is 8096. For another port set `port` and `public_url` in `config/local/broker.toml`, restart, and use `GPU_BROKER_API=http://127.0.0.1:<port>` for the CLI; to use an alternate config directory set `GPU_BROKER_CONFIG` for `./install.sh` (the installer writes that absolute path into the systemd unit) and for CLI diagnostics.
 - `gpu machine` must say the model fits. The first request loads it; `gpu status` shows when it is ready.
 - Check a reply, using the configured port (8096 by default; replace PORT if you changed it):
 

@@ -1,4 +1,5 @@
 import asyncio
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,7 +14,10 @@ class GuidanceTests(unittest.TestCase):
     def test_shipped_guidance_is_valid_and_part_of_the_assembled_config(self):
         data = guidance.load(CONFIG)
         self.assertEqual(guidance.validate(data), [])
-        self.assertEqual(config_loader.load(CONFIG)["guidance"], data)
+        with tempfile.TemporaryDirectory() as directory:
+            shipped = Path(directory) / "config"
+            shutil.copytree(CONFIG, shipped, ignore=shutil.ignore_patterns("local"))
+            self.assertEqual(config_loader.load(shipped)["guidance"], data)
 
     def test_task_template_fills_in_the_task(self):
         data = guidance.load(CONFIG)

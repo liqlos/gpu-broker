@@ -27,8 +27,12 @@ class AgentConfigTests(unittest.TestCase):
         write_config(directory, broker=broker)
 
     def test_shipped_defaults_disable_agents_and_explicit_mcp(self):
+        import shutil
         root = Path(__file__).resolve().parents[1]
-        config = config_loader.load(root / "config")
+        with tempfile.TemporaryDirectory() as directory:
+            shipped = Path(directory) / "config"
+            shutil.copytree(root / "config", shipped, ignore=shutil.ignore_patterns("local"))
+            config = config_loader.load(shipped)
         self.assertEqual(config["agent_runner"], "none")
         self.assertEqual(config["agent_mcp"], {"servers": {}, "profiles": {}})
         text = (root / "config" / "broker.toml").read_text(encoding="utf-8")

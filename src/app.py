@@ -74,6 +74,7 @@ try:
     CONFIG = config_loader.load_checked(CONFIG_PATH, base=CONFIG_BASE)
 except config_loader.ConfigError as exc:
     sys.exit("Broker configuration is invalid:\n  " + "\n  ".join(exc.problems))
+SOURCE_VERSION = config_loader.source_version(ROOT)
 
 
 def gpu_memory_budget(total_bytes, driver_used_bytes, external_bytes, reserve_fraction=0.3):
@@ -4444,7 +4445,9 @@ async def health():
 
 @app.get("/v1/status")
 async def status():
-    return await broker.status()
+    data = await broker.status()
+    data.update({"code_version": SOURCE_VERSION, "config_path": str(CONFIG_PATH.resolve()), "pid": os.getpid()})
+    return data
 
 
 @app.post("/v1/config/reload")

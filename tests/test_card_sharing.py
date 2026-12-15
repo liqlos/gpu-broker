@@ -421,7 +421,12 @@ class QueueProfileTests(QueueSharingTests):
 
 class ConfiguredProfilesTests(unittest.TestCase):
     def test_config_profiles_parse_and_point_at_real_scripts(self):
-        rules = card_share.settings(config_loader.load(Path(__file__).parent.parent / "config"))
+        import shutil
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            shipped = Path(directory) / "config"
+            shutil.copytree(Path(__file__).parent.parent / "config", shipped, ignore=shutil.ignore_patterns("local"))
+            rules = card_share.settings(config_loader.load(shipped))
         for key, profile in rules["profiles"].items():
             self.assertTrue(profile.get("why"), key)
             if profile.get("shareable"):

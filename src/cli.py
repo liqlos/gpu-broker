@@ -579,7 +579,8 @@ def config_problems(path):
     except config_loader.ConfigError as exc:
         return None, exc.problems
     problems = config_loader.validate(config)
-    problems = problems + config_loader.validate_runtime(config, config_base(path))
+    base = config_base(path) if os.path.isdir(path) else None
+    problems = problems + config_loader.validate_runtime(config, base)
     return config, problems
 
 

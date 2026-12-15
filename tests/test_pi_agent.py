@@ -21,6 +21,17 @@ def assistant(text=None, stop="stop", usage=None, error=None):
     return {"type": "message_end", "message": message}
 
 
+def pi_resolve(entry, tool):
+    overrides = entry.get("toolExposure") or {}
+    if tool in overrides:
+        return overrides[tool]
+    import re
+    for pattern, value in overrides.items():
+        if "*" in pattern and re.fullmatch(re.escape(pattern).replace("\\*", ".*"), tool):
+            return value
+    return entry.get("exposure", "codemode")
+
+
 class PiAgentDirTests(TestCase):
     def test_agents_get_only_the_explicit_profile_servers(self):
         import agent_mcp
@@ -76,6 +87,28 @@ class PiAgentDirTests(TestCase):
         self.assertEqual(servers["d"]["toolExposure"], {"danger_*": "hidden", "*": "direct"})
         self.assertEqual(servers["o"]["exposure"], "hidden")
         self.assertEqual(servers["o"]["toolExposure"], {"a": "direct", "danger_*": "hidden", "*": "hidden"})
+
+    def test_tool_rule_priority_matches_pi_semantics(self):
+        entries = [
+            {"name": "exact", "server": {"url": "http://x"}, "tools": ["safe", "danger_1"], "tools_specified": True, "deny": ["danger_*"], "timeout_seconds": None},
+            {"name": "narrow_deny", "server": {"url": "http://x"}, "tools": ["safe_*"], "tools_specified": True, "deny": ["safe_bad_*"], "timeout_seconds": None},
+            {"name": "broad_deny", "server": {"url": "http://x"}, "tools": ["safe_good_*"], "tools_specified": True, "deny": ["safe_*"], "timeout_seconds": None},
+            {"name": "reverse", "server": {"url": "http://x"}, "tools": ["safe_good_1"], "tools_specified": True, "deny": ["safe_*"], "timeout_seconds": None},
+            {"name": "deny_only", "server": {"url": "http://x"}, "tools": [], "tools_specified": False, "deny": ["secret_*"], "timeout_seconds": None},
+            {"name": "all_hidden", "server": {"url": "http://x"}, "tools": [], "tools_specified": True, "deny": [], "timeout_seconds": None},
+            {"name": "no_list", "server": {"url": "http://x"}, "tools": [], "tools_specified": False, "deny": [], "timeout_seconds": None},
+        ]
+        servers = pi_agent.agent_mcp(entries)["mcpServers"]
+        self.assertEqual(pi_resolve(servers["exact"], "safe"), "direct")
+        self.assertEqual(pi_resolve(servers["exact"], "danger_1"), "hidden")
+        self.assertEqual(pi_resolve(servers["narrow_deny"], "safe_bad_1"), "hidden")
+        self.assertEqual(pi_resolve(servers["narrow_deny"], "safe_good_1"), "direct")
+        self.assertEqual(pi_resolve(servers["broad_deny"], "safe_good_1"), "hidden")
+        self.assertEqual(pi_resolve(servers["reverse"], "safe_good_1"), "hidden")
+        self.assertEqual(pi_resolve(servers["deny_only"], "secret_1"), "hidden")
+        self.assertEqual(pi_resolve(servers["deny_only"], "public"), "direct")
+        self.assertEqual(pi_resolve(servers["all_hidden"], "anything"), "hidden")
+        self.assertEqual(pi_resolve(servers["no_list"], "anything"), "direct")
 
     def test_model_and_compaction_follow_the_grant(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -19,6 +20,17 @@ class ConfigError(Exception):
     def __init__(self, problems):
         self.problems = list(problems)
         super().__init__("; ".join(self.problems))
+
+
+def source_version(root):
+    root = Path(root)
+    digest = hashlib.sha256()
+    for path in sorted((root / "src").glob("*.py")):
+        digest.update(path.name.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()[:16]
 
 
 def read_toml(path):
@@ -319,7 +331,7 @@ def validate_agent_mcp(config):
 
 def validate_runtime(config, base=None):
     problems = []
-    root = Path(base) if base is not None else Path(__file__).resolve().parents[1]
+    root = Path(base) if base is not None else Path(config.get("_broker_root") or Path(__file__).resolve().parents[1])
     probe = runners.probe(config, root)
     if probe.get("enabled") and not probe.get("available"):
         problems.append(f"agent_runner: {probe.get('error')}")

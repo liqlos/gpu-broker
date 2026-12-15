@@ -9,7 +9,8 @@ User=@USER@
 WorkingDirectory=@ROOT@
 Environment=PATH=@HOME@/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=PYTHONUNBUFFERED=1
-EnvironmentFile=-@ROOT@/config/local/service.env
+Environment=GPU_BROKER_CONFIG=@CONFIG@
+EnvironmentFile=-@SERVICE_ENV@
 ExecStart=@ROOT@/.venv/bin/python @ROOT@/src/app.py
 Restart=always
 RestartSec=3

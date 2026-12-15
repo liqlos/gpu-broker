@@ -87,6 +87,18 @@ class AgentResultTests(TestCase):
         self.assertEqual(cfg["permission"]["s_b"], "deny")
         self.assertEqual(cfg["permission"]["empty_*"], "deny")
 
+    def test_opencode_deny_beats_overlapping_allow_patterns(self):
+        entries = [
+            {"name": "s", "server": {"url": "http://x"}, "tools": ["safe_good_1", "safe_*"], "tools_specified": True, "deny": ["safe_good_*", "safe_*"], "timeout_seconds": None},
+            {"name": "n", "server": {"url": "http://x"}, "tools": ["safe_*"], "tools_specified": True, "deny": ["safe_bad_*"], "timeout_seconds": None},
+        ]
+        cfg = agent_config("http://x", "m", 1000, 100, False, (), servers=entries)
+        self.assertEqual(cfg["permission"]["s_safe_good_1"], "deny")
+        self.assertEqual(cfg["permission"]["s_safe_*"], "deny")
+        self.assertNotIn("s_safe_good_1", {k for k, v in cfg["permission"].items() if v == "allow"})
+        self.assertEqual(cfg["permission"]["n_safe_*"], "allow")
+        self.assertEqual(cfg["permission"]["n_safe_bad_*"], "deny")
+
     def test_compaction_leaves_room_for_a_full_summary(self):
         cfg = agent_config("http://localhost/lease", "qwen", 249036, 32768, False)
         self.assertEqual(cfg["compaction"], {"auto": True, "background": False, "buffer": 24576})

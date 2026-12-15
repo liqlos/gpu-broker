@@ -34,6 +34,16 @@ def compaction_buffer(context_length, output_limit):
     return min(context_length // 4, SUMMARY_ROOM)
 
 
+def pattern_covers(outer, inner):
+    if outer == inner:
+        return True
+    if outer.endswith("*") and inner.endswith("*") and inner[:-1].startswith(outer[:-1]):
+        return True
+    if "*" not in outer and "*" not in inner:
+        return outer == inner
+    return False
+
+
 def agent_config(base_url, model_name, context_length, output_limit, ask_mode, mcp_names=(), display_name=None, servers=None, vision=False, read_dirs=()):
     permission = {"*": "deny", "read": "allow", "glob": "allow", "grep": "allow", "list": "allow"}
     if not ask_mode:
@@ -58,17 +68,20 @@ def agent_config(base_url, model_name, context_length, output_limit, ask_mode, m
             permission[f"{name}_*"] = "deny"
             for tool in tools:
                 if "*" in tool:
-                    if not any(fnmatch.fnmatch(tool, pattern) for pattern in deny):
-                        permission[f"{name}_{tool}"] = "allow"
+                    if any(pattern_covers(value, tool) for value in deny):
+                        continue
+                    permission[f"{name}_{tool}"] = "allow"
                     continue
                 if any(fnmatch.fnmatch(tool, pattern) or fnmatch.fnmatch(f"{name}_{tool}", f"{name}_{pattern}") for pattern in deny):
+                    permission[f"{name}_{tool}"] = "deny"
                     continue
                 permission[f"{name}_{tool}"] = "allow"
                 if tool.startswith(f"{name}_"):
                     permission[tool] = "allow"
         else:
             permission[f"{name}_*"] = "allow"
-        permission.update({pattern: "deny" for pattern in (f"{name}_{value}" for value in deny)})
+        for value in deny:
+            permission[f"{name}_{value}"] = "deny"
     return {
         "model": f"local-broker/{model_name}",
         "small_model": f"local-broker/{model_name}",
