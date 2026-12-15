@@ -3553,7 +3553,7 @@ class Broker:
                 granted_servers = agent_mcp.granted(self.config, repo_root, self.broker_root())
                 web_tool_names = [f"mcp__{entry['name']}__{tool}" for entry in granted_servers for tool in entry.get("tools") or []] if runner == "pi" else [f"{entry['name']}_{tool}" for entry in granted_servers for tool in entry.get("tools") or []]
                 web_hint = f" For current information on the internet use the web tools ({', '.join(web_tool_names)}); do not fetch search engines with curl." if web_tool_names else ""
-                instructions = f"You are a local {label} coding subagent in an isolated Git worktree. Complete only the assigned task. Do not launch another agent or GPU process. Give a concise summary of changes and checks.{web_hint} Task: " + task_text
+                instructions = f"You are a local {label} coding subagent in an isolated Git worktree. Complete only the assigned task. Do not launch another agent or start GPU jobs on your own; per-worktree project tools required by the task or the project's rules may start and stop their own instances as those rules direct. Give a concise summary of changes and checks.{web_hint} Task: " + task_text
                 agent_env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
                 if runner == "pi":
                     vision = self.model_has_vision(model_name)

@@ -20,7 +20,7 @@ def clean_config_home(root, source=None):
     return root
 
 
-WORKER_PROMPT = "Complete the assigned task in this isolated worktree. Do not launch other agents and do not take GPUs yourself; project scripts the task names may queue their own GPU or Unity work. A command moved to the background is still running: wait for it, then read its output file. Do not write code comments. Give a concise final answer describing changes and checks."
+WORKER_PROMPT = "Complete the assigned task in this isolated worktree. Do not launch other agents and do not start GPU jobs on your own; per-worktree project tools required by the task or the project's rules (such as its Blender launcher or live Unity script) may start and stop their own instances as those rules direct. A command moved to the background is still running: wait for it, then read its output file. Do not write code comments. Give a concise final answer describing changes and checks."
 
 
 def worker_prompt(vision=False):
@@ -118,7 +118,7 @@ def cloud_agent_config(cloud, api_key, ask_mode, mcp_names=()):
         "enabled_providers": [provider_id],
         "mcp": {name: {"enabled": False} for name in mcp_names},
         "agent": {
-            "cloud-worker": {"mode": "primary", "permission": permission, "prompt": "Complete the assigned task in this isolated worktree. Do not launch agents or GPU processes. Do not write code comments. Give a concise final answer describing changes and checks."}
+            "cloud-worker": {"mode": "primary", "permission": permission, "prompt": "Complete the assigned task in this isolated worktree. Do not launch other agents or start GPU jobs on your own; per-worktree project tools required by the task or the project's rules (such as its Blender launcher or live Unity script) may start and stop their own instances as those rules direct. Do not write code comments. Give a concise final answer describing changes and checks."}
         },
         "provider": {
             provider_id: {
