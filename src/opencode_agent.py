@@ -31,10 +31,19 @@ def web_server(global_mcp, name, tools, deny=("agent_*",)):
     return {"name": name, "server": {**server, "enabled": True, "codemode": False}, "tools": [f"{name}_{tool}" for tool in tools], "deny": [f"{name}_{pattern}" for pattern in deny]}
 
 
-def agent_config(base_url, model_name, context_length, output_limit, ask_mode, mcp_names=(), display_name=None, web=None):
+WORKER_PROMPT = "Complete the assigned task in this isolated worktree. Do not launch other agents and do not take GPUs yourself; project scripts the task names may queue their own GPU or Unity work. A command moved to the background is still running: wait for it, then read its output file. Do not write code comments. Give a concise final answer describing changes and checks."
+
+
+def compaction_buffer(context_length, output_limit):
+    return min(context_length // 2, max(context_length // 4, int(output_limit) + 16384))
+
+
+def agent_config(base_url, model_name, context_length, output_limit, ask_mode, mcp_names=(), display_name=None, web=None, vision=False, read_dirs=()):
     permission = {"*": "deny", "read": "allow", "glob": "allow", "grep": "allow", "list": "allow"}
     if not ask_mode:
-        permission.update(edit="allow", bash="allow")
+        permission.update(edit="allow", bash="allow", shell="allow")
+    if read_dirs:
+        permission["external_directory"] = {"*": "deny", **{f"{str(path).rstrip('/')}/**": "allow" for path in read_dirs}}
     mcp = {name: {"enabled": False} for name in mcp_names}
     for server in ([web] if isinstance(web, dict) else web or []):
         mcp[server["name"]] = server["server"]
@@ -46,20 +55,20 @@ def agent_config(base_url, model_name, context_length, output_limit, ask_mode, m
         "enabled_providers": ["local-broker"],
         "mcp": mcp,
         "agent": {
-            "broker-worker": {"mode": "primary", "permission": permission, "prompt": "Complete the assigned task in this isolated worktree. Do not launch agents or GPU processes. Do not write code comments. Give a concise final answer describing changes and checks."}
+            "broker-worker": {"mode": "primary", "permission": permission, "prompt": WORKER_PROMPT + (" To look at an image, such as a rendered frame, open the png with the read tool." if vision else "")}
         },
         "provider": {
             "local-broker": {
                 "npm": "@ai-sdk/openai-compatible",
                 "name": "Local GPU broker",
                 "options": {"baseURL": base_url, "apiKey": "local-codex-broker-lease", "headerTimeout": 960000, "chunkTimeout": 960000},
-                "models": {model_name: {"name": display_name or f"{model_name} (local)", "tool_call": True, "reasoning": True, "limit": {"context": context_length, "output": output_limit}}},
+                "models": {model_name: {"name": display_name or f"{model_name} (local)", "tool_call": True, "reasoning": True, "attachment": bool(vision), "modalities": {"input": ["text", "image"] if vision else ["text"], "output": ["text"]}, "limit": {"context": context_length, "output": output_limit}}},
             }
         },
         "permission": permission,
         "share": "disabled",
         "autoupdate": False,
-        "compaction": {"auto": True, "prune": True, "reserved": min(4096, max(256, context_length // 8))},
+        "compaction": {"auto": True, "background": False, "buffer": compaction_buffer(context_length, output_limit)},
     }
 
 
@@ -111,7 +120,7 @@ def run_facts(history):
             for key in ("input", "output", "reasoning"):
                 usage[key] += int(tokens.get(key) or 0)
             usage["cache_read"] += int((tokens.get("cache") or {}).get("read") or 0)
-        elif event.get("type") == "tool_use" and part.get("tool") == "bash":
+        elif event.get("type") == "tool_use" and part.get("tool") in ("bash", "shell"):
             command = str(((part.get("state") or {}).get("input") or {}).get("command") or "")
             if HISTORY_READ.search(command):
                 reads.append(command[:200])
