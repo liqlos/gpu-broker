@@ -69,8 +69,9 @@ from opencode_agent import agent_config, clean_config_home, cloud_agent_config, 
 
 
 CONFIG_PATH = Path(os.environ.get("GPU_BROKER_CONFIG", ROOT / "config"))
+CONFIG_BASE = CONFIG_PATH.resolve().parent if CONFIG_PATH.is_dir() else ROOT
 try:
-    CONFIG = config_loader.load_checked(CONFIG_PATH, base=ROOT)
+    CONFIG = config_loader.load_checked(CONFIG_PATH, base=CONFIG_BASE)
 except config_loader.ConfigError as exc:
     sys.exit("Broker configuration is invalid:\n  " + "\n  ".join(exc.problems))
 
@@ -2004,7 +2005,9 @@ class Broker:
 
     async def kv_capacity_tokens(self, model):
         spec = self.container_spec(model["name"])
-        return await engine_for(spec).kv_capacity(self, model, spec)
+        capacity = await engine_for(spec).kv_capacity(self, model, spec)
+        self.__dict__.setdefault("kv_capacity_by_model", {})[model["name"]] = capacity
+        return capacity
 
     async def check_context_capacity(self, model, limits, existing, spec):
         context_length = int(spec.context_length or limits["max-model-len"])
@@ -3164,6 +3167,8 @@ class Broker:
         if git_root.returncode != 0 or not git_root.stdout.strip():
             raise HTTPException(422, "Agent workspace must be a Git repository")
         repo_root = str(Path(git_root.stdout.strip()).resolve())
+        if not any(Path(repo_root) == value or Path(repo_root).is_relative_to(value) for value in allowed):
+            raise HTTPException(422, "Agent workspace repository is outside the configured agent roots")
         base_commit = None
         if base_ref is not None:
             if not str(base_ref).strip() or len(str(base_ref)) > 200 or str(base_ref).startswith("-"):
@@ -3363,6 +3368,9 @@ class Broker:
     def agent_unit_root(self):
         return Path(self.config.get("agent_unit_root") or ROOT / "var" / "agents" / "units")
 
+    def broker_root(self):
+        return Path(self.config.get("_broker_root") or ROOT)
+
     def agent_runner(self):
         runner = self.config.get("agent_runner", "none")
         if runner == "none":
@@ -3372,14 +3380,17 @@ class Broker:
         return runner
 
     def require_agent_runner(self):
-        runner = self.agent_runner()
-        probe = runners.probe(self.config, ROOT)
+        try:
+            runner = self.agent_runner()
+        except RuntimeError as exc:
+            raise HTTPException(503, {"code": "agent_runner_unavailable", "message": str(exc), "retryable": False})
+        probe = runners.probe(self.config, self.broker_root())
         if not probe.get("available"):
-            raise HTTPException(503, {"code": "agent_runner_unavailable", "runner": runner, "message": probe.get("error") or f"{RUNNER_NAMES[runner]} is unavailable"})
+            raise HTTPException(503, {"code": "agent_runner_unavailable", "runner": runner, "message": probe.get("error") or f"{RUNNER_NAMES[runner]} is unavailable", "retryable": False})
         return runner
 
     def agent_executable(self, runner):
-        return runners.executable(self.config, ROOT, runner)
+        return runners.executable(self.config, self.broker_root(), runner)
 
     def pi_agent_dir(self, agent_id):
         return Path(self.config.get("pi_agent_root") or ROOT / "var" / "agents" / "pi") / agent_id
@@ -3538,7 +3549,7 @@ class Broker:
                 ask_mode = task_prompt.startswith("[ask] ")
                 task_text = task_prompt[6:].strip() if ask_mode else task_prompt
                 label = self.model_label(model_name)
-                granted_servers = agent_mcp.granted(self.config, repo_root, ROOT)
+                granted_servers = agent_mcp.granted(self.config, repo_root, self.broker_root())
                 web_tool_names = [f"mcp__{entry['name']}__{tool}" for entry in granted_servers for tool in entry.get("tools") or []] if runner == "pi" else [f"{entry['name']}_{tool}" for entry in granted_servers for tool in entry.get("tools") or []]
                 web_hint = f" For current information on the internet use the web tools ({', '.join(web_tool_names)}); do not fetch search engines with curl." if web_tool_names else ""
                 instructions = f"You are a local {label} coding subagent in an isolated Git worktree. Complete only the assigned task. Do not launch another agent or GPU process. Give a concise summary of changes and checks.{web_hint} Task: " + task_text
@@ -3555,7 +3566,7 @@ class Broker:
                     for value in selected_files:
                         args.extend(["--file", str(worktree_path / value)])
                     args.extend(["--", instructions])
-                    agent_env["XDG_CONFIG_HOME"] = str(clean_config_home(self.config.get("agent_config_home") or ROOT / "var" / "agents" / "config-home"))
+                    agent_env["XDG_CONFIG_HOME"] = str(clean_config_home(self.config.get("agent_config_home") or self.broker_root() / "var" / "agents" / "config-home"))
                     agent_env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
                     agent_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(agent_config(base_url, model_name, context_length, output_limit, ask_mode, (), servers=granted_servers, display_name=self.model_label(model_name, True), vision=self.model_has_vision(model_name), read_dirs=self.config.get("agent_external_read_dirs", ())))
                 spec = {"lease_id": lease_id, "label": label, "worktree_path": str(worktree_path), "branch": branch, "model_name": model_name, "context_length": context_length, "reasoning_level": reasoning_level, "temperature": temperature, "output_limit": output_limit, "shared_lease_id": shared_lease_id, "test_command": test_command, "repo_root": repo_root, "runner": runner, "started_at": time.time()}
@@ -3738,6 +3749,8 @@ class Broker:
             if git_root.returncode != 0 or not git_root.stdout.strip():
                 raise HTTPException(422, "Worktree isolation requires the workspace to be a Git repository")
             repo_root = str(Path(git_root.stdout.strip()).resolve())
+            if not any(Path(repo_root) == value or Path(repo_root).is_relative_to(value) for value in allowed):
+                raise HTTPException(422, "Agent workspace repository is outside the configured agent roots")
         files_root = Path(repo_root) if worktree else root
         selected_files = []
         for value in files or []:
@@ -3793,7 +3806,7 @@ class Broker:
                 else:
                     self.update_agent_job(agent_id, state="starting", progress="starting OpenCode in the workspace")
                     run_dir = Path(repo_root)
-                executable = self.config.get("opencode_executable") or shutil.which("opencode")
+                executable = runners.executable(self.config, self.broker_root(), "opencode")
                 if not executable or not Path(executable).is_file():
                     raise RuntimeError("OpenCode executable is unavailable")
                 output_path = []
@@ -3805,6 +3818,8 @@ class Broker:
                     args.extend(["--file", str(run_dir / value)])
                 args.extend(["--", instructions])
                 agent_env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+                agent_env["XDG_CONFIG_HOME"] = str(clean_config_home(self.config.get("agent_config_home") or self.broker_root() / "var" / "agents" / "config-home"))
+                agent_env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
                 agent_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(cloud_agent_config(cloud, api_key, ask_mode))
                 process = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, cwd=str(run_dir), env=agent_env, start_new_session=True)
                 self.agent_processes[agent_id] = process
@@ -4017,8 +4032,6 @@ class Broker:
         return {"agent_id": agent_id, "state": self.agent_job(agent_id)["state"]}
 
 
-if __name__ != "__main__":
-    os.environ.setdefault("GPU_BROKER_DB", "")
 broker = Broker(CONFIG)
 batch_manager = BatchManager(broker, LeaseRequest)
 job_queue = GpuQueue(broker, CONFIG)
@@ -4181,7 +4194,7 @@ async def gpu_status():
 
 @mcp.tool()
 async def gpu_agent_start(task: str, workspace: str, context_length: int | None = None, files: list[str] | None = None, test_command: str | None = None, idempotency_key: str | None = None, reasoning_level: str | None = None, context_mode: str | None = None, temperature: float | None = None, model: str | None = None):
-    """Start a local coding agent with the configured agent runner in an isolated Git worktree. model defaults to the alias local (see gpu_status for its context limit). context_mode is fixed or remaining; omitted context_length gives the default window, one seat's share of the pool (gpu_status shows the pool). Set reasoning_level to off, low, medium, or xhigh; default is medium, high and max are aliases for xhigh. off disables thinking; low, medium and xhigh select the model's low, high and xhigh reasoning effort (the broker does not cap thinking length). temperature (0 to 2, default 1.0; with off the model's non-thinking 0.7) applies to every model call of the agent. All seats are shared: up to max_concurrency requests (gpu_status) decode at once, the rest wait, so independent agents can run in parallel. Prefix task with [ask] for a read-only answer. Use idempotency_key for safe retries; poll or cancel by job_id."""
+    """Start a local coding agent with the configured agent runner in an isolated Git worktree. model defaults to the alias local (see gpu_status for its context limit). context_mode is fixed or remaining; omitted context_length gives the default window, one seat's share of the pool (gpu_status shows the pool). Set reasoning_level to off, low, medium, or xhigh; default is medium, high and max are aliases for xhigh. off disables thinking; low, medium and xhigh select the model's low, high and xhigh reasoning effort (the broker does not cap thinking length). temperature (0 to 2) overrides sampling for every model call of the agent when set. All seats are shared: up to max_concurrency requests (gpu_status) decode at once, the rest wait, so independent agents can run in parallel. Prefix task with [ask] for a read-only answer. Use idempotency_key for safe retries; poll or cancel by job_id."""
     if not task.strip() or len(task) > 30000:
         raise HTTPException(422, "task must contain 1 to 30000 characters")
     return await broker.start_agent("Codex", task, workspace, context_length, files, test_command, idempotency_key, reasoning_level, context_mode, temperature=temperature, model=model)
@@ -4189,7 +4202,7 @@ async def gpu_agent_start(task: str, workspace: str, context_length: int | None 
 
 @mcp.tool()
 async def cloud_agent_start(task: str, workspace: str, files: list[str] | None = None, test_command: str | None = None, idempotency_key: str | None = None, worktree: bool = False):
-    """Start a fast cloud coding agent (LithosAI DeepSeek V4.1 Flash Base, high reasoning, no local GPU, 1M context) and return its agent_id immediately. Only call this when the user explicitly asks for cloud or LithosAI agents. For several agents call it once per task; up to 20 run at once and the rest wait with state waiting_capacity. Poll each with gpu_agent_poll(agent_id, wait_seconds=20) until the state is succeeded, failed, cancelled, or interrupted; the final answer is in result. By default the agent edits workspace directly like a native subagent, so give parallel agents disjoint files. Set worktree=true for an isolated Git worktree and branch (workspace must be a Git repository); a worktree with changes is kept and its branch and diff are reported by poll. Prefix task with [ask] for a read-only agent. files lists up to 20 paths to attach, relative to workspace. test_command, one line of at most 500 characters, runs after the agent finishes and fails the job if it exits nonzero. idempotency_key makes retries safe. Write self-contained tasks: the agent sees only the task text and the workspace."""
+    """Start a configured cloud coding agent and return its agent_id immediately. Only call this when the user explicitly asks for cloud agents. For several agents call it once per task; up to 20 run at once and the rest wait with state waiting_capacity. Poll each with gpu_agent_poll(agent_id, wait_seconds=20) until the state is succeeded, failed, cancelled, or interrupted; the final answer is in result. By default the agent edits workspace directly like a native subagent, so give parallel agents disjoint files. Set worktree=true for an isolated Git worktree and branch (workspace must be a Git repository); a worktree with changes is kept and its branch and diff are reported by poll. Prefix task with [ask] for a read-only agent. files lists up to 20 paths to attach, relative to workspace. test_command, one line of at most 500 characters, runs after the agent finishes and fails the job if it exits nonzero. idempotency_key makes retries safe. Write self-contained tasks: the agent sees only the task text and the workspace."""
     if not task.strip() or len(task) > 30000:
         raise HTTPException(422, "task must contain 1 to 30000 characters")
     return await broker.start_cloud_agent("Codex cloud", task, workspace, files, test_command, idempotency_key, worktree)
@@ -4197,7 +4210,7 @@ async def cloud_agent_start(task: str, workspace: str, files: list[str] | None =
 
 @mcp.tool()
 async def gpu_agents_start(tasks: list[dict], workspace: str | None = None, reasoning_level: str | None = None, context_lengths: list[int] | None = None, temperature: float | None = None, model: str | None = None):
-    """Start coding agents with atomic group context grants on one model (default: the alias local). Omit context_lengths for the default window (one seat's share of the pool) each, or provide one length per agent (2048 up to the model's context_length in gpu_status). Each task may set task, workspace, files, and test_command. reasoning_level (off, low, medium, xhigh; default medium) and temperature (0 to 2, default 1.0; 0.7 with off) apply to all of them. All seats are shared: up to max_concurrency decode at once, the rest wait their turn."""
+    """Start coding agents with atomic group context grants on one model (default: the alias local). Omit context_lengths for the default window (one seat's share of the pool) each, or provide one length per agent (2048 up to the model's context_length in gpu_status). Each task may set task, workspace, files, and test_command. reasoning_level (off, low, medium, xhigh; default medium) and optional temperature (0 to 2) apply to all of them. All seats are shared: up to max_concurrency decode at once, the rest wait their turn."""
     return await broker.start_agents("Codex", tasks, workspace, reasoning_level, context_lengths, temperature, model)
 
 
@@ -4235,7 +4248,7 @@ async def gpu_model_unload(force: bool = False, wait_seconds: int = 300):
 
 @mcp.tool()
 async def gpu_batch_submit(items: list[dict], idempotency_key: str | None = None):
-    """Submit up to 32 independent inference items without coding worktrees. Each item may set model (default: the alias local), max_tokens up to 32768, reasoning_level to off, low, medium, or xhigh (low, medium and xhigh select the model's low, high and xhigh effort; off disables thinking), and temperature from 0 to 2. The default output budget is default_inference_output_tokens from the broker config, with medium reasoning and temperature 1.0 by default (0.7 with off). All seats are shared: up to max_concurrency items decode at once."""
+    """Submit up to 32 independent inference items without coding worktrees. Each item may set model (default: the alias local), max_tokens up to 32768, reasoning_level to off, low, medium, or xhigh (low, medium and xhigh select the model's low, high and xhigh effort; off disables thinking), and temperature from 0 to 2. The default output budget is default_inference_output_tokens from the broker config, with medium reasoning by default. All seats are shared: up to max_concurrency items decode at once."""
     return await batch_manager.submit("Codex", items, idempotency_key)
 
 

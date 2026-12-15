@@ -9,11 +9,12 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 BASE = os.environ.get("GPU_BROKER_API", "http://127.0.0.1:8096")
-BUSY_AGENT_STATES = ("queued", "acquiring", "starting", "running", "cancel_requested")
+BUSY_AGENT_STATES = ("waiting_capacity", "queued", "acquiring", "starting", "running", "cancelling", "cancel_requested")
 FINAL_AGENT_STATES = ("succeeded", "failed", "cancelled", "interrupted")
 
 
@@ -330,7 +331,22 @@ def cmd_usage(args):
     else:
         end = today
         start = today - datetime.timedelta(days=args.days - 1)
-    directory = args.dir or os.path.join(ROOT, "var", "metrics")
+    if args.dir:
+        directory = args.dir
+    else:
+        import config_loader
+        path = os.environ.get("GPU_BROKER_CONFIG", os.path.join(ROOT, "config"))
+        try:
+            config = config_loader.load(path)
+        except config_loader.ConfigError as exc:
+            print("\n".join(exc.problems), file=sys.stderr)
+            sys.exit(1)
+        base = config_base(path)
+        configured = config.get("usage_log_dir")
+        if configured:
+            directory = str((Path(configured).expanduser() if Path(str(configured)).expanduser().is_absolute() else (Path(base) / configured).resolve()))
+        else:
+            directory = os.path.join(config.get("state_dir", os.path.join(ROOT, "var")), "metrics")
     data = usage_log.summarise(directory, start, end)
     if args.json:
         show(data)
@@ -418,7 +434,12 @@ def cmd_model_use(args):
         open(path, "w", encoding="utf-8").write(previous)
         print("\n".join(problems))
         sys.exit(1)
-    show(call("/v1/config/reload", {}))
+    try:
+        result = call("/v1/config/reload", {})
+    except BaseException:
+        open(path, "w", encoding="utf-8").write(previous)
+        raise
+    show(result)
     print(f"alias {args.alias} now points to {args.model}; the model loads on its first request and the previous one is unloaded then")
 
 
@@ -505,7 +526,7 @@ def cmd_release(args):
     if args.gpus:
         show(call(path + "/release", {"gpus": [int(item) for item in args.gpus.split(",")], "owner": args.owner}))
     else:
-        show(call(path, body or {}, method="DELETE"))
+        show(call(path, body, method="DELETE"))
 
 
 def format_event(source, event):
@@ -588,8 +609,12 @@ def cmd_doctor(args):
         report["agent_runner"] = probe
         server_table = agent_mcp.servers(config)
         profiles = agent_mcp.profile_summary(config)
-        report["agent_mcp"] = {"servers": {}, "profiles": profiles}
+        referenced = {name for profile in profiles for name in profile.get("servers", [])}
+        report["agent_mcp"] = {"servers": {}, "profiles": profiles, "referenced": sorted(referenced)}
         for name, server in server_table.items():
+            if not isinstance(server, dict):
+                report["agent_mcp"]["servers"][name] = {"type": "invalid", "enabled": True, "ok": False, "detail": "server entry must be a table"}
+                continue
             row = {"type": "remote" if server.get("url") or server.get("type") == "remote" else "local", "enabled": server.get("enabled", True) is not False, "ok": True, "detail": None}
             if row["enabled"]:
                 if row["type"] == "remote":
@@ -633,7 +658,8 @@ def cmd_doctor(args):
                 print(f"  server {name}: {state} ({row['type']}) {row['detail']}{extra}")
     runner = report.get("agent_runner") or {}
     runner_ok = not runner.get("enabled") or runner.get("available")
-    servers_ok = all(row.get("ok", True) for row in report.get("agent_mcp", {}).get("servers", {}).values() if row.get("enabled", True))
+    referenced = set(report.get("agent_mcp", {}).get("referenced", []))
+    servers_ok = all(row.get("ok", True) for name, row in report.get("agent_mcp", {}).get("servers", {}).items() if row.get("enabled", True) and name in referenced)
     sys.exit(0 if report["configuration"]["valid"] and runner_ok and servers_ok else 1)
 
 

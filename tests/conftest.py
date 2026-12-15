@@ -29,5 +29,6 @@ def _test_config():
     return directory
 
 
-if "GPU_BROKER_CONFIG" not in os.environ:
-    os.environ["_GPU_BROKER_TEST_DIR"] = str(_test_config())
+_test_dir = _test_config()
+os.environ["GPU_BROKER_DB"] = str(_test_dir / "var" / "broker.sqlite3")
+os.environ["_GPU_BROKER_TEST_DIR"] = str(_test_dir)

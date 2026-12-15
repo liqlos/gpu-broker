@@ -147,6 +147,32 @@ class ReloadTests(unittest.TestCase):
             (Path(directory) / "broker.toml").write_text(BROKER.replace("8096", "8097"))
             result = config_loader.reload_into(live, directory)
         self.assertEqual(result["restart_required"], ["port"])
+        self.assertEqual(live["port"], 8096)
+
+    def test_reload_keeps_restart_only_and_captured_values(self):
+        extra = "max_agent_leases = 64\nmodel_start_timeout_seconds = 1200"
+        original = BROKER.replace("[container_runtime]", extra + "\n[container_runtime]")
+        changed = original.replace("8096", "8097").replace("max_agent_leases = 64", "max_agent_leases = 12").replace("model_start_timeout_seconds = 1200", "model_start_timeout_seconds = 50")
+        with tempfile.TemporaryDirectory() as directory:
+            write_config(directory, broker=original)
+            live = config_loader.load_checked(directory)
+            (Path(directory) / "broker.toml").write_text(changed)
+            result = config_loader.reload_into(live, directory)
+        self.assertEqual(live["port"], 8096)
+        self.assertEqual(live["max_agent_leases"], 64)
+        self.assertEqual(live["model_start_timeout_seconds"], 1200)
+        self.assertEqual(sorted(result["restart_required"]), ["max_agent_leases", "model_start_timeout_seconds", "port"])
+
+    def test_broker_placeholders_and_relative_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            extra = 'agent_worktree_root = "{state_dir}/wt"\ncloud_agents = { enabled = false, credentials_file = "creds.json" }'
+            broker = BROKER.replace("[container_runtime]", extra + "\n[container_runtime]")
+            write_config(directory, broker=broker)
+            config = config_loader.load_checked(directory)
+        base = Path(directory).parent
+        self.assertEqual(config["agent_worktree_root"], str(base / "var" / "wt"))
+        self.assertEqual(config["pi_agent_root"], str(base / "var" / "agents" / "pi"))
+        self.assertEqual(config["cloud_agents"]["credentials_file"], str(base / "creds.json"))
 
     def test_invalid_reload_leaves_the_running_config_untouched(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -286,6 +286,14 @@ class DirectRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 task.cancel()
             await asyncio.gather(*broker.agent_tasks.values(), return_exceptions=True)
 
+    async def test_disabled_agent_runner_returns_503(self):
+        broker = self.make_broker()
+        broker.config["agent_runner"] = "none"
+        with self.assertRaises(HTTPException) as caught:
+            await broker.start_agent("Codex", "task", "/tmp")
+        self.assertEqual(caught.exception.status_code, 503)
+        self.assertEqual(caught.exception.detail["code"], "agent_runner_unavailable")
+
     async def test_base_ref_pins_the_agent_start_commit(self):
         broker = self.make_broker()
         run = __import__("subprocess").run

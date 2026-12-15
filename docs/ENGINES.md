@@ -45,7 +45,7 @@ Apply changes with `gpu config check`, `gpu config reload`, `gpu model ls`. A mo
 ## Built-in backends
 
 - **llamacpp**: fixed limits come from the model file; token counting uses `/apply-template` followed by `/tokenize`; images are counted from PNG metadata (`image_tokens`, default 1024 for unknown images); `kv_pool_tokens` describes the shared pool. `gpu model check [model]` runs the smoke/speed check through the queue (it only supports llama.cpp models and unloads the model while it runs).
-- **vllm**: limits are read from `backend_parameters` (`--max-model-len=...`, `--max-num-seqs=...`); KV capacity is measured from the engine log line `GPU KV cache size: N tokens`; the Responses API is enabled when the engine supports it.
+- **vllm**: limits are read from `backend_parameters` (`--max-model-len=...`, `--max-num-seqs=...`); KV capacity is measured from the engine log line `GPU KV cache size: N tokens` and the configured reserve fraction is withheld; the measured capacity feeds the default agent window; the Responses API is enabled when the engine supports it.
 - **qengine**: limits come from the model file and the engine's `/v1/models` response (`max_model_len`, `max_num_seqs`, optional `kv_pool_tokens`/`kv_pool_tokens_now`); token counting uses `/v1/messages/count_tokens`. QEngine-specific environment variables and image tags are deployment profile data.
 - **openai**: any OpenAI-compatible server. Prompt tokens are counted through the engine's `/tokenize` endpoint; without it requests are refused with 503 `tokenizer_unavailable`. Reasoning levels are not injected.
 

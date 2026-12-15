@@ -48,6 +48,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(calls[0][2], {"owner": "studio", "ttl_seconds": 60, "gpus": [0, 1]})
         calls, _, _ = self.run_cli(["release", "r", "--owner", "studio"], {"*": {"state": "released"}})
         self.assertEqual(calls[0][:2], ("DELETE", "/v1/gpu-reservations/r"))
+        calls, _, _ = self.run_cli(["release", "r"], {"*": {"state": "released"}})
+        self.assertEqual(calls[0][2], None)
         calls, _, _ = self.run_cli(["release", "r", "--gpus", "1"], {"*": {"state": "released"}})
         self.assertEqual(calls[0][1], "/v1/gpu-reservations/r/release")
 
@@ -56,6 +58,10 @@ class CliTests(unittest.TestCase):
         calls, out, code = self.run_cli(["restart"], {"/v1/status": busy})
         self.assertEqual(code, 3)
         self.assertEqual(json.loads(out)["busy"], ["1 agent(s) running", "1 model request(s) in flight"])
+        for status in ("waiting_capacity", "cancelling"):
+            calls, out, code = self.run_cli(["restart"], {"/v1/status": {"agents": [{"status": status}], "inference": {}, "admission": {}}})
+            self.assertEqual(code, 3)
+            self.assertIn("agent(s) running", json.loads(out)["busy"][0])
 
     def test_events_prints_broker_and_queue_lines(self):
         pages = {"/v1/events?after_cursor=0&wait_seconds=0": {"events": [{"id": 1, "lease_id": None, "event": "MODEL_STATE", "payload": {"state": "ready"}, "created": 1.0}], "cursor": 1}, "/v1/queue/events?after=0": [{"seq": 5, "job_id": "abc", "ts": 2.0, "kind": "started", "detail": None}]}

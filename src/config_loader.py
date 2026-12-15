@@ -38,7 +38,7 @@ def substitute(value, spec):
     return value
 
 
-STATE_PATHS = {"broker_db_path": "broker.sqlite3", "agent_worktree_root": "agents/worktrees", "agent_unit_root": "agents/units", "agent_report_root": "agents/reports", "agent_config_home": "agents/config-home"}
+STATE_PATHS = {"broker_db_path": "broker.sqlite3", "agent_worktree_root": "agents/worktrees", "agent_unit_root": "agents/units", "agent_report_root": "agents/reports", "agent_config_home": "agents/config-home", "pi_agent_root": "agents/pi"}
 
 
 def resolve_paths(config, base):
@@ -53,6 +53,12 @@ def resolve_paths(config, base):
     queue = dict(config.get("gpu_queue") or {})
     queue["state_dir"] = str(resolve(queue["state_dir"]) if "state_dir" in queue else state / "queue")
     config["gpu_queue"] = queue
+    cloud = config.get("cloud_agents")
+    if isinstance(cloud, dict) and cloud.get("credentials_file"):
+        cloud["credentials_file"] = str(resolve(cloud["credentials_file"]))
+    read_dirs = config.get("agent_external_read_dirs")
+    if isinstance(read_dirs, list):
+        config["agent_external_read_dirs"] = [str(resolve(value)) for value in read_dirs]
     return config
 
 
@@ -78,8 +84,15 @@ def assemble(directory):
     broker_root = str(directory.resolve().parent)
     ai_root = str(directory.resolve().parent.parent)
     raw = substitute(raw, {"broker_root": broker_root, "ai_root": ai_root})
+    def _resolve(value):
+        path = Path(str(value)).expanduser()
+        return path if path.is_absolute() else (Path(broker_root) / path).resolve()
+    state_value = str(_resolve(raw.get("state_dir", "var")))
+    models_value = str(_resolve(raw.get("models_root", "../models")))
+    raw = substitute(raw, {"broker_root": broker_root, "ai_root": ai_root, "state_dir": state_value, "models_root": models_value})
     raw["allowed_workspace_roots"] = [str(Path(str(root)).expanduser()) for root in raw.get("allowed_workspace_roots") or []]
     config = resolve_paths(raw, broker_root)
+    config["_broker_root"] = broker_root
     engines = {path.stem: read_toml(path) for path in layered(directory, "engines")}
     models = {}
     enabled = []
@@ -310,12 +323,24 @@ def validate_runtime(config, base=None):
     probe = runners.probe(config, root)
     if probe.get("enabled") and not probe.get("available"):
         problems.append(f"agent_runner: {probe.get('error')}")
+    cloud = config.get("cloud_agents")
+    if isinstance(cloud, dict) and cloud.get("enabled", True) and cloud.get("provider"):
+        path = runners.executable(config, root, "opencode")
+        version, error = runners.run_version(path)
+        if error:
+            problems.append(f"cloud_agents: OpenCode is not runnable at {path or '<unset>'}: {error}")
+        elif probe.get("runner") != "opencode":
+            if not version:
+                problems.append(f"cloud_agents: OpenCode at {path} printed no version")
     checked = set()
     for profile in agent_mcp.profiles(config).values():
         if not isinstance(profile, dict):
             continue
-        for server_name in profile.get("servers") or []:
-            if server_name in checked:
+        names = profile.get("servers")
+        if not isinstance(names, list):
+            continue
+        for server_name in names:
+            if not isinstance(server_name, str) or server_name in checked:
                 continue
             checked.add(server_name)
             server = agent_mcp.servers(config).get(server_name)
@@ -344,13 +369,28 @@ def load_checked(path, runtime=True, base=None):
     return config
 
 
-RESTART_KEYS = ("host", "port", "state_dir", "broker_db_path", "agent_unit_root", "lan_hosts", "gpu_queue", "gpu_indices")
+RESTART_KEYS = ("host", "port", "state_dir", "broker_db_path", "agent_unit_root", "lan_hosts", "gpu_queue", "gpu_indices", "max_agent_leases", "model_start_timeout_seconds", "docker_command_timeout_seconds")
 
 
 def reload_into(target, path):
     new = load_checked(path)
     changed = sorted(key for key in set(target) | set(new) if target.get(key) != new.get(key))
+    old_docker = (target.get("container_runtime") or {}).get("executable")
+    new_docker = (new.get("container_runtime") or {}).get("executable")
+    restart = [key for key in changed if key in RESTART_KEYS]
+    if old_docker != new_docker:
+        restart.append("container_runtime.executable")
+    preserved = {key: target[key] for key in RESTART_KEYS if key in target}
     for key in set(target) - set(new):
-        del target[key]
-    target.update(new)
-    return {"changed": changed, "restart_required": [key for key in changed if key in RESTART_KEYS]}
+        if key not in RESTART_KEYS:
+            del target[key]
+    for key, value in new.items():
+        if key in RESTART_KEYS and key in preserved:
+            target[key] = preserved[key]
+        else:
+            target[key] = value
+    if old_docker is not None and old_docker != new_docker:
+        runtime = dict(target.get("container_runtime") or {})
+        runtime["executable"] = old_docker
+        target["container_runtime"] = runtime
+    return {"changed": changed, "restart_required": sorted(set(restart))}

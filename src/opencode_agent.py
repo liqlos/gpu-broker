@@ -1,3 +1,4 @@
+import fnmatch
 import json
 import re
 import os
@@ -46,11 +47,28 @@ def agent_config(base_url, model_name, context_length, output_limit, ask_mode, m
         name = entry["name"]
         server = dict(entry["server"])
         server["enabled"] = True
-        if entry.get("tools") and "codemode" not in server:
-            server["codemode"] = False
+        tools = list(entry.get("tools") or [])
+        deny = list(entry.get("deny") or [])
+        tools_specified = entry.get("tools_specified", "tools" in entry)
+        if tools_specified or deny:
+            if "codemode" not in server:
+                server["codemode"] = False
         mcp[name] = server
-        permission[f"{name}_*"] = "allow"
-        permission.update({pattern: "deny" for pattern in (f"{name}_{value}" for value in entry.get("deny", []))})
+        if tools_specified:
+            permission[f"{name}_*"] = "deny"
+            for tool in tools:
+                if "*" in tool:
+                    if not any(fnmatch.fnmatch(tool, pattern) for pattern in deny):
+                        permission[f"{name}_{tool}"] = "allow"
+                    continue
+                if any(fnmatch.fnmatch(tool, pattern) or fnmatch.fnmatch(f"{name}_{tool}", f"{name}_{pattern}") for pattern in deny):
+                    continue
+                permission[f"{name}_{tool}"] = "allow"
+                if tool.startswith(f"{name}_"):
+                    permission[tool] = "allow"
+        else:
+            permission[f"{name}_*"] = "allow"
+        permission.update({pattern: "deny" for pattern in (f"{name}_{value}" for value in deny)})
     return {
         "model": f"local-broker/{model_name}",
         "small_model": f"local-broker/{model_name}",
@@ -77,7 +95,7 @@ def agent_config(base_url, model_name, context_length, output_limit, ask_mode, m
 def cloud_agent_config(cloud, api_key, ask_mode, mcp_names=()):
     permission = {"*": "deny", "read": "allow", "glob": "allow", "grep": "allow", "list": "allow"}
     if not ask_mode:
-        permission.update(edit="allow", bash="allow")
+        permission.update(edit="allow", bash="allow", shell="allow")
     provider_id = cloud["provider"]
     model_id = cloud["model"]
     ref = f"{provider_id}/{model_id}"

@@ -12,7 +12,7 @@ Service `gpu-broker`, default port 8096, MCP at `/mcp`, CLI `gpu` and `gpuq`. Th
 ## Requirements
 
 - Linux with systemd (the broker service is a systemd unit); macOS is not supported for running the broker.
-- NVIDIA driver (`nvidia-smi`), Docker, and the NVIDIA Container Toolkit so containers can see the GPUs; `python3` 3.11 or newer, `git`, `curl`.
+- NVIDIA driver (`nvidia-smi`), Docker, and the NVIDIA Container Toolkit so containers can see the GPUs; `python3` 3.11 or newer with `python3-venv` (or `uv`), `git`, `curl`.
 - A model available as a Docker image plus its weights (not included), or any OpenAI-compatible engine you configure.
 - Optional, only for local coding agents: **Pi** needs Node.js 22+ and npm (the installer puts Pi 1.10.0 in `var/pi` and verifies that exact version) or **OpenCode** as an executable you provide. A base installation without agents needs none of Node.js, Pi, OpenCode or personal agent settings.
 

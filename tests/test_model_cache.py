@@ -45,11 +45,11 @@ class ModelCacheTests(unittest.IsolatedAsyncioTestCase):
         broker = self.make_broker()
         broker.docker.logs.return_value = "GPU KV cache size: 12,345 tokens"
         model = {"name": "model", "container": {"Id": "first"}}
-        self.assertEqual(await broker.kv_capacity_tokens(model), 12345)
-        self.assertEqual(await broker.kv_capacity_tokens(model), 12345)
+        self.assertEqual(await broker.kv_capacity_tokens(model), int(12345 * 0.95))
+        self.assertEqual(await broker.kv_capacity_tokens(model), int(12345 * 0.95))
         self.assertEqual(broker.docker.logs.await_count, 1)
         broker.kv_capacity_by_instance.clear()
-        self.assertEqual(await broker.kv_capacity_tokens(model), 12345)
+        self.assertEqual(await broker.kv_capacity_tokens(model), int(12345 * 0.95))
         self.assertEqual(broker.docker.logs.await_count, 1)
 
 

@@ -35,6 +35,10 @@ def pi_server(server, timeout_seconds):
     return entry
 
 
+def denied_tool(name, tool, patterns):
+    return any(fnmatch.fnmatch(tool, pattern) or fnmatch.fnmatch(tool, f"{name}_{pattern}") or fnmatch.fnmatch(f"{name}_{tool}", pattern) for pattern in patterns)
+
+
 def agent_mcp(entries=(), timeout_seconds=1800):
     servers = {}
     for item in entries:
@@ -42,9 +46,25 @@ def agent_mcp(entries=(), timeout_seconds=1800):
         raw = item["server"]
         timeout = item.get("timeout_seconds") or timeout_seconds
         entry = pi_server(raw, timeout)
-        tools = [tool for tool in item.get("tools") or [] if not any(fnmatch.fnmatch(tool, pattern) or fnmatch.fnmatch(tool, f"{name}_{pattern}") for pattern in item.get("deny") or [])]
-        if tools:
-            entry["toolExposure"] = {"*": "hidden", **{tool: "direct" for tool in tools}}
+        tools = list(item.get("tools") or [])
+        deny = list(item.get("deny") or [])
+        tools_specified = item.get("tools_specified", "tools" in item)
+        if tools_specified:
+            exact = [tool for tool in tools if "*" not in tool and not denied_tool(name, tool, deny)]
+            patterns = [tool for tool in tools if "*" in tool]
+            overrides = {tool: "direct" for tool in exact}
+            overrides.update({pattern: "direct" for pattern in patterns})
+            overrides.update({pattern: "hidden" for pattern in deny})
+            overrides.setdefault("*", "hidden")
+            entry["exposure"] = "hidden"
+            entry["toolExposure"] = overrides
+        elif deny:
+            overrides = {pattern: "hidden" for pattern in deny}
+            overrides.setdefault("*", "direct")
+            entry["exposure"] = "hidden"
+            entry["toolExposure"] = overrides
+        else:
+            entry["exposure"] = "direct"
         servers[name] = entry
     return {"mcpServers": servers}
 

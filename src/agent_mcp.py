@@ -69,6 +69,11 @@ def normalize_server(server, base=None):
             normalized["command"] = command
         if isinstance(normalized.get("environment"), dict):
             normalized["environment"] = dict(normalized["environment"])
+        if normalized.get("cwd"):
+            cwd = Path(str(normalized["cwd"])).expanduser()
+            if not cwd.is_absolute() and base is not None:
+                cwd = Path(base) / cwd
+            normalized["cwd"] = os.path.normpath(os.path.abspath(str(cwd)))
         normalized.pop("url", None)
         normalized.pop("headers", None)
     return normalized
@@ -102,10 +107,10 @@ def granted(config, repo_root, base=None):
         if not isinstance(raw, dict) or raw.get("enabled", True) is False:
             continue
         server = normalize_server(raw, base)
-        tools = [item for item in (raw.get("tools") or []) if isinstance(item, str) and item]
-        deny = [item for item in (raw.get("deny") or []) if isinstance(item, str) and item]
+        tools = [item for item in (raw.get("tools") or []) if isinstance(item, str) and item] if isinstance(raw.get("tools"), list) else []
+        deny = [item for item in (raw.get("deny") or []) if isinstance(item, str) and item] if isinstance(raw.get("deny"), list) else []
         timeout = raw.get("timeout_seconds")
-        result.append({"name": name, "server": {**server, "enabled": True}, "tools": tools, "deny": deny, "timeout_seconds": timeout})
+        result.append({"name": name, "server": {**server, "enabled": True}, "tools": tools, "tools_specified": "tools" in raw, "deny": deny, "timeout_seconds": timeout})
     return result
 
 
@@ -117,7 +122,9 @@ def profile_summary(config, repo_root=None, base=None):
     for name, profile in profiles(config).items():
         if not isinstance(profile, dict):
             continue
-        rows.append({"name": name, "workspaces": list(profile.get("workspaces") or []), "servers": list(profile.get("servers") or [])})
+        workspaces = profile.get("workspaces") if isinstance(profile.get("workspaces"), list) else []
+        granted = profile.get("servers") if isinstance(profile.get("servers"), list) else []
+        rows.append({"name": name, "workspaces": [str(item) for item in workspaces], "servers": [str(item) for item in granted]})
     return rows
 
 

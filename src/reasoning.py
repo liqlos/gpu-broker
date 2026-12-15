@@ -38,9 +38,6 @@ def apply_llamacpp_reasoning(body, level):
         template_kwargs.pop("reasoning_effort", None)
         template_kwargs["enable_thinking"] = False
         body.pop("reasoning_effort", None)
-        body.setdefault("temperature", 0.7)
-        body.setdefault("top_p", 0.8)
-        body.setdefault("presence_penalty", 1.5)
     else:
         template_kwargs["reasoning_effort"] = effort
         template_kwargs.pop("enable_thinking", None)

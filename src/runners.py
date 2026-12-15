@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 import sys
@@ -15,18 +16,31 @@ def selected(config):
     return runner if isinstance(runner, str) else None
 
 
+def resolve_executable(value, root):
+    if not value:
+        return ""
+    value = str(value)
+    if "/" not in value and not value.startswith("~"):
+        return shutil.which(value) or value
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = Path(root) / path
+    return os.path.normpath(os.path.abspath(str(path)))
+
+
 def executable(config, root, runner=None):
     runner = selected(config) if runner is None else runner
-    root = Path(root)
+    root = Path(root).resolve()
     if runner == "pi":
-        return config.get("pi_executable") or str(root / "var" / "pi" / "node_modules" / ".bin" / "pi")
+        return resolve_executable(config.get("pi_executable") or str(root / "var" / "pi" / "node_modules" / ".bin" / "pi"), root)
     if runner == "opencode":
-        return config.get("opencode_executable") or shutil.which("opencode") or ""
+        return resolve_executable(config.get("opencode_executable") or shutil.which("opencode") or "", root)
     return ""
 
 
 def run_version(path):
-    if not path or not Path(path).is_file():
+    path = Path(str(path)).expanduser() if path else None
+    if not path or not path.is_file():
         return None, "executable is missing"
     try:
         result = subprocess.run([str(path), "--version"], capture_output=True, text=True, timeout=30)

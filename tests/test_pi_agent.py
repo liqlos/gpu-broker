@@ -48,7 +48,8 @@ class PiAgentDirTests(TestCase):
             self.assertEqual(servers["editor"], {"command": "/bin/true", "args": ["serve"], "env": {"EDITOR_HINTS": "off", "TOKEN": "${EDITOR_TOKEN}"}, "timeout": 900, "exposure": "direct"})
             self.assertEqual(servers["cad"]["exposure"], "direct")
             self.assertEqual(servers["newtool"]["headers"], {"Authorization": "Bearer ${NEW}"})
-            self.assertEqual(servers["searxng"]["toolExposure"], {"*": "hidden", "searxng_web_search": "direct", "web_url_read": "direct"})
+            self.assertEqual(servers["searxng"]["exposure"], "hidden")
+            self.assertEqual(servers["searxng"]["toolExposure"], {"searxng_web_search": "direct", "web_url_read": "direct", "agent_*": "hidden", "*": "hidden"})
             self.assertEqual(sorted(path.name for path in root.iterdir()), ["mcp.json", "models.json", "settings.json"])
             other = agent_mcp.granted(config, "/srv/elsewhere", "/srv")
             other_root = pi_agent.write_agent_dir(Path(tmp) / "other", other, "http://b", "local", 131072, 32768)
@@ -61,6 +62,20 @@ class PiAgentDirTests(TestCase):
             (home / ".config" / "opencode" / "opencode.json").write_text('{"mcp": {"servers": {"demo": {"url": "http://game"}}}}')
             root = pi_agent.write_agent_dir(Path(tmp) / "agent", [], "http://b", "local", 131072, 32768)
             self.assertEqual(json.loads((root / "mcp.json").read_text()), {"mcpServers": {}})
+
+    def test_deny_only_and_empty_allow_list_hide_tools(self):
+        entries = [
+            {"name": "s", "server": {"url": "http://x"}, "tools": [], "tools_specified": True, "deny": [], "timeout_seconds": None},
+            {"name": "d", "server": {"url": "http://y"}, "tools": [], "tools_specified": False, "deny": ["danger_*"], "timeout_seconds": None},
+            {"name": "o", "server": {"url": "http://z"}, "tools": ["a", "danger_*"], "tools_specified": True, "deny": ["danger_*"], "timeout_seconds": None},
+        ]
+        servers = pi_agent.agent_mcp(entries)["mcpServers"]
+        self.assertEqual(servers["s"]["exposure"], "hidden")
+        self.assertEqual(servers["s"]["toolExposure"], {"*": "hidden"})
+        self.assertEqual(servers["d"]["exposure"], "hidden")
+        self.assertEqual(servers["d"]["toolExposure"], {"danger_*": "hidden", "*": "direct"})
+        self.assertEqual(servers["o"]["exposure"], "hidden")
+        self.assertEqual(servers["o"]["toolExposure"], {"a": "direct", "danger_*": "hidden", "*": "hidden"})
 
     def test_model_and_compaction_follow_the_grant(self):
         with tempfile.TemporaryDirectory() as tmp:

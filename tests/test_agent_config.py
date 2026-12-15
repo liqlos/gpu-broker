@@ -140,6 +140,22 @@ servers = []
             runtime = config_loader.validate_runtime(config, directory)
             self.assertTrue(any("not found or not executable" in item and "/no/such/mcp-server" in item for item in runtime))
 
+    def test_malformed_mcp_tables_do_not_crash_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            write_config(directory, broker=BROKER + '\n[agent_mcp.profiles.default]\nservers = 5\n[agent_mcp.servers.bad]\nx = "bad"\n')
+            config = config_loader.load(directory)
+            problems = config_loader.validate(config)
+            self.assertTrue(any("servers must be a list" in item for item in problems))
+            self.assertEqual(config_loader.validate_runtime(config, directory), [])
+            self.assertEqual(config_loader.validate_runtime(config, directory), [])
+
+    def test_cloud_agents_require_a_runnable_opencode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            write_config(directory, broker=with_top(BROKER, 'agent_runner = "none"\nopencode_executable = "/no/such/opencode"\n[cloud_agents]\nenabled = true\nprovider = "cloud"\nmodel = "m"\nbase_url = "https://example.test/v1"\ncredentials_file = "c.json"\n'))
+            config = config_loader.load(directory)
+            problems = config_loader.validate_runtime(config, directory)
+            self.assertTrue(any("cloud_agents" in item and "OpenCode" in item for item in problems))
+
     def test_guidance_path_sets_the_guidance_source(self):
         with tempfile.TemporaryDirectory() as directory:
             write_config(directory, broker=with_top(BROKER, 'guidance_path = "custom/guidance.toml"'))

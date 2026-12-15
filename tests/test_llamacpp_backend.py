@@ -85,9 +85,11 @@ class LlamaCppBackendTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("thinking_token_budget", body)
             self.assertNotIn("reasoning_budget_tokens", body)
 
-    def test_off_uses_non_thinking_sampling_unless_client_sets_it(self):
+    def test_off_does_not_inject_model_specific_sampling(self):
         body = apply_llamacpp_reasoning({}, "off")
-        self.assertEqual((body["temperature"], body["top_p"], body["presence_penalty"]), (0.7, 0.8, 1.5))
+        self.assertNotIn("temperature", body)
+        self.assertNotIn("top_p", body)
+        self.assertNotIn("presence_penalty", body)
         body = apply_llamacpp_reasoning({"temperature": 0.2, "top_p": 0.5, "presence_penalty": 0}, "off")
         self.assertEqual((body["temperature"], body["top_p"], body["presence_penalty"]), (0.2, 0.5, 0))
         body = apply_llamacpp_reasoning({}, "medium")

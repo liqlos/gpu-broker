@@ -284,7 +284,9 @@ class VllmEngine(Engine):
         match = re.search(r"GPU KV cache size:\s*([\d,]+) tokens", logs)
         if not match:
             raise HTTPException(503, {"code": "kv_measurement_unavailable", "requested": {"model": model["name"]}, "available": {}, "limiting_factor": "vllm_logs", "retryable": True, "alternatives": [{"action": "retry"}]})
-        capacity = int(match.group(1).replace(",", ""))
+        measured = int(match.group(1).replace(",", ""))
+        capacity = int(measured * (1 - reserve_fraction(broker, spec)))
+        broker.__dict__.setdefault("kv_capacity_by_model", {})[model["name"]] = capacity
         if container_id:
             broker.kv_capacity_by_instance[container_id] = capacity
             broker.db.execute("INSERT OR REPLACE INTO model_kv_cache(container_id,model_name,capacity_tokens,measured) VALUES(?,?,?,?)", (container_id, model["name"], capacity, time.time()))

@@ -13,7 +13,7 @@ import zlib
 BASE = sys.argv[1]
 NAME = sys.argv[2]
 OUT = sys.argv[3]
-MODEL = os.environ.get("GPU_SMOKE_MODEL") or "test-model"
+MODEL = os.environ.get("GPU_SMOKE_MODEL") or "local"
 RESULTS = []
 START = time.time()
 

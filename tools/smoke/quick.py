@@ -5,7 +5,7 @@ import time
 import urllib.request
 
 BASE = sys.argv[1]
-MODEL = os.environ.get("GPU_SMOKE_MODEL") or "test-model"
+MODEL = os.environ.get("GPU_SMOKE_MODEL") or "local"
 
 
 def chat(content, max_tokens):

@@ -65,13 +65,27 @@ class AgentResultTests(TestCase):
         self.assertFalse(cfg["mcp"]["searxng"]["codemode"])
         self.assertNotIn("browse", cfg["mcp"])
         self.assertEqual(cfg["permission"]["editor_*"], "allow")
-        self.assertEqual(cfg["permission"]["searxng_*"], "allow")
+        self.assertEqual(cfg["permission"]["searxng_*"], "deny")
+        self.assertEqual(cfg["permission"]["searxng_searxng_web_search"], "allow")
+        self.assertEqual(cfg["permission"]["web_url_read"] if "web_url_read" in cfg["permission"] else cfg["permission"]["searxng_web_url_read"], "allow")
         self.assertEqual(cfg["permission"]["searxng_agent_*"], "deny")
         outsider = agent_mcp.granted(config, "/srv/other")
         self.assertEqual([entry["name"] for entry in outsider], ["searxng"])
         no_servers = agent_config("http://x", "m", 1000, 100, False, (), servers=agent_mcp.granted({"agent_mcp": {"servers": {}, "profiles": {}}}, "/srv/project"))
         self.assertEqual(no_servers["mcp"], {})
 
+
+    def test_tool_allowlist_and_deny_are_enforced(self):
+        entries = [
+            {"name": "s", "server": {"url": "http://x"}, "tools": ["a", "b"], "tools_specified": True, "deny": ["b"], "timeout_seconds": None},
+            {"name": "empty", "server": {"url": "http://y"}, "tools": [], "tools_specified": True, "deny": [], "timeout_seconds": None},
+        ]
+        cfg = agent_config("http://x", "m", 1000, 100, False, (), servers=entries)
+        self.assertFalse(cfg["mcp"]["s"]["codemode"])
+        self.assertEqual(cfg["permission"]["s_*"], "deny")
+        self.assertEqual(cfg["permission"]["s_a"], "allow")
+        self.assertEqual(cfg["permission"]["s_b"], "deny")
+        self.assertEqual(cfg["permission"]["empty_*"], "deny")
 
     def test_compaction_leaves_room_for_a_full_summary(self):
         cfg = agent_config("http://localhost/lease", "qwen", 249036, 32768, False)

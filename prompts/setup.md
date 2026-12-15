@@ -41,10 +41,10 @@ Tell the user what you chose, why, and the download size.
 - `gpu doctor` and `gpu config check`: validation covers the merged config, the selected runner (if any) and the explicit MCP servers. Fix everything it reports.
 - `sudo systemctl start gpu-broker` (or `restart`). The installer reads the configured port; the default is 8096. For another port set `port` and `public_url` in `config/local/broker.toml`, restart, and use `GPU_BROKER_API=http://127.0.0.1:<port>` for the CLI.
 - `gpu machine` must say the model fits. The first request loads it; `gpu status` shows when it is ready.
-- Check a reply with the configured port:
+- Check a reply, using the configured port (8096 by default; replace PORT if you changed it):
 
 ```bash
-curl -s 127.0.0.1:8096/v1/chat/completions -H 'content-type: application/json' \
+curl -s 127.0.0.1:PORT/v1/chat/completions -H 'content-type: application/json' \
   -d '{"model":"local","messages":[{"role":"user","content":"Write a Python function that reverses a string."}],"max_tokens":300}'
 ```
 
