@@ -1,0 +1,98 @@
+import fnmatch
+import json
+import re
+from pathlib import Path
+
+from opencode_agent import compaction_buffer
+
+PI_VERSION = "1.10.0"
+PI_PACKAGE = "@earendil-works/pi-coding-agent"
+PROVIDER = "local-broker"
+ASK_TOOLS = "read,grep,find,ls,mcp__*"
+CONTEXT_NAMES = ("AGENTS.md", "CLAUDE.md")
+ENV_REFERENCE = re.compile(r"\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def env_value(value):
+    return ENV_REFERENCE.sub(r"${\1}", value) if isinstance(value, str) else value
+
+
+def pi_server(server, timeout_seconds):
+    if server.get("url") or server.get("type") == "remote":
+        entry = {"url": server["url"]}
+        if server.get("headers"):
+            entry["headers"] = {key: env_value(value) for key, value in server["headers"].items()}
+    else:
+        command = server.get("command") or []
+        command = [command] if isinstance(command, str) else list(command)
+        entry = {"command": command[0], "args": command[1:]}
+        if server.get("environment"):
+            entry["env"] = {key: env_value(value) for key, value in server["environment"].items()}
+        if server.get("cwd"):
+            entry["cwd"] = server["cwd"]
+    entry["timeout"] = timeout_seconds
+    entry["exposure"] = "direct"
+    return entry
+
+
+def agent_mcp(entries=(), timeout_seconds=1800):
+    servers = {}
+    for item in entries:
+        name = item["name"]
+        raw = item["server"]
+        timeout = item.get("timeout_seconds") or timeout_seconds
+        entry = pi_server(raw, timeout)
+        tools = [tool for tool in item.get("tools") or [] if not any(fnmatch.fnmatch(tool, pattern) or fnmatch.fnmatch(tool, f"{name}_{pattern}") for pattern in item.get("deny") or [])]
+        if tools:
+            entry["toolExposure"] = {"*": "hidden", **{tool: "direct" for tool in tools}}
+        servers[name] = entry
+    return {"mcpServers": servers}
+
+
+THINKING_LEVELS = {"off": "none", "minimal": None, "low": "low", "medium": "medium", "high": None, "xhigh": "xhigh", "max": None}
+THINKING_ALIASES = {"high": "xhigh", "max": "xhigh"}
+HTTP_IDLE_TIMEOUT_MS = 21660000
+KEEP_RECENT_TOKENS = 20000
+
+
+def thinking_level(level):
+    level = str(level or "medium").lower()
+    level = THINKING_ALIASES.get(level, level)
+    return level if THINKING_LEVELS.get(level) else "medium"
+
+
+def agent_models(base_url, model_name, context_length, output_limit, display_name=None, vision=False):
+    model = {"id": model_name, "name": display_name or f"{model_name} (local)", "reasoning": True, "thinkingLevelMap": THINKING_LEVELS, "input": ["text", "image"] if vision else ["text"], "contextWindow": context_length, "maxTokens": output_limit, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}
+    return {"providers": {PROVIDER: {"name": "Local GPU broker", "baseUrl": base_url, "api": "openai-completions", "apiKey": "local-pi-broker-lease", "models": [model]}}}
+
+
+def agent_settings(context_length, output_limit, reasoning_level=None):
+    return {"compaction": {"enabled": True, "reserveTokens": compaction_buffer(context_length, output_limit), "keepRecentTokens": KEEP_RECENT_TOKENS}, "defaultThinkingLevel": thinking_level(reasoning_level), "httpIdleTimeoutMs": HTTP_IDLE_TIMEOUT_MS, "cacheWarming": "off", "quietStartup": True}
+
+
+def context_files(worktree_path):
+    return [Path(worktree_path) / name for name in CONTEXT_NAMES if (Path(worktree_path) / name).is_file()]
+
+
+def write_agent_dir(root, entries, base_url, model_name, context_length, output_limit, display_name=None, vision=False, timeout_seconds=1800, reasoning_level=None):
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    for stale in root.iterdir():
+        if stale.is_file():
+            stale.unlink()
+    (root / "mcp.json").write_text(json.dumps(agent_mcp(entries, timeout_seconds), indent=1))
+    (root / "models.json").write_text(json.dumps(agent_models(base_url, model_name, context_length, output_limit, display_name, vision), indent=1))
+    (root / "settings.json").write_text(json.dumps(agent_settings(context_length, output_limit, reasoning_level), indent=1))
+    return root
+
+
+def agent_args(executable, agent_dir, model_name, prompt, instructions, ask_mode, contexts=(), files=()):
+    args = [executable, "--agent-dir", str(agent_dir), "--mode", "json", "--no-session", "--no-approve", "--offline", "--no-context-files", "--no-skills", "--no-prompt-templates", "--model", f"{PROVIDER}/{model_name}", "--append-system-prompt", prompt]
+    for path in contexts:
+        args.extend(["--append-system-prompt", str(path)])
+    if ask_mode:
+        args.extend(["--tools", ASK_TOOLS])
+    args.append("--")
+    args.extend(f"@{path}" for path in files)
+    args.append(instructions)
+    return args

@@ -10,16 +10,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
+sys.path.insert(0, str(HERE))
+from fake_config import write_config
 
 
 def prepare(workdir):
-    config = workdir / "config"
-    if config.exists():
-        shutil.rmtree(config)
-    shutil.copytree(ROOT / "config", config)
-    text = (config / "broker.toml").read_text()
-    (config / "broker.toml").write_text(text.replace('state_dir = "var"', f'state_dir = "{workdir / "state"}"'))
     (workdir / "state").mkdir(parents=True, exist_ok=True)
+    config = write_config(ROOT, workdir / "config", workdir / "state")
     os.environ["GPU_BROKER_CONFIG"] = str(config)
     os.environ["GPU_BROKER_DB"] = str(workdir / "state" / "broker.sqlite3")
     sys.path.insert(0, str(ROOT / "src"))

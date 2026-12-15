@@ -13,7 +13,7 @@ import zlib
 BASE = sys.argv[1]
 NAME = sys.argv[2]
 OUT = sys.argv[3]
-MODEL = "test-model"
+MODEL = os.environ.get("GPU_SMOKE_MODEL") or "test-model"
 RESULTS = []
 START = time.time()
 
@@ -240,7 +240,7 @@ except Exception as error:
 record("container_final_state", container_state().startswith("running"), {"state": container_state()})
 with open(os.path.join(OUT, "results.json"), "w") as handle:
     json.dump(RESULTS, handle, indent=1, ensure_ascii=False)
-lines = ["# model llama.cpp smoke", ""]
+lines = [f"# {MODEL} llama.cpp smoke", ""]
 for item in RESULTS:
     lines.append(f"- {'PASS' if item['ok'] else 'FAIL'} {item['test']} ({item['at_s']} s): {json.dumps(item['detail'], ensure_ascii=False)[:700]}")
 text = "\n".join(lines) + "\n"

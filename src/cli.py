@@ -86,10 +86,21 @@ def cmd_resources(args):
         print("nothing holds the cards")
 
 
+def guidance_from_config():
+    sys.path.insert(0, HERE)
+    import config_loader
+    path = os.environ.get("GPU_BROKER_CONFIG", os.path.join(ROOT, "config"))
+    try:
+        return config_loader.load(path).get("guidance") or {}
+    except config_loader.ConfigError as exc:
+        print("\n".join(exc.problems), file=sys.stderr)
+        sys.exit(1)
+
+
 def cmd_docs(args):
     sys.path.insert(0, HERE)
     import guidance
-    data = guidance.load(os.environ.get("GPU_BROKER_CONFIG", os.path.join(ROOT, "config")))
+    data = guidance_from_config()
     if not data:
         print("gpu: no guidance.toml found")
         sys.exit(1)
@@ -119,10 +130,7 @@ def eval_suite(args):
     except (evals.SuiteError, OSError, ValueError) as error:
         print(f"gpu: {error}", file=sys.stderr)
         sys.exit(1)
-    try:
-        levels = set((guidance.load(os.environ.get("GPU_BROKER_CONFIG", os.path.join(ROOT, "config"))) or {}).get("levels") or {}) or None
-    except Exception:
-        levels = None
+    levels = set((guidance_from_config() or {}).get("levels") or {}) or None
     return evals, suite, levels
 
 
@@ -429,7 +437,7 @@ def cmd_model_pin(args):
         print(f"gpu: no registry digest for {image}: {done.stderr.strip() or 'image was not pulled from a registry'}")
         sys.exit(1)
     print(f'image = "{digest}"')
-    print("put this line in the engine file; the running container is then recreated (model reload) the next time the model starts")
+    print("put this line in the model file (or its engine file); the container is recreated the next time the model starts")
 
 
 def cmd_agent_start(args):
@@ -538,23 +546,95 @@ def cmd_events(args):
             return
 
 
+def config_base(path):
+    return os.path.dirname(os.path.abspath(path)) if os.path.isdir(path) else ROOT
+
+
+def config_problems(path):
+    sys.path.insert(0, HERE)
+    import config_loader
+    try:
+        config = config_loader.load(path)
+    except config_loader.ConfigError as exc:
+        return None, exc.problems
+    problems = config_loader.validate(config)
+    problems = problems + config_loader.validate_runtime(config, config_base(path))
+    return config, problems
+
+
 def cmd_config(args):
     if args.action == "reload":
         show(call("/v1/config/reload", {}))
         return
-    sys.path.insert(0, HERE)
-    import config_loader
     path = os.environ.get("GPU_BROKER_CONFIG", os.path.join(ROOT, "config"))
-    try:
-        config = config_loader.load(path)
-    except config_loader.ConfigError as exc:
-        print("\n".join(exc.problems))
-        sys.exit(1)
-    problems = config_loader.validate(config)
+    config, problems = config_problems(path)
     if args.action == "show":
-        show(config)
+        if config is not None:
+            show(config)
     print("\n".join(problems) if problems else "configuration is valid", file=sys.stderr if args.action == "show" else sys.stdout)
     sys.exit(1 if problems else 0)
+
+
+def cmd_doctor(args):
+    sys.path.insert(0, HERE)
+    import agent_mcp
+    import runners
+    path = os.environ.get("GPU_BROKER_CONFIG", os.path.join(ROOT, "config"))
+    base = config_base(path)
+    config, problems = config_problems(path)
+    report = {"configuration": {"path": path, "valid": not problems, "problems": problems or []}}
+    if config is not None:
+        probe = runners.probe(config, base)
+        report["agent_runner"] = probe
+        server_table = agent_mcp.servers(config)
+        profiles = agent_mcp.profile_summary(config)
+        report["agent_mcp"] = {"servers": {}, "profiles": profiles}
+        for name, server in server_table.items():
+            row = {"type": "remote" if server.get("url") or server.get("type") == "remote" else "local", "enabled": server.get("enabled", True) is not False, "ok": True, "detail": None}
+            if row["enabled"]:
+                if row["type"] == "remote":
+                    row["detail"] = str(server.get("url") or "")
+                else:
+                    command = agent_mcp.resolve_command(server, base)
+                    row["detail"] = command[0] if command else ""
+                    row["ok"] = bool(command) and os.path.isfile(command[0]) and os.access(command[0], os.X_OK)
+                    if not row["ok"]:
+                        row["detail"] = (row["detail"] or "<empty>") + " (not found or not executable)"
+                missing_env = [name for name in agent_mcp.env_references(server) if name not in os.environ]
+                if missing_env:
+                    row["missing_environment"] = missing_env
+            report["agent_mcp"]["servers"][name] = row
+    if args.json:
+        show(report)
+    else:
+        print(f"configuration: {'valid' if report['configuration']['valid'] else 'invalid'} ({path})")
+        for problem in report["configuration"]["problems"]:
+            print(f"  - {problem}")
+        runner = report.get("agent_runner")
+        if runner:
+            if not runner.get("enabled"):
+                print("agent_runner: none (local agents disabled)")
+            else:
+                status = f"{runner['version'] or 'unknown'} expected {runner['expected_version']}" if runner.get("expected_version") else str(runner.get("version") or "unknown")
+                print(f"agent_runner: {runner['runner']} {'ready' if runner.get('available') else 'NOT READY'} ({runner.get('executable') or '<unset>'}; {status})")
+                if runner.get("error"):
+                    print(f"  - {runner['error']}")
+        if "agent_mcp" in report:
+            print(f"mcp servers: {len(report['agent_mcp']['servers'])}, profiles: {len(report['agent_mcp']['profiles'])}")
+            for profile in report["agent_mcp"]["profiles"]:
+                workspace = ", ".join(profile["workspaces"]) if profile["workspaces"] else "default"
+                print(f"  profile {profile['name']} [{workspace}]: {', '.join(profile['servers']) or 'none'}")
+            for name, row in report["agent_mcp"]["servers"].items():
+                if not row["enabled"]:
+                    print(f"  server {name}: disabled")
+                    continue
+                state = "ok" if row["ok"] else "unavailable"
+                extra = f"; missing environment: {', '.join(row['missing_environment'])}" if row.get("missing_environment") else ""
+                print(f"  server {name}: {state} ({row['type']}) {row['detail']}{extra}")
+    runner = report.get("agent_runner") or {}
+    runner_ok = not runner.get("enabled") or runner.get("available")
+    servers_ok = all(row.get("ok", True) for row in report.get("agent_mcp", {}).get("servers", {}).values() if row.get("enabled", True))
+    sys.exit(0 if report["configuration"]["valid"] and runner_ok and servers_ok else 1)
 
 
 def cmd_restart(args):
@@ -611,7 +691,7 @@ def build_parser():
     p.add_argument("--json", action="store_true")
     p = add("resources", cmd_resources, "who holds the cards; --as shows who would yield to a requester")
     p.add_argument("--as", dest="requester", choices=["now", "normal", "background", "llm"])
-    p = add("docs", cmd_docs, "guidance for local agents from config/guidance.toml (markdown for AGENTS.md)")
+    p = add("docs", cmd_docs, "guidance for local agents from guidance_path or config/guidance.toml (markdown for AGENTS.md)")
     p.add_argument("section", nargs="?", choices=["levels", "forms", "acceptance"])
     p = sub.add_parser("eval", help="how well the local model handles this project's work; without a subcommand shows what is measured")
     p.add_argument("--repo", help="project folder (default: current directory)")
@@ -662,6 +742,8 @@ def build_parser():
         p.set_defaults(func=func)
     p = add("machine", cmd_machine, "GPUs, RAM, CPU and disks the broker sees, and whether each model's requirements fit")
     p.add_argument("--json", action="store_true")
+    p = add("doctor", cmd_doctor, "validate config, selected agent runner version and explicit MCP servers")
+    p.add_argument("--json", action="store_true")
     add("raw", cmd_raw, "full /v1/status")
     add("leases", cmd_section("leases"))
     add("agents", cmd_section("agents"))
@@ -689,7 +771,9 @@ def build_parser():
     p.add_argument("--force", action="store_true", help="cancel running agents and batches instead of waiting for them")
     p.add_argument("--yes", action="store_true", help="with --force: cancel even when agents or batches are running")
     p.add_argument("--wait", type=int, default=300)
-    add("check", cmd_model_check, "same as model check")
+    p = add("check", cmd_model_check, "same as model check")
+    p.add_argument("model", nargs="?", help="model name (default: what local points to)")
+    p.add_argument("--gpus", type=int, help="override the model's configured cards with a card count")
 
     agent = sub.add_parser("agent", help="local coding agents").add_subparsers(dest="action", required=True)
     p = agent.add_parser("start", help="start an agent; TASK or - for stdin")

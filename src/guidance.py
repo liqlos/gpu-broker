@@ -2,11 +2,23 @@ import tomllib
 from pathlib import Path
 
 
-def load(directory):
-    path = Path(directory) / "guidance.toml"
+class GuidanceError(Exception):
+    pass
+
+
+def load_path(path):
+    path = Path(path)
     try:
         return tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise GuidanceError(f"{path}: {exc}") from exc
+
+
+def load(directory, path=None):
+    target = Path(path) if path else Path(directory) / "guidance.toml"
+    try:
+        return load_path(target)
+    except GuidanceError:
         return {}
 
 

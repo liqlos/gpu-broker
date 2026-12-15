@@ -7,7 +7,7 @@ After=network-online.target docker.service
 Type=simple
 User=@USER@
 WorkingDirectory=@ROOT@
-Environment=PATH=@HOME@/.local/bin:@HOME@/.opencode/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PATH=@HOME@/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=-@ROOT@/config/local/service.env
 ExecStart=@ROOT@/.venv/bin/python @ROOT@/src/app.py

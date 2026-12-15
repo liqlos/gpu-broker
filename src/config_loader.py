@@ -1,10 +1,14 @@
 import json
+import os
 import re
 import tomllib
 from pathlib import Path
+from urllib.parse import urlparse
 
+import agent_mcp
 import guidance
 import resources
+import runners
 from engines import ENGINES
 
 PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
@@ -71,8 +75,11 @@ def assemble(directory):
     raw = read_toml(directory / "broker.toml")
     if (directory / "local" / "broker.toml").exists():
         raw = merge(raw, read_toml(directory / "local" / "broker.toml"))
+    broker_root = str(directory.resolve().parent)
+    ai_root = str(directory.resolve().parent.parent)
+    raw = substitute(raw, {"broker_root": broker_root, "ai_root": ai_root})
     raw["allowed_workspace_roots"] = [str(Path(str(root)).expanduser()) for root in raw.get("allowed_workspace_roots") or []]
-    config = resolve_paths(raw, directory.resolve().parent)
+    config = resolve_paths(raw, broker_root)
     engines = {path.stem: read_toml(path) for path in layered(directory, "engines")}
     models = {}
     enabled = []
@@ -81,7 +88,7 @@ def assemble(directory):
         name = data.pop("name", path.stem)
         is_enabled = data.pop("enabled", True)
         spec = {**engines.get(data.get("backend"), {}), **data}
-        spec = substitute(spec, {"models_root": config["models_root"], "state_dir": config["state_dir"], "ai_root": str(directory.resolve().parent.parent), **spec})
+        spec = substitute(spec, {"models_root": config["models_root"], "state_dir": config["state_dir"], "ai_root": ai_root, "broker_root": broker_root, **spec})
         models[name] = spec
         if is_enabled:
             enabled.append(name)
@@ -92,7 +99,22 @@ def assemble(directory):
     config["model_aliases"] = read_toml(aliases_path) if aliases_path.exists() else {}
     if (directory / "local" / "aliases.toml").exists():
         config["model_aliases"].update(read_toml(directory / "local" / "aliases.toml"))
-    config["guidance"] = guidance.load(directory)
+    base = directory.resolve().parent
+    guidance_value = raw.get("guidance_path")
+    if guidance_value:
+        guidance_path = Path(str(guidance_value)).expanduser()
+        if not guidance_path.is_absolute():
+            guidance_path = (base / guidance_path).resolve()
+        try:
+            config["guidance"] = guidance.load_path(guidance_path)
+        except guidance.GuidanceError as exc:
+            raise ConfigError([str(exc)]) from exc
+        config["guidance_path"] = str(guidance_path)
+    else:
+        config["guidance"] = guidance.load(directory)
+        config["guidance_path"] = str((directory / "guidance.toml").resolve())
+    config.setdefault("agent_runner", "none")
+    config.setdefault("agent_mcp", {"servers": {}, "profiles": {}})
     config.setdefault("managed_models", enabled)
     config.setdefault("codex_model_names", enabled)
     return config
@@ -102,7 +124,10 @@ def load(path):
     path = Path(path)
     if path.is_dir():
         return assemble(path)
-    return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ConfigError([f"{path}: {exc}"]) from exc
 
 
 REQUIRE_KEYS = ("gpus", "min_vram_mb_per_gpu", "min_vram_mb_total", "min_ram_gb", "min_cpu_threads", "disk", "min_free_disk_gb")
@@ -120,13 +145,15 @@ def validate(config):
         if backend not in ENGINES:
             problems.append(f"model {name}: backend {backend!r} is not one of {sorted(ENGINES)}")
             continue
-        for key in ("container_name", "image", "host_port"):
+        for key in ("container_name", "image", "host_port", "container_port"):
             if key not in spec:
                 problems.append(f"model {name}: {key} is required")
-        if ENGINES[backend].fixed_limits:
-            for key in FIXED_LIMIT_KEYS:
-                if not isinstance(spec.get(key), int) or spec[key] < 1:
-                    problems.append(f"model {name}: {key} must be a positive integer")
+        for key in ("host_port", "container_port"):
+            if key in spec and (isinstance(spec[key], bool) or not isinstance(spec[key], int) or not 1 <= spec[key] <= 65535):
+                problems.append(f"model {name}: {key} must be an integer in 1..65535")
+        for key in FIXED_LIMIT_KEYS:
+            if not isinstance(spec.get(key), int) or isinstance(spec.get(key), bool) or spec[key] < 1:
+                problems.append(f"model {name}: {key} must be a positive integer")
         requires = spec.get("requires")
         if requires is not None:
             if not isinstance(requires, dict):
@@ -160,6 +187,10 @@ def validate(config):
         ports.setdefault(port, name)
     problems.extend(resources.validate(config))
     problems.extend(guidance.validate(config.get("guidance") or {}))
+    problems.extend(validate_agent_mcp(config))
+    runner = config.get("agent_runner", "none")
+    if runner not in runners.RUNNERS:
+        problems.append(f"broker.toml: agent_runner {runner!r} must be one of {', '.join(runners.RUNNERS)}")
     indices = config.get("gpu_indices")
     if indices is not None and indices != "auto" and (not isinstance(indices, list) or not indices or not all(isinstance(item, int) and not isinstance(item, bool) and item >= 0 for item in indices) or len(set(indices)) != len(indices)):
         problems.append('broker.toml: gpu_indices must be "auto" or a list of unique card indices')
@@ -169,9 +200,145 @@ def validate(config):
     return problems
 
 
-def load_checked(path):
+def validate_agent_mcp(config):
+    problems = []
+    for key in agent_mcp.DEPRECATED_KEYS:
+        if key in config:
+            problems.append(f"broker.toml: {key} is no longer supported; define servers in [agent_mcp.servers] and grant them in [agent_mcp.profiles] instead (docs/CONFIG.md)")
+    table = config.get("agent_mcp")
+    if table is None:
+        return problems
+    if not isinstance(table, dict):
+        return problems + ["agent_mcp must be a table with servers and profiles"]
+    for key in table:
+        if key not in ("servers", "profiles"):
+            problems.append(f"agent_mcp: unknown key {key!r}; expected servers or profiles")
+    server_table = table.get("servers", {})
+    profiles_table = table.get("profiles", {})
+    if not isinstance(server_table, dict):
+        problems.append("agent_mcp.servers must be a table")
+        server_table = {}
+    if not isinstance(profiles_table, dict):
+        problems.append("agent_mcp.profiles must be a table")
+        profiles_table = {}
+    for name, server in server_table.items():
+        where = f"agent_mcp.servers.{name}"
+        if not agent_mcp.NAME.match(str(name)):
+            problems.append(f"{where}: server name must use letters, digits, '_' or '-'")
+        if not isinstance(server, dict):
+            problems.append(f"{where}: must be a table")
+            continue
+        remote = bool(server.get("url")) or server.get("type") == "remote"
+        local = bool(server.get("command")) or server.get("type") == "local"
+        if server.get("type") not in (None, "local", "remote"):
+            problems.append(f"{where}.type must be local or remote")
+        if remote and local:
+            problems.append(f"{where}: set either url or command, not both")
+        elif remote:
+            url = server.get("url")
+            parsed = urlparse(str(url)) if isinstance(url, str) else None
+            if not url or not parsed or parsed.scheme not in ("http", "https") or not parsed.netloc:
+                problems.append(f"{where}.url must be an http(s) URL")
+            headers = server.get("headers")
+            if headers is not None and (not isinstance(headers, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in headers.items())):
+                problems.append(f"{where}.headers must be a table of strings")
+        elif local:
+            command = server.get("command")
+            if isinstance(command, str):
+                valid = bool(command.strip())
+            elif isinstance(command, list):
+                valid = bool(command) and all(isinstance(item, str) and item.strip() for item in command)
+            else:
+                valid = False
+            if not valid:
+                problems.append(f"{where}.command must be a nonempty string or list of strings")
+            environment = server.get("environment")
+            if environment is not None and (not isinstance(environment, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in environment.items())):
+                problems.append(f"{where}.environment must be a table of strings")
+        else:
+            problems.append(f"{where}: set type = \"local\" with command or type = \"remote\" with url")
+        if "tools" in server and (not isinstance(server["tools"], list) or not all(isinstance(item, str) and item for item in server["tools"])):
+            problems.append(f"{where}.tools must be a list of tool names")
+        if "deny" in server and (not isinstance(server["deny"], list) or not all(isinstance(item, str) and item for item in server["deny"])):
+            problems.append(f"{where}.deny must be a list of permission patterns")
+        if "timeout_seconds" in server and (isinstance(server["timeout_seconds"], bool) or not isinstance(server["timeout_seconds"], int) or server["timeout_seconds"] < 1):
+            problems.append(f"{where}.timeout_seconds must be a positive integer")
+        if "enabled" in server and not isinstance(server["enabled"], bool):
+            problems.append(f"{where}.enabled must be true or false")
+    defaults = []
+    seen_workspaces = {}
+    for name, profile in profiles_table.items():
+        where = f"agent_mcp.profiles.{name}"
+        if not isinstance(profile, dict):
+            problems.append(f"{where}: must be a table")
+            continue
+        for key in profile:
+            if key not in ("servers", "workspaces"):
+                problems.append(f"{where}: unknown key {key!r}; expected servers or workspaces")
+        granted = profile.get("servers")
+        if not isinstance(granted, list) or not all(isinstance(item, str) for item in granted):
+            problems.append(f"{where}.servers must be a list of server names")
+            granted = []
+        for server_name in granted:
+            if server_name not in server_table:
+                problems.append(f"{where}: server {server_name!r} is not defined in agent_mcp.servers")
+            elif isinstance(server_table.get(server_name), dict) and server_table[server_name].get("enabled", True) is False:
+                problems.append(f"{where}: server {server_name!r} is disabled")
+        workspaces = profile.get("workspaces", [])
+        if not isinstance(workspaces, list) or not all(isinstance(item, str) and item.strip() for item in workspaces):
+            problems.append(f"{where}.workspaces must be a list of directory paths")
+            workspaces = []
+        if not workspaces:
+            defaults.append(name)
+        for workspace in workspaces:
+            path = Path(workspace).expanduser()
+            if not path.is_absolute():
+                problems.append(f"{where}.workspaces: {workspace!r} must be an absolute path")
+                continue
+            key = str(path.resolve())
+            if key in seen_workspaces and seen_workspaces[key] != name:
+                problems.append(f"{where}.workspaces: {workspace} is already assigned to profile {seen_workspaces[key]!r}")
+            seen_workspaces[key] = name
+    if len(defaults) > 1:
+        problems.append(f"agent_mcp.profiles: more than one default profile without workspaces: {', '.join(defaults)}")
+    return problems
+
+
+def validate_runtime(config, base=None):
+    problems = []
+    root = Path(base) if base is not None else Path(__file__).resolve().parents[1]
+    probe = runners.probe(config, root)
+    if probe.get("enabled") and not probe.get("available"):
+        problems.append(f"agent_runner: {probe.get('error')}")
+    checked = set()
+    for profile in agent_mcp.profiles(config).values():
+        if not isinstance(profile, dict):
+            continue
+        for server_name in profile.get("servers") or []:
+            if server_name in checked:
+                continue
+            checked.add(server_name)
+            server = agent_mcp.servers(config).get(server_name)
+            if not isinstance(server, dict) or server.get("enabled", True) is False:
+                continue
+            if server.get("url") or server.get("type") == "remote":
+                continue
+            command = agent_mcp.resolve_command(server, root)
+            if not command:
+                problems.append(f"agent_mcp.servers.{server_name}: command is empty")
+                continue
+            first = command[0]
+            path = Path(first)
+            if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+                problems.append(f"agent_mcp.servers.{server_name}: executable not found or not executable: {first}")
+    return problems
+
+
+def load_checked(path, runtime=True, base=None):
     config = load(path)
     problems = validate(config)
+    if runtime:
+        problems = problems + validate_runtime(config, base if base is not None else (Path(path).resolve().parent if Path(path).is_dir() else None))
     if problems:
         raise ConfigError(problems)
     return config

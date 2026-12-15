@@ -20,6 +20,7 @@ docker rm -f "$NAME" > /dev/null 2>&1
 SPEC=$("$HERE/../../.venv/bin/python" -I "$HERE/spec.py" "$CONFIG" "${1:-}") || exit 2
 eval "docker run --detach --name $NAME --restart no --init --gpus '\"device=$DEV\"' --publish 127.0.0.1:$PORT:8080 $SPEC" || exit 3
 
+export GPU_SMOKE_MODEL=$("$HERE/../../.venv/bin/python" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import config_loader; c=config_loader.load(sys.argv[2]); n=sys.argv[3] or c["model_aliases"].get("local"); s=c["container_runtime"]["models"][n]; print(s.get("served_model_id") or n)' "$HERE/../../src" "$CONFIG" "${1:-}")
 python3 -I "$HERE/probe.py" "http://127.0.0.1:$PORT" "$NAME" "$OUT"
 CODE=$?
 finish

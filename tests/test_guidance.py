@@ -13,7 +13,7 @@ class GuidanceTests(unittest.TestCase):
     def test_shipped_guidance_is_valid_and_part_of_the_assembled_config(self):
         data = guidance.load(CONFIG)
         self.assertEqual(guidance.validate(data), [])
-        self.assertEqual(config_loader.load_checked(CONFIG)["guidance"], data)
+        self.assertEqual(config_loader.load(CONFIG)["guidance"], data)
 
     def test_task_template_fills_in_the_task(self):
         data = guidance.load(CONFIG)

@@ -41,24 +41,36 @@ class AgentResultTests(TestCase):
         self.assertEqual(cfg["permission"].get("edit", cfg["permission"]["*"]), "deny")
         self.assertEqual(cfg["permission"].get("task", cfg["permission"]["*"]), "deny")
 
-    def test_web_tools_come_from_the_owner_mcp_as_direct_tools(self):
-        from opencode_agent import web_server
-        web = web_server({"servers": {"exa": {"type": "remote", "url": "https://mcp.exa.ai/mcp", "enabled": False}, "browse": {"type": "local"}}}, "exa", ["web_search_exa", "web_fetch_exa"])
-        cfg = agent_config("http://localhost/lease", "qwen", 8192, 4096, False, (), web=web)
-        self.assertEqual(cfg["mcp"], {"exa": {"type": "remote", "url": "https://mcp.exa.ai/mcp", "enabled": True, "codemode": False}})
-        self.assertEqual(cfg["permission"]["exa_*"], "allow")
-        self.assertEqual(cfg["permission"]["exa_agent_*"], "deny")
-        self.assertEqual(cfg["agent"]["broker-worker"]["permission"]["exa_*"], "allow")
-        self.assertIsNone(web_server({}, "exa", ["web_search_exa"]))
-
-    def test_fallback_web_server_is_added_next_to_the_primary(self):
-        from opencode_agent import web_server
-        mcp = {"servers": {"exa": {"type": "remote", "url": "https://mcp.exa.ai/mcp"}, "searxng": {"type": "remote", "url": "http://127.0.0.1:3000/mcp"}}}
-        web = [web_server(mcp, "exa", ["web_search_exa"]), web_server(mcp, "searxng", ["searxng_web_search", "web_url_read"], ())]
-        cfg = agent_config("http://localhost/lease", "qwen", 8192, 4096, False, (), web=web)
-        self.assertEqual(set(cfg["mcp"]), {"exa", "searxng"})
+    def test_explicit_profile_servers_reach_the_opencode_worker(self):
+        import agent_mcp
+        from opencode_agent import agent_config
+        config = {
+            "agent_mcp": {
+                "servers": {
+                    "editor": {"type": "local", "command": ["/bin/true"]},
+                    "searxng": {"type": "remote", "url": "http://127.0.0.1:3000/mcp", "tools": ["searxng_web_search", "web_url_read"], "deny": ["agent_*"]},
+                    "browse": {"type": "local", "command": ["/bin/true"]},
+                },
+                "profiles": {
+                    "default": {"servers": ["searxng"]},
+                    "project": {"workspaces": ["/srv/project"], "servers": ["searxng", "editor"]},
+                },
+            }
+        }
+        game = agent_mcp.granted(config, "/srv/project")
+        self.assertEqual([entry["name"] for entry in game], ["searxng", "editor"])
+        cfg = agent_config("http://x", "m", 1000, 100, False, (), servers=game)
+        self.assertTrue(cfg["mcp"]["editor"]["enabled"])
+        self.assertTrue(cfg["mcp"]["searxng"]["enabled"])
+        self.assertFalse(cfg["mcp"]["searxng"]["codemode"])
+        self.assertNotIn("browse", cfg["mcp"])
+        self.assertEqual(cfg["permission"]["editor_*"], "allow")
         self.assertEqual(cfg["permission"]["searxng_*"], "allow")
-        self.assertEqual(cfg["permission"]["exa_agent_*"], "deny")
+        self.assertEqual(cfg["permission"]["searxng_agent_*"], "deny")
+        outsider = agent_mcp.granted(config, "/srv/other")
+        self.assertEqual([entry["name"] for entry in outsider], ["searxng"])
+        no_servers = agent_config("http://x", "m", 1000, 100, False, (), servers=agent_mcp.granted({"agent_mcp": {"servers": {}, "profiles": {}}}, "/srv/project"))
+        self.assertEqual(no_servers["mcp"], {})
 
 
     def test_compaction_leaves_room_for_a_full_summary(self):
@@ -67,8 +79,8 @@ class AgentResultTests(TestCase):
         self.assertNotIn("reserved", cfg["compaction"])
         small = agent_config("http://localhost/lease", "qwen", 65536, 16384, False)
         self.assertEqual(small["compaction"]["buffer"], 16384)
-        default = agent_config("http://localhost/lease", "qwen", 124518, 31129, False)
-        self.assertEqual(124518 - default["compaction"]["buffer"], 99942)
+        default = agent_config("http://localhost/lease", "qwen", 199229, 49807, False)
+        self.assertEqual(199229 - default["compaction"]["buffer"], 174653)
 
     def test_vision_and_frame_reads_are_opt_in(self):
         plain = agent_config("http://localhost/lease", "qwen", 8192, 4096, False)

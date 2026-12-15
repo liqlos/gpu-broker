@@ -58,6 +58,13 @@ class ConfigLoaderTests(unittest.TestCase):
             problems = config_loader.validate(config_loader.load(directory))
         self.assertTrue(any("nope" in item for item in problems))
 
+    def test_missing_config_path_is_a_config_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory) / "nope"
+            with self.assertRaises(config_loader.ConfigError) as raised:
+                config_loader.load(missing)
+            self.assertIn("nope", str(raised.exception))
+
     def test_syntax_error_names_the_file(self):
         with tempfile.TemporaryDirectory() as directory:
             write_config(directory, broker="port = \n")

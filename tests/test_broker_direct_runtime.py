@@ -71,7 +71,7 @@ class StreamClient:
 class DirectRuntimeTests(unittest.IsolatedAsyncioTestCase):
     def make_broker(self):
         broker = Broker.__new__(Broker)
-        broker.config = {"external_reserve_fraction": 0.3, "managed_models": ["qwen3.8-27b"], "codex_model_names": ["qwen3.8-27b"], "max_agent_leases": 64, "post_start_settle_seconds": 0, "agent_max_queue_wait_seconds": 60, "agent_queue_retry_seconds": 0.1, "agent_worktree_root": "/tmp/codex-agent-tests", "system_disk_min_free_bytes": 0, "agent_dirty_worktrees_max": 0, "agent_dirty_worktrees_max_bytes": 0, "allowed_workspace_roots": [], "default_inference_output_tokens": 30, "public_url": "http://127.0.0.1:8096", "interactive_reserved_seats": 0, "inference_capacity_wait_seconds": 0}
+        broker.config = {"external_reserve_fraction": 0.3, "managed_models": ["qwen3.8-27b"], "codex_model_names": ["qwen3.8-27b"], "max_agent_leases": 64, "post_start_settle_seconds": 0, "agent_max_queue_wait_seconds": 60, "agent_queue_retry_seconds": 0.1, "agent_worktree_root": "/tmp/codex-agent-tests", "system_disk_min_free_bytes": 0, "agent_dirty_worktrees_max": 0, "agent_dirty_worktrees_max_bytes": 0, "allowed_workspace_roots": [], "default_inference_output_tokens": 30, "public_url": "http://127.0.0.1:8096", "interactive_reserved_seats": 0, "inference_capacity_wait_seconds": 0, "agent_runner": "opencode", "opencode_executable": "/bin/echo"}
         broker.db = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
         broker.db.row_factory = sqlite3.Row
         broker.db.executescript("""

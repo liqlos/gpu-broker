@@ -25,6 +25,10 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent.parent
+RUNNER_NAMES = {"pi": "Pi", "opencode": "OpenCode"}
+
+import agent_mcp
+import runners
 
 import httpx
 import uvicorn
@@ -60,12 +64,13 @@ class EngineBusy(Exception):
 
 QUEUE_LIMITS = ("conversation_seats", "engine_busy_protected", "max_num_seqs", "measured_kv_capacity", "owner_priority", "lease_sequence_limit")
 WAITABLE_LIMITS = ("measured_kv_capacity", "max_num_seqs", "owner_priority", "lease_sequence_limit", "conversation_seats", "engine_busy_protected")
-from opencode_agent import agent_config, clean_config_home, cloud_agent_config, mcp_servers, parse_events, run_facts, web_server
+import pi_agent
+from opencode_agent import agent_config, clean_config_home, cloud_agent_config, parse_events, run_facts, worker_prompt as opencode_worker_prompt
 
 
 CONFIG_PATH = Path(os.environ.get("GPU_BROKER_CONFIG", ROOT / "config"))
 try:
-    CONFIG = config_loader.load_checked(CONFIG_PATH)
+    CONFIG = config_loader.load_checked(CONFIG_PATH, base=ROOT)
 except config_loader.ConfigError as exc:
     sys.exit("Broker configuration is invalid:\n  " + "\n  ".join(exc.problems))
 
@@ -3118,6 +3123,7 @@ class Broker:
                 raise self.capacity_error("dirty_worktree_limit", {"kept": len(kept), "kept_bytes": total}, {"max_count": max_count, "max_bytes": max_bytes, "oldest": kept[:5]}, "worktree_storage", False, [])
 
     async def start_agent(self, owner, task_prompt, workspace, context_length=None, files=None, test_command=None, idempotency_key=None, reasoning_level=None, context_mode=None, shared_lease_id=None, temperature=None, model=None, base_ref=None):
+        self.require_agent_runner()
         self._expire_photo_reservation()
         self._expire_runtime_maintenance()
         model_name = self.resolve_agent_model(model)
@@ -3214,8 +3220,6 @@ class Broker:
         spec = ((self.config.get("container_runtime") or {}).get("models") or {}).get(model_name) or {}
         if spec.get("display_name"):
             return spec["display_name"]
-        if str(model_name).startswith("qwen"):
-            return f"{model_name} (local)" if full else str(model_name)
         return f"{model_name} (local)" if full else str(model_name)
 
     def default_agent_context(self, model_name, fallback=None):
@@ -3276,6 +3280,7 @@ class Broker:
             raise
 
     async def start_agents(self, owner, tasks, workspace=None, reasoning_level=None, context_lengths=None, temperature=None, model=None):
+        self.require_agent_runner()
         self._expire_photo_reservation()
         self._expire_runtime_maintenance()
         model_name = self.resolve_agent_model(model)
@@ -3358,6 +3363,27 @@ class Broker:
     def agent_unit_root(self):
         return Path(self.config.get("agent_unit_root") or ROOT / "var" / "agents" / "units")
 
+    def agent_runner(self):
+        runner = self.config.get("agent_runner", "none")
+        if runner == "none":
+            raise RuntimeError("Local agents are disabled: set agent_runner to pi or opencode in the broker configuration")
+        if runner not in RUNNER_NAMES:
+            raise RuntimeError(f"Unknown agent_runner {runner!r}")
+        return runner
+
+    def require_agent_runner(self):
+        runner = self.agent_runner()
+        probe = runners.probe(self.config, ROOT)
+        if not probe.get("available"):
+            raise HTTPException(503, {"code": "agent_runner_unavailable", "runner": runner, "message": probe.get("error") or f"{RUNNER_NAMES[runner]} is unavailable"})
+        return runner
+
+    def agent_executable(self, runner):
+        return runners.executable(self.config, ROOT, runner)
+
+    def pi_agent_dir(self, agent_id):
+        return Path(self.config.get("pi_agent_root") or ROOT / "var" / "agents" / "pi") / agent_id
+
     async def terminate_agent_process(self, process):
         if not process or process.returncode is not None:
             return
@@ -3429,7 +3455,7 @@ class Broker:
             return False
         try:
             command_line = Path(f"/proc/{int(pid)}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace").strip()
-            if agent_id not in command_line or not ("opencode" in command_line.lower() and "--title" in command_line or "codex-broker-check" in command_line):
+            if agent_id not in command_line or not ("opencode" in command_line.lower() and "--title" in command_line or "--agent-dir" in command_line or "codex-broker-check" in command_line):
                 return False
             return self.signal_process_group(int(pid), signal.SIGKILL)
         except (OSError, ValueError):
@@ -3499,9 +3525,10 @@ class Broker:
                 branch = f"codex-agent-{agent_id}"
                 self.update_agent_job(agent_id, lease_id=lease_id, state="starting", progress="creating isolated git worktree", worktree_path=str(worktree_path), branch=branch)
                 await self.create_agent_worktree(agent_id, repo_root, worktree_path, branch, base_ref or "HEAD")
-                executable = self.config.get("opencode_executable") or shutil.which("opencode")
+                runner = self.agent_runner()
+                executable = self.agent_executable(runner)
                 if not executable or not Path(executable).is_file():
-                    raise RuntimeError("OpenCode executable is unavailable")
+                    raise RuntimeError(f"{RUNNER_NAMES[runner]} executable is unavailable")
                 output_path = []
                 output_limit = default_output_tokens(self.config.get("default_inference_output_tokens", 16384), context_length)
                 if not hasattr(self, "agent_output_limits"):
@@ -3511,22 +3538,32 @@ class Broker:
                 ask_mode = task_prompt.startswith("[ask] ")
                 task_text = task_prompt[6:].strip() if ask_mode else task_prompt
                 label = self.model_label(model_name)
-                web = []
-                web_hint = ""
+                granted_servers = agent_mcp.granted(self.config, repo_root, ROOT)
+                web_tool_names = [f"mcp__{entry['name']}__{tool}" for entry in granted_servers for tool in entry.get("tools") or []] if runner == "pi" else [f"{entry['name']}_{tool}" for entry in granted_servers for tool in entry.get("tools") or []]
+                web_hint = f" For current information on the internet use the web tools ({', '.join(web_tool_names)}); do not fetch search engines with curl." if web_tool_names else ""
                 instructions = f"You are a local {label} coding subagent in an isolated Git worktree. Complete only the assigned task. Do not launch another agent or GPU process. Give a concise summary of changes and checks.{web_hint} Task: " + task_text
-                args = [executable, "run", "--standalone", "--format", "json", "--model", f"local-broker/{model_name}", "--agent", "broker-worker", "--title", agent_id]
-                for value in selected_files:
-                    args.extend(["--file", str(worktree_path / value)])
-                args.extend(["--", instructions])
                 agent_env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
-                agent_env["XDG_CONFIG_HOME"] = str(clean_config_home(self.config.get("agent_config_home") or ROOT / "var" / "agents" / "config-home"))
-                agent_env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
-                agent_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(agent_config(base_url, model_name, context_length, output_limit, ask_mode, (), web=web, display_name=self.model_label(model_name, True), vision=self.model_has_vision(model_name), read_dirs=self.config.get("agent_external_read_dirs", ())))
-                spec = {"lease_id": lease_id, "label": label, "worktree_path": str(worktree_path), "branch": branch, "model_name": model_name, "context_length": context_length, "reasoning_level": reasoning_level, "temperature": temperature, "output_limit": output_limit, "shared_lease_id": shared_lease_id, "test_command": test_command, "repo_root": repo_root, "started_at": time.time()}
+                if runner == "pi":
+                    vision = self.model_has_vision(model_name)
+                    agent_dir = pi_agent.write_agent_dir(self.pi_agent_dir(agent_id), granted_servers, base_url, model_name, context_length, output_limit, display_name=self.model_label(model_name, True), vision=vision, timeout_seconds=int(self.config.get("agent_mcp_timeout_seconds", 1800)), reasoning_level=reasoning_level)
+                    worker_prompt = opencode_worker_prompt(vision)
+                    args = pi_agent.agent_args(executable, agent_dir, model_name, worker_prompt, instructions, ask_mode, pi_agent.context_files(worktree_path), [worktree_path / value for value in selected_files])
+                    agent_env["PI_OFFLINE"] = "1"
+                    agent_env.pop("PI_CODING_AGENT_DIR", None)
+                else:
+                    args = [executable, "run", "--standalone", "--format", "json", "--model", f"local-broker/{model_name}", "--agent", "broker-worker", "--title", agent_id]
+                    for value in selected_files:
+                        args.extend(["--file", str(worktree_path / value)])
+                    args.extend(["--", instructions])
+                    agent_env["XDG_CONFIG_HOME"] = str(clean_config_home(self.config.get("agent_config_home") or ROOT / "var" / "agents" / "config-home"))
+                    agent_env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
+                    agent_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(agent_config(base_url, model_name, context_length, output_limit, ask_mode, (), servers=granted_servers, display_name=self.model_label(model_name, True), vision=self.model_has_vision(model_name), read_dirs=self.config.get("agent_external_read_dirs", ())))
+                spec = {"lease_id": lease_id, "label": label, "worktree_path": str(worktree_path), "branch": branch, "model_name": model_name, "context_length": context_length, "reasoning_level": reasoning_level, "temperature": temperature, "output_limit": output_limit, "shared_lease_id": shared_lease_id, "test_command": test_command, "repo_root": repo_root, "runner": runner, "started_at": time.time()}
             else:
                 spec = adopt
                 lease_id = spec["lease_id"]
                 label = spec["label"]
+                runner = spec.get("runner", "opencode")
                 worktree_path = Path(spec["worktree_path"])
                 branch = spec["branch"]
                 context_length = spec["context_length"]
@@ -3538,11 +3575,11 @@ class Broker:
                     self.__dict__.setdefault("agent_temperatures", {})[lease_id] = spec["temperature"]
                 self.__dict__.setdefault("agent_output_limits", {})[lease_id] = spec["output_limit"]
                 self.agent_leases[agent_id] = lease_id
-                self.update_agent_job(agent_id, progress=f"OpenCode {label} agent adopted after broker restart")
+                self.update_agent_job(agent_id, progress=f"{RUNNER_NAMES[runner]} {label} agent adopted after broker restart")
             if use_units:
                 if adopt is None:
                     process = await agent_units.launch_unit(agent_id, self.agent_unit_root(), args, str(worktree_path), agent_env, float(self.config.get("agent_max_runtime_seconds", 21600)))
-                    self.update_agent_job(agent_id, pid=process.pid, state="running", progress=f"OpenCode {label} agent running", unit=process.unit, spec=json.dumps(spec))
+                    self.update_agent_job(agent_id, pid=process.pid, state="running", progress=f"{RUNNER_NAMES[runner]} {label} agent running", unit=process.unit, spec=json.dumps(spec))
                 else:
                     process = agent_units.attach_unit(agent_id, self.agent_unit_root())
                 self.agent_processes[agent_id] = process
@@ -3567,7 +3604,7 @@ class Broker:
             else:
                 process = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, cwd=str(worktree_path), env=agent_env, start_new_session=True)
                 self.agent_processes[agent_id] = process
-                self.update_agent_job(agent_id, pid=process.pid, state="running", progress=f"OpenCode {label} agent running")
+                self.update_agent_job(agent_id, pid=process.pid, state="running", progress=f"{RUNNER_NAMES[runner]} {label} agent running")
                 capture_tasks = [asyncio.create_task(self.capture_agent_stream(process.stdout, error_tail, output_path)), asyncio.create_task(self.capture_agent_stream(process.stderr, error_tail))]
                 waiter = asyncio.create_task(process.wait())
                 max_runtime = float(self.config.get("agent_max_runtime_seconds", 21600))
@@ -3613,13 +3650,13 @@ class Broker:
             if self.agent_job(agent_id)["state"] == "cancel_requested":
                 self.update_agent_job(agent_id, state="cancelled", progress="cancelled", result=result, error=None)
             elif return_code == 0 and result and not test_error and not event_error:
-                self.update_agent_job(agent_id, state="completed", progress=f"OpenCode {label} agent finished", result=result, error=None)
+                self.update_agent_job(agent_id, state="completed", progress=f"{RUNNER_NAMES[runner]} {label} agent finished", result=result, error=None)
             elif row["state"] in ("evicting", "evicted"):
                 self.update_agent_job(agent_id, state="preempted", progress="owner preempted this agent", result="GPU lease was force-preempted by the owner. Stop this task and continue without the local GPU.\n\n" + result)
             else:
-                reason = event_error or ("OpenCode produced no answer" if not result else error_tail[0] or f"OpenCode exit code {return_code}")
+                reason = event_error or (f"{RUNNER_NAMES[runner]} produced no answer" if not result else error_tail[0] or f"{RUNNER_NAMES[runner]} exit code {return_code}")
                 reason = test_error or reason
-                self.update_agent_job(agent_id, state="failed", progress=f"OpenCode {label} agent exited with an error", result=result, error=reason[:1000])
+                self.update_agent_job(agent_id, state="failed", progress=f"{RUNNER_NAMES[runner]} {label} agent exited with an error", result=result, error=reason[:1000])
         except asyncio.CancelledError:
             if detached and getattr(self, "shutting_down", False):
                 raise
@@ -3631,7 +3668,7 @@ class Broker:
             raise
         except BaseException as exc:
             await self.terminate_agent_process(process)
-            self.update_agent_job(agent_id, state="failed", progress="OpenCode agent failed", error=str(exc)[:10000])
+            self.update_agent_job(agent_id, state="failed", progress="local agent failed", error=str(exc)[:10000])
         finally:
             if detached and getattr(self, "shutting_down", False):
                 self.agent_processes.pop(agent_id, None)
@@ -3644,6 +3681,7 @@ class Broker:
                     await asyncio.gather(*capture_tasks, return_exceptions=True)
                 self.agent_processes.pop(agent_id, None)
                 self.agent_leases.pop(agent_id, None)
+                shutil.rmtree(self.pi_agent_dir(agent_id), ignore_errors=True)
                 if lease_id and not shared_lease_id:
                     getattr(self, "agent_reasoning_levels", {}).pop(lease_id, None)
                     getattr(self, "agent_temperatures", {}).pop(lease_id, None)
@@ -3997,110 +4035,42 @@ def hardware_facts():
             "where": where, "seats": spec.get("max_concurrency") or "several", "context": spec.get("max_context_tokens") or "the model limit", "agent_window": broker.default_agent_context(name) if spec.get("max_context_tokens") else "a share of the pool"}
 
 
-def _mcp_instructions(hardware):
+def _mcp_instructions(hardware, extra=""):
     instructions = (
         f"Local GPU broker of the owner's machine ({hardware['machine']}). Clients should address the model by the stable alias `local` (GET /v1/models lists it with resolves_to, display_name, backend and context_length, the largest window one session can get); the broker maps it to whatever model runs on the cards, so a new engine or model needs no client changes. It serves {hardware['model']} by default: {hardware['label']} "
         f"on {hardware['backend']}, {hardware['where']}, up to {hardware['seats']} requests decoded at once. "
-        "Call gpu_status or read broker://live for speed and the usable context pool. All seats are shared; when all are busy, new requests wait in order (nothing is lost). Repeated prefixes"
-        " come from the prompt cache, so reuse the same system prompt and history across turns. Call gpu_status first; it shows "
-        "whether the model is loaded, starting or idle and, per card, which model occupies it and who reserved it (a cold start "
-        "takes minutes and requests wait for it). Use gpu_agent_start or gpu_agents_start for coding agents (Pi in a Git "
+        "Call gpu_status or read broker://live for speed and the usable context pool. All seats are shared; when all are busy, new requests wait in order. Repeated prefixes "
+        "come from the prompt cache, so reuse the same system prompt and history across turns. Call gpu_status first; it shows "
+        "whether the model is loaded, starting or idle and, per card, which model occupies it and who reserved it. Use gpu_agent_start or gpu_agents_start for coding agents (configured runner in a Git "
         "worktree), gpu_batch_submit for independent prompts, cloud_agent_start only when the user asks for cloud agents. "
-        "Reasoning: reasoning_level off, low, medium or xhigh (high and max are aliases of xhigh; the default is medium). Off "
-        "disables thinking; low, medium and xhigh pass the model's own effort levels low, high and xhigh (medium is high) and the"
-        " broker does not cap thinking separately. On the OpenAI-compatible endpoint /v1/chat/completions send reasoning_effort (none, low, "
-        "medium, high, xhigh, max) or reasoning_level; chat_template_kwargs.enable_thinking is overridden by the broker. "
-        "Sampling: leave temperature unset; the engine then uses the model's recommended sampling (model-specific defaults belong to the engine configuration). "
-        "gpu_agent_start, gpu_agents_start and each gpu_batch_submit item accept temperature from 0 to 2 only to override it (0 is greedy and makes reasoning loop until the output limit); for agents it overrides what the agent harness sends. Context is one shared pool per loaded model (measured at start; the broker "
-        f"hands out 95 percent); gpu_status context_grants shows what is free. Agents get a window of {hardware['agent_window']} tokens by default, one seat's share of the pool (pass "
-        f"context_length up to {hardware['context']} for more). A request whose prompt plus 4096 tokens of reply exceeds its window or the pool "
-        "gets HTTP 400 context_length_exceeded (OpenAI format), so OpenCode and other clients compact and retry; when only the "
-        "reply does not fit its window, max_tokens is lowered to the room left (at least 4096). When the pool or seats are busy, "
-        "the request waits for room (up to 15 minutes, then HTTP 409). n>1 and "
-        "strict tool schemas are rejected; /v1/responses is not served. Tools that "
-        "manage their own reservation (see the exceptions below) reserve GPU cards with gpu_reserve (some cards or all; disjoint "
-        "reservations may run at once): it unloads the models on those cards and is refused while work runs on them; while a card is reserved, requests for a model on it wait"
-        " or get a retryable 409, and a model on other cards keeps working. Renew with gpu_reservation_renew and give cards "
+        "Reasoning: reasoning_level off, low, medium or xhigh (high and max are aliases of xhigh; the default is medium). Sampling: leave temperature unset unless an override is intended; the engine and model file own the recommended sampling. "
+        "Context is one shared pool per loaded model (measured at start; the broker hands out its configured share). "
+        f"Agents get a window of {hardware['agent_window']} tokens by default (pass context_length up to {hardware['context']} for more). A request whose prompt plus reply exceeds its window or the pool "
+        "gets HTTP 400 context_length_exceeded (OpenAI format); when only the reply does not fit its window, max_tokens is lowered to the room left. When the pool or seats are busy, the request waits, then answers 409. Tools that manage their own reservation reserve GPU cards with gpu_reserve (some cards or all; disjoint "
+        "reservations may run at once): it unloads the models on those cards and is refused while work runs on them; while a card is reserved, requests for a model on it wait or get a retryable 409. Renew with gpu_reservation_renew and give cards "
         "back with gpu_release. Do not unload models, reserve cards for others or cancel jobs you did not start. "
         "Settings per task type, task templates (prompt agent_task, forms F1-F5) and acceptance rules for local agents are in the resources broker://guidance/levels and broker://guidance/acceptance; measured speed, seats and pool in broker://live."
     )
     instructions += (
-        " GPU job queue: any non-LLM GPU work (training, evaluation, video, image or 3D generation, your own model servers) goes "
-        "through the queue, not through gpu_reserve: submit a shell command with the gpuq CLI (it records the Claude session id and"
-        " directory itself) or gpu_queue_submit, and it runs in a systemd user unit with CUDA_VISIBLE_DEVICES set when its cards are"
-        " free. Classes: now (the owner said it is urgent; preempts background jobs), normal (the owner waits for the result; the "
-        "default), background (an idea worth running only when nothing else needs the cards; it starts after the LLM has been idle"
-        " for 10 minutes and is preempted, SIGTERM then SIGKILL after its grace, and requeued, when an LLM request or a now job "
-        "needs the cards; it must resume from GPUQ_CHECKPOINT_DIR). Cards used by a process outside the broker (over the foreign memory limits in gpu_queue settings) are not handed out."
-        " When the job ends the cards stay held for the same session for hold_seconds (180 by default) so a quick follow-up starts"
-        " at once; jobs of other sessions with an equal or higher class and any LLM request end the hold. To get the result back "
-        "into the session run `gpuq wait <id>` as a background command (wake resume or auto, which restart the session by itself, is "
-        "off by default and untested). Prefer the gpuq CLI to gpu_queue_submit: the tool cannot see the Claude session, so there "
-        "is no hold and no wake. All gpuq options go before `--`; pass a compound command or one using $GPUQ_* as one single-quoted "
-        "string. --max is a hard kill per attempt (default 1h; a bare number is seconds), so always set it. A now job preempts "
-        "background jobs and a normal job preempts background jobs too; a normal job never preempts another normal job. If the "
-        "queue is unreachable do not fall back to gpu_reserve: tell the owner. Helper tools that manage their own reservation "
-        "are run as before and not "
-        "wrapped in a queue job; the queue sees their reservation and waits. A job may write a short summary to GPUQ_RESULT_FILE. gpu_queue_status shows cards, running and queued jobs "
-        "with the reason each waits."
+        " GPU job queue: non-LLM GPU work (training, evaluation, video, image or 3D generation, own model servers) goes "
+        "through the queue rather than gpu_reserve: submit a shell command with the gpuq CLI or gpu_queue_submit; it runs in a systemd user unit with CUDA_VISIBLE_DEVICES set when its cards are free. Classes: now (urgent; preempts background jobs), normal (the user waits; default), background (runs when cards are not needed; preempted and requeued when higher-priority work needs the cards; resume from GPUQ_CHECKPOINT_DIR). "
+        "When a job ends the cards stay held for the same session for hold_seconds (180 by default) so a quick follow-up starts at once. Run `gpuq wait <id>` in the background to retrieve the result. "
+        "All gpuq options go before `--`; pass a compound command or one using $GPUQ_* as one single-quoted string. --max is a hard limit per attempt (default 1h; a bare number is seconds), so always set it. "
+        "If the queue is unreachable do not fall back to gpu_reserve. A job may write a short summary to GPUQ_RESULT_FILE. gpu_queue_status shows cards, running and queued jobs with the reason each waits."
     )
+    if extra:
+        instructions += " " + str(extra).strip()
     return instructions
 
-
 HARDWARE = hardware_facts()
-MCP_INSTRUCTIONS = (
-    f"Local GPU broker of the owner's machine ({HARDWARE['machine']}). Clients should address the model by the stable alias `local` (GET /v1/models lists it with resolves_to, display_name, backend and context_length, the largest window one session can get); the broker maps it to whatever model runs on the cards, so a new engine or model needs no client changes. It serves {HARDWARE['model']} by default: {HARDWARE['label']} "
-    f"on {HARDWARE['backend']}, {HARDWARE['where']}, up to {HARDWARE['seats']} requests decoded at once. "
-    "Call gpu_status or read broker://live for speed and the usable context pool. All seats are shared; when all are busy, new requests wait in order (nothing is lost). Repeated prefixes"
-    " come from the prompt cache, so reuse the same system prompt and history across turns. Call gpu_status first; it shows "
-    "whether the model is loaded, starting or idle and, per card, which model occupies it and who reserved it (a cold start "
-    "takes minutes and requests wait for it). Use gpu_agent_start or gpu_agents_start for coding agents (OpenCode in a Git "
-    "worktree), gpu_batch_submit for independent prompts, cloud_agent_start only when the user asks for cloud agents. "
-    "Reasoning: reasoning_level off, low, medium or xhigh (high and max are aliases of xhigh; the default is medium). Off "
-    "disables thinking; low, medium and xhigh pass the model's own effort levels low, high and xhigh (medium is high) and the"
-    " broker does not cap thinking separately. On the OpenAI-compatible endpoint /v1/chat/completions send reasoning_effort (none, low, "
-    "medium, high, xhigh, max) or reasoning_level; chat_template_kwargs.enable_thinking is overridden by the broker. "
-    "Sampling: leave temperature unset; the engine then uses the model's recommended sampling (model-specific defaults belong to the engine configuration). "
-    "gpu_agent_start, gpu_agents_start and each gpu_batch_submit item accept temperature from 0 to 2 only to override it (0 is greedy and makes reasoning loop until the output limit); for agents it overrides what OpenCode sends. Context is one shared pool per loaded model (measured at start; the broker "
-    f"hands out 95 percent); gpu_status context_grants shows what is free. Agents get a window of {HARDWARE['agent_window']} tokens by default, one seat's share of the pool (pass "
-    f"context_length up to {HARDWARE['context']} for more). A request whose prompt plus 4096 tokens of reply exceeds its window or the pool "
-    "gets HTTP 400 context_length_exceeded (OpenAI format), so OpenCode and other clients compact and retry; when only the "
-    "reply does not fit its window, max_tokens is lowered to the room left (at least 4096). When the pool or seats are busy, "
-    "the request waits for room (up to 15 minutes, then HTTP 409). n>1 and "
-    "strict tool schemas are rejected; /v1/responses is not served. Tools that "
-    "manage their own reservation (see the exceptions below) reserve GPU cards with gpu_reserve (some cards or all; disjoint "
-    "reservations may run at once): it unloads the models on those cards and is refused while work runs on them; while a card is reserved, requests for a model on it wait"
-    " or get a retryable 409, and a model on other cards keeps working. Renew with gpu_reservation_renew and give cards "
-    "back with gpu_release. Do not unload models, reserve cards for others or cancel jobs you did not start. "
-    "Settings per task type, task templates (prompt agent_task, forms F1-F5) and acceptance rules for local agents are in the resources broker://guidance/levels and broker://guidance/acceptance; measured speed, seats and pool in broker://live."
-)
-MCP_INSTRUCTIONS += (
-    " GPU job queue: any non-LLM GPU work (training, evaluation, video, image or 3D generation, your own model servers) goes "
-    "through the queue, not through gpu_reserve: submit a shell command with the gpuq CLI (it records the Claude session id and"
-    " directory itself) or gpu_queue_submit, and it runs in a systemd user unit with CUDA_VISIBLE_DEVICES set when its cards are"
-    " free. Classes: now (the owner said it is urgent; preempts background jobs), normal (the owner waits for the result; the "
-    "default), background (an idea worth running only when nothing else needs the cards; it starts after the LLM has been idle"
-    " for 10 minutes and is preempted, SIGTERM then SIGKILL after its grace, and requeued, when an LLM request or a now job "
-    "needs the cards; it must resume from GPUQ_CHECKPOINT_DIR). Cards used by a process outside the broker (over the foreign memory limits in gpu_queue settings) are not handed out."
-    " When the job ends the cards stay held for the same session for hold_seconds (180 by default) so a quick follow-up starts"
-    " at once; jobs of other sessions with an equal or higher class and any LLM request end the hold. To get the result back "
-    "into the session run `gpuq wait <id>` as a background command (wake resume or auto, which restart the session by itself, is "
-    "off by default and untested). Prefer the gpuq CLI to gpu_queue_submit: the tool cannot see the Claude session, so there "
-    "is no hold and no wake. All gpuq options go before `--`; pass a compound command or one using $GPUQ_* as one single-quoted "
-    "string. --max is a hard kill per attempt (default 1h; a bare number is seconds), so always set it. A now job preempts "
-    "background jobs and a normal job preempts background jobs too; a normal job never preempts another normal job. If the "
-    "queue is unreachable do not fall back to gpu_reserve: tell the owner. Helper tools that manage their own reservation "
-    "are run as before and not "
-    "wrapped in a queue job; the queue sees their reservation and waits. A job may write a short summary to GPUQ_RESULT_FILE. gpu_queue_status shows cards, running and queued jobs "
-    "with the reason each waits."
-)
+MCP_INSTRUCTIONS = _mcp_instructions(HARDWARE, CONFIG.get("mcp_instructions_extra", ""))
 import guidance
 
 GUIDANCE_DIR = CONFIG_PATH if CONFIG_PATH.is_dir() else ROOT / "config"
 
 
 def current_guidance():
-    return guidance.load(GUIDANCE_DIR)
+    return CONFIG.get("guidance") or guidance.load(GUIDANCE_DIR)
 
 
 mcp = FastMCP(
@@ -4191,7 +4161,7 @@ async def gpu_status():
     return {
         "service_state": "draining" if broker.draining else model_state,
         "mcp": {"available": True, "path": "/mcp"},
-        "agent_runner": "opencode",
+        "agent_runner": broker.config.get("agent_runner", "none"),
         "docker": {"available": status["runtime"]["available"], "runtime": status["runtime"]["distribution"]},
         "artifacts": status.get("artifacts", {}),
         "model": {"name": name, "state": model_state, "loaded": bool(model and model.get("ready_replicas")), "backend": status["runtime"].get("backend"), "artifact": broker.container_spec(name)["image"] if name else None, "image": broker.container_spec(name)["image"] if name else None, "max_context_tokens": limits.get("max-model-len"), "active_sequences": active_sequences, "max_sequences": limits.get("max-num-seqs"), "kv_capacity_tokens": kv_capacity, "kv_reserved_tokens": grants.get("committed_grant_tokens", reserved_tokens), "kv_available_tokens": grants.get("available_guaranteed_tokens", max(0, kv_capacity - reserved_tokens) if kv_capacity is not None else None), "context_grants": grants, "kv_measurement": "measured" if kv_capacity is not None else "unknown", "kv_error": kv_error},
@@ -4211,7 +4181,7 @@ async def gpu_status():
 
 @mcp.tool()
 async def gpu_agent_start(task: str, workspace: str, context_length: int | None = None, files: list[str] | None = None, test_command: str | None = None, idempotency_key: str | None = None, reasoning_level: str | None = None, context_mode: str | None = None, temperature: float | None = None, model: str | None = None):
-    """Start a local coding agent (OpenCode) in an isolated Git worktree. model defaults to the alias local (see gpu_status for its context limit). context_mode is fixed or remaining; omitted context_length gives the default window, one seat's share of the pool (gpu_status shows the pool). Set reasoning_level to off, low, medium, or xhigh; default is medium, high and max are aliases for xhigh. off disables thinking; low, medium and xhigh select the model's low, high and xhigh reasoning effort (the broker does not cap thinking length). temperature (0 to 2, default 1.0; with off the model's non-thinking 0.7) applies to every model call of the agent. All seats are shared: up to max_concurrency requests (gpu_status) decode at once, the rest wait, so independent agents can run in parallel. Prefix task with [ask] for a read-only answer. Use idempotency_key for safe retries; poll or cancel by job_id."""
+    """Start a local coding agent with the configured agent runner in an isolated Git worktree. model defaults to the alias local (see gpu_status for its context limit). context_mode is fixed or remaining; omitted context_length gives the default window, one seat's share of the pool (gpu_status shows the pool). Set reasoning_level to off, low, medium, or xhigh; default is medium, high and max are aliases for xhigh. off disables thinking; low, medium and xhigh select the model's low, high and xhigh reasoning effort (the broker does not cap thinking length). temperature (0 to 2, default 1.0; with off the model's non-thinking 0.7) applies to every model call of the agent. All seats are shared: up to max_concurrency requests (gpu_status) decode at once, the rest wait, so independent agents can run in parallel. Prefix task with [ask] for a read-only answer. Use idempotency_key for safe retries; poll or cancel by job_id."""
     if not task.strip() or len(task) > 30000:
         raise HTTPException(422, "task must contain 1 to 30000 characters")
     return await broker.start_agent("Codex", task, workspace, context_length, files, test_command, idempotency_key, reasoning_level, context_mode, temperature=temperature, model=model)
@@ -4480,7 +4450,7 @@ async def config_reload():
     getattr(broker, "backend_snapshots", {}).clear()
     global HARDWARE, MCP_INSTRUCTIONS
     HARDWARE = await asyncio.to_thread(hardware_facts)
-    MCP_INSTRUCTIONS = _mcp_instructions(HARDWARE)
+    MCP_INSTRUCTIONS = _mcp_instructions(HARDWARE, CONFIG.get("mcp_instructions_extra", ""))
     mcp._mcp_server.instructions = MCP_INSTRUCTIONS
     return result
 

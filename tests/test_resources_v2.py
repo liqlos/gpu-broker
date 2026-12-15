@@ -14,10 +14,10 @@ def job(**extra):
 
 class OwnerTests(unittest.TestCase):
     def test_plain_project_is_its_own_owner(self):
-        self.assertEqual(owner_of({"project": "demo", "session_cwd": "/x/other"}), "demo")
+        self.assertEqual(owner_of({"project": "beta", "session_cwd": "/x/other"}), "beta")
 
     def test_agent_project_charges_the_session_project(self):
-        self.assertEqual(owner_of({"project": "agent-ab12", "cwd": "/w/agent-ab12", "session_cwd": "/home/a/Projects/demo"}), "demo")
+        self.assertEqual(owner_of({"project": "agent-ab12", "cwd": "/w/agent-ab12", "session_cwd": "/home/a/Projects/beta"}), "beta")
 
     def test_agent_in_a_claude_worktree_is_charged_to_the_repository(self):
         item = {"project": "agent-a6be", "cwd": "/home/a/Projects/alpha/.claude/worktrees/agent-a6be/sub", "session_cwd": "/home/a/Projects/alpha/.claude/worktrees/agent-a6be/sub"}

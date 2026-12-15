@@ -1,13 +1,15 @@
 import json
+import os
 import sys
 import time
 import urllib.request
 
 BASE = sys.argv[1]
+MODEL = os.environ.get("GPU_SMOKE_MODEL") or "test-model"
 
 
 def chat(content, max_tokens):
-    body = {"model": "test-model", "messages": [{"role": "user", "content": content}], "max_tokens": max_tokens, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}}
+    body = {"model": MODEL, "messages": [{"role": "user", "content": content}], "max_tokens": max_tokens, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}}
     request = urllib.request.Request(BASE + "/v1/chat/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(request, timeout=600) as response:
         data = json.loads(response.read())

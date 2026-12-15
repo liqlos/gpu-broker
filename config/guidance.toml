@@ -6,7 +6,7 @@ reasoning_level = "low"
 note = "give files and lines (form F1); check by compiler and tests"
 
 [levels.rule]
-title = "change of a game or domain rule"
+title = "change of a domain rule"
 reasoning_level = "medium"
 note = "form F1, or F5 when the acceptance checks already exist; xhigh only if medium failed once"
 

@@ -342,7 +342,7 @@ def cmd_done(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="gpuq", description="GPU job queue of the GPU broker: submit a command, it runs when the cards are free.")
+    parser = argparse.ArgumentParser(prog="gpuq", description="GPU job queue of the broker: submit a command, it runs when the cards are free.")
     sub = parser.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("submit", help="queue a command", description="Queue a command. It runs in a systemd user unit with CUDA_VISIBLE_DEVICES set to the cards it got.")
     p.add_argument("--class", dest="cls", choices=["now", "normal", "background"], help="now: the owner said urgent, preempts background; normal: the owner waits for it (default); background: run only when nothing else needs the cards, preempted by anything")

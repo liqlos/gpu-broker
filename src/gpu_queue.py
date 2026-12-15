@@ -1974,12 +1974,13 @@ class GpuQueue:
                     break
 
     def ntfy_topic(self):
-        return self.settings.get("ntfy_topic") or os.environ.get("GPUQ_NTFY_TOPIC") or read_topic(self.settings.get("ntfy_env_file") or "/etc/gpu-broker-ntfy.env")
+        env_file = self.settings.get("ntfy_env_file")
+        return self.settings.get("ntfy_topic") or os.environ.get("GPUQ_NTFY_TOPIC") or (read_topic(env_file) if env_file else None)
 
     def post_ntfy(self, title, message, priority):
         topic = self.ntfy_topic()
         if not topic:
-            raise RuntimeError("no ntfy topic: set ntfy_topic in [gpu_queue], GPUQ_NTFY_TOPIC in config/local/service.env, or make ntfy_env_file readable")
+            raise RuntimeError("no ntfy topic: set ntfy_topic in [gpu_queue], GPUQ_NTFY_TOPIC in config/local/service.env, or set ntfy_env_file to a readable TOPIC file")
         base = str(self.settings.get("ntfy_url") or "https://ntfy.sh").rstrip("/")
         request = urllib.request.Request(f"{base}/{topic}", data=message.encode("utf-8"), method="POST", headers={"Title": title, "Priority": priority, "Tags": "warning"})
         with urllib.request.urlopen(request, timeout=10):

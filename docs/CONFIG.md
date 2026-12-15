@@ -1,50 +1,119 @@
 # Configuration and behaviour
 
-## Files
+## Where settings come from
 
-| Path | Holds |
-|---|---|
-| `config/broker.toml` | generic defaults: port, access, paths, agent limits, `[resources.yield.*]`, `[gpu_sharing]`, `[gpu_queue]` |
-| `config/engines/<backend>.toml` | settings shared by an engine's models (image, port, ulimits, env) |
-| `config/guidance.toml` | task levels, task forms and acceptance rules for local agents (`gpu docs`) |
-| `config/local/` | this machine, ignored by git; same layout, wins over the defaults |
-| `config/local/broker.toml` | merged key by key over `broker.toml` (tables merge, values and lists replace) |
-| `config/local/models/<name>.toml` | model files ([ENGINES.md](ENGINES.md)); `enabled = false` hides one |
-| `config/local/engines/*.toml` | add or replace engine files of the same name |
-| `config/local/aliases.toml` | `local = "<model>"`; written by `gpu model use` |
-| `config/local/service.env` | extra environment for the service, e.g. `PATH` |
+Settings are merged in this order; later layers replace earlier ones:
 
-Typical local keys: `allowed_workspace_roots` (default `~`), `lan_networks`, `lan_hosts`, `remote_hosts` (extra host names accepted by `/mcp`, e.g. a Tailscale name), `opencode_executable`, `[cloud_agents]`, `[gpu_sharing.profiles]`, `[gpu_queue] card_preference`.
+| Path | Holds | Precedence |
+|---|---|---|
+| `config/broker.toml` | portable defaults | lowest |
+| `config/local/broker.toml` | this machine, ignored by git | merged key by key over `config/broker.toml`; tables merge recursively, scalars and lists replace |
+| `config/engines/<backend>.toml` | shared engine settings | base |
+| `config/local/engines/<backend>.toml` | engine overrides | replaces the base engine file for that backend (include all keys you need) |
+| `config/models/<name>.toml` | model definitions shipped with a profile | base |
+| `config/local/models/<name>.toml` | models for this machine, ignored by git | same name replaces the base model file |
+| `config/aliases.toml` | shipped aliases | base |
+| `config/local/aliases.toml` | `local = "<model>"` | written by `gpu model use`, wins |
+| `config/guidance.toml` | default agent guidance (`gpu docs`) | base |
+| `guidance_path` key | another guidance TOML file | replaces `config/guidance.toml` |
 
-## Commands
+`config/local/` is ignored by git. Relative paths resolve from the broker folder (the parent of the `config` directory); `~` expands to the service user's home. Merged config values and model specs may use `{broker_root}` (the broker folder), `{ai_root}` (its parent), `{models_root}` and `{state_dir}` placeholders; an unresolved placeholder in a model command is a validation error. `GPU_BROKER_CONFIG` points the CLI and service at another config directory or JSON file. The systemd service reads it from its environment; `config/local/service.env` is an additional `EnvironmentFile`.
 
-- `gpu config check`: validate without starting; the broker refuses to start on any problem and lists them all.
-- `gpu config show`: the merged result.
-- `gpu config reload`: apply live; on error the old config stays. Needs a restart: `host`, `port`, `state_dir`, `broker_db_path`, `agent_unit_root`, `lan_hosts`, `gpu_queue`, `gpu_indices`. A new model `command` applies on the next load.
-- `gpu model pin <model>`: prints `image = "repo@sha256:…"` to pin an image.
+To inspect what the broker actually loaded:
 
-## Paths
-
-Relative paths resolve from the broker folder. `state_dir` (default `var`), `models_root` (default `../models`, weights at `<models_root>/<org>/<repo>`). Overrides: `broker_db_path`, `agent_worktree_root`, `agent_unit_root`, `agent_report_root`, `agent_config_home`, `[gpu_queue] state_dir`.
-
+```bash
+gpu config show     # merged config with resolved paths, model specs and guidance
+gpu config check    # validate the merged config, runner and granted MCP servers without starting anything
+gpu doctor          # human-readable readiness report for config, runner version and MCP servers
 ```
-var/broker.sqlite3     database; a copy per start in var/backups/ (7 kept)
-var/queue/<id>/        queue job: log, checkpoint/, result.md
-var/agents/            units/, reports/<id>.json and .patch, worktrees/, config-home/
-```
+
+If the service uses another config directory, set `GPU_BROKER_CONFIG=/path/to/config` for these commands too.
+
+## Changing model, engine, port and agent runner
+
+| Change | Edit | Apply |
+|---|---|---|
+| model | add `config/local/models/<name>.toml` and point `config/local/aliases.toml` at it, or `gpu model use <name>` | `gpu config check`; `gpu config reload`; the model loads on the next request, or `gpu model unload` first to switch immediately |
+| engine image or flags | `image`, `command`, `[environment]`, mounts in the model file or in `config/local/engines/<backend>.toml` | `gpu config check`; `gpu config reload`; `gpu model unload` so the next load recreates the container with the new image/command |
+| port | `port` in `config/local/broker.toml` (or `public_url` if clients reach the broker through another address) | restart the broker and the service unit if a template change is involved (`gpu restart --when-idle` exits 3 if busy); for a non-default port set `GPU_BROKER_API=http://127.0.0.1:<port>` for the CLI and use the same URL in client configs. The installer reads the configured port when it checks health |
+| agent runner | `agent_runner = "pi"` or `"opencode"` in `config/local/broker.toml`; optional `pi_executable`, `opencode_executable` | run `gpu config check` and `gpu doctor` (or rerun `./install.sh`, which installs/verifies Pi only when that runner is enabled); `gpu config reload` applies it to new agent tasks |
+| MCP tools for agents | `[agent_mcp.servers]` and `[agent_mcp.profiles]` in `config/local/broker.toml` | `gpu config check`, `gpu config reload`; new agent tasks get the new profile |
+| guidance text | edit `config/guidance.toml` or set `guidance_path` to your file | `gpu config reload`; `gpu docs` reads the same source |
+
+`gpu model pin <model>` prints an `image = "repo@sha256:…"` line for an image already pulled from a registry; put it in the model or engine file to pin it.
+
+## Reload and restart
+
+`gpu config reload` validates the merged config first and leaves the old config untouched on error. These keys change only after a broker restart (`gpu restart --when-idle`, or `sudo systemctl restart gpu-broker`): `host`, `port`, `state_dir`, `broker_db_path`, `agent_unit_root`, `lan_hosts`, `gpu_queue`, `gpu_indices`. Changes to `config/local/service.env`, environment variables and the systemd unit also need a restart. A changed model `command`, `image` or mount applies the next time that model starts (use `gpu model unload` to drop the current container). Other settings, including agent runner, MCP profiles, context limits and model aliases, apply on reload to new work.
+
+## Paths and state
+
+- `state_dir` (default `var`): `var/broker.sqlite3` (one backup per start, seven kept), `var/queue/<job>/`, `var/agents/` (`units/`, `reports/<id>.json` and `.patch`, `worktrees/`, `config-home/`, Pi agent directories), `var/metrics/`, `var/pi/`.
+- `models_root` (default `../models`, next to the broker folder): weights at `<models_root>/<org>/<repo>`; model files mount it as `/models`.
+- Overrides: `broker_db_path`, `agent_worktree_root`, `agent_unit_root`, `agent_report_root`, `agent_config_home`, `pi_agent_root`, `[gpu_queue] state_dir`.
 
 ## Behaviour
 
-- **GPUs**: found automatically (`gpu_indices = "auto"` or a list). A model's `[requires]` is checked before loading; `gpu machine` shows the fit.
-- **Context**: one shared pool per loaded model, measured at start; 95 % is handed out (`kv_pool_reserve_fraction` 0.05). Agent window default = the measured pool's grantable part / `max_concurrency` once the model has been measured (before that `max_context_tokens / max_concurrency`; `agent_default_context_tokens` overrides), cap `max_context_tokens`. With the KV pool in host RAM the pool is sized at engine start from free memory, so the window follows it. A request runs while running requests fit the pool and a seat is free; else it waits up to 15 min, then 409. Idle agents hold nothing.
-- **Model lifetime**: loaded on first request; unloaded after `model_idle_unload_seconds` (3600) idle or when a reservation or queue job needs its cards. A broker restart keeps the container.
-- **Restart**: `gpu restart --when-idle [--wait 900]` waits for agents, requests and batches (exit 3 on timeout); `--force` now. Local agents run in their own units and survive; in-flight requests (clients retry), cloud agents and batches are cut.
-- **Access**: loopback and Tailscale get everything; `lan_networks`/`lan_hosts` get only `lan_open_paths` (chat, models, status, healthz). Anything that starts processes is never open to the LAN.
-- **Agents**: OpenCode in a git worktree under `allowed_workspace_roots`, unit `gpu-agent-<id>`, own settings in `var/agents/config-home` (the user's `~/.config/opencode` is not visible), reads the project's `AGENTS.md`. Optional web tools from the MCP server named in `agent_web_mcp` (default `searxng`, tools `agent_web_tools`). On any outcome: `var/agents/reports/<id>.json` (written last) and `<id>.patch`; path in `report_path`. The report keeps the last `agent_report_message_chars` (16000) characters of the agent's text. Compaction starts with `compaction.buffer` free: 24k tokens (a quarter of the window when that is smaller), room for the summary and its reasoning; a larger buffer took 47.5k of the default 124.5k window and made long agents compact 20-34 times, each time dropping the images they had read. When the summary needs more than the room left, the broker lowers its `max_tokens` to that room; OpenCode 2.4.4 reads the old key `reserved` as the same buffer. A model whose `command` has `--vision 1` is declared to OpenCode as taking images; `agent_external_read_dirs` lists folders outside the worktree an agent may reach (rendered frames, a project's main checkout); the edit tool is denied there, so the agent's changes stay in its worktree and its patch (shell commands are not confined).
-- **Limits**: `system_disk_min_free_bytes` (20 GiB), `agent_dirty_worktrees_max` (8) and `_bytes` (8 GiB; dirty worktrees are kept as unfinished work), `agent_test_concurrency` (2), `min_available_ram_gb` before a model load.
-- **Who yields**: `[resources.yield.*]`, classes `now`, `normal`, `background` and requester `llm` ([QUEUE.md](QUEUE.md)).
-- **Metrics**: every 5 s (seats, speed, requests, agents, cache losses): `gpu top`, `gpu stats`, `/v1/metrics`, MCP `gpu_metrics`.
-- **Usage log** (for tuning, append-only JSON lines in `var/metrics/`, one file per kind and local day: `requests-YYYY-MM-DD.jsonl`, `seats-...`, `engine-...`; written by a background thread, never on the request path; a write failure is logged once; no prompt text, sessions are a 12-char sha1 of the session key). Files older than today are gzipped, files older than 30 days are deleted, and the oldest are deleted when the total passes 200 MB. Config: `usage_log = false` turns it off, `usage_log_dir` moves it, `usage_snapshot_seconds` (default 60). Summary: `gpu usage [--day D | --from D --to D | --days N] [--json]` (reads the files, no broker call).
-  - `requests`: `ts model client` (agent lease, direct `/v1/chat/completions`, batch) `session lease_id api stream prompt_tokens cached_tokens completion_tokens reasoning_tokens` (usage block of the engine reply; prompt tokens fall back to the broker's own count, the others are null when the engine does not report them) `max_tokens_requested max_tokens_granted window queue_wait_s` (time waiting in the broker for seat/KV room) `engine_503_retries ttft_s` (engine send to first body chunk, streams only) `total_s decode_tps` (completion tokens over first chunk to end; non-stream: over send to end) `finish_reason` (stop, tool_calls, length, error, cancelled, client_gone, unknown) `status error_code`.
-  - `seats`: `ts event` (acquired, released, reclaimed after the idle limit, finish_sent to the engine) `session model held_s idle_s queue_len seats_in_use`.
-  - `engine`: every 60 s while the model is `ready`: `ts model kv_pool_tokens` (from `/v1/models`), `stats` (numeric counters of `/api/stats` whose names match lookup, evict, archive, pool, slots, drafts, cache, requests and similar), `returns_kinds returns_samples mem_available`. `/api/stats` is on the engine's separate metrics port (9393 in the container), which the broker does not publish; set `stats_url = "http://127.0.0.1:PORT/api/stats"` in the model file (and publish the port) to fill `stats`, otherwise only `kv_pool_tokens` is recorded.
+- **GPUs**: discovered automatically with `gpu_indices = "auto"` or a list of card indices. `gpu machine` shows GPUs, RAM, disks and whether each model's `[requires]` fits.
+- **Context**: each loaded model has one KV pool, measured or configured. The broker hands out `1 - reserve_fraction` of it; the reserve fraction is `kv_pool_reserve_fraction`, default 0.05 (set `0.0` in the model file to hand out the whole measured pool). An agent's window defaults to the measured grantable pool divided by `max_concurrency` (before measurement, or when the engine does not report a pool, `max_context_tokens / max_concurrency`). `agent_default_context_tokens` overrides that default; the cap remains the model's `max_context_tokens`. A request runs while the running requests fit the pool and a conversation seat is free; otherwise it waits up to `inference_capacity_wait_seconds` (900 s) and then answers 409.
+- **Conversation seats**: `conversation_seats` defaults to the engine's `max_num_seqs` (for engines that do not report it, the model's `max_concurrency`). A conversation beyond the cap waits in FIFO order. An idle seat is reclaimed after `conversation_idle_seconds` (900 s) when `conversation_idle_busy_seconds` (180 s) has passed; one-shot requests without tools release their seat at once. `conversation_seats` is a broker setting; it does not change the engine's own slot count, so keep it at or below the engine's limit.
+- **Model lifetime**: a model loads on its first request and unloads after `model_idle_unload_seconds` (3600 s) idle or when a reservation or queue job needs its cards. A broker restart leaves the container running.
+- **Restart**: `gpu restart --when-idle [--wait 900]` waits for agents, requests and batches (exit 3 on timeout); `--force` restarts immediately. Local agents run in their own units and survive; in-flight requests, cloud agents and batches are cut.
+- **Access**: loopback and Tailscale get everything; `lan_networks` and `lan_hosts` get only `lan_open_paths` (by default healthz, status, models and chat). Anything that starts processes is never open to the LAN. `remote_hosts` lists extra host names accepted by `/mcp`.
+- **Limits**: `system_disk_min_free_bytes` (20 GiB), `agent_dirty_worktrees_max` (8) and `agent_dirty_worktrees_max_bytes` (8 GiB; dirty worktrees are kept as unfinished work), `agent_test_concurrency` (2), `max_agent_leases` (64), and a model's `min_available_ram_gb` before a load.
+- **Who yields**: `[resources.yield.*]` maps classes (`now`, `normal`, `background`) and requester `llm` to `preempt` or `wait`; see [QUEUE.md](QUEUE.md).
+- **Metrics and usage log**: `gpu top`, `gpu stats`, `/v1/metrics`, MCP `gpu_metrics`. Append-only JSON lines under `var/metrics/` (one file per kind and local day; `usage_log = false` disables; `usage_log_dir` moves it; files older than 30 days are deleted). `gpu usage` reads them without calling the broker. The usage log records usage and timing metadata, not prompt text.
+
+## Local coding agents
+
+Agents are disabled by default: `agent_runner = "none"`. Base installation therefore needs no Node.js, Pi, OpenCode or personal settings directory. To enable local agents, install one runner and set `agent_runner` in `config/local/broker.toml`:
+
+- **Pi** (`agent_runner = "pi"`): requires Node.js 22+ and npm when the broker's installer is used; `./install.sh` installs `@earendil-works/pi-coding-agent@1.10.0` into `var/pi` and verifies the exact version. `pi_executable` can point at another Pi 1.10.0 binary; the broker rejects any other version at `gpu config check`, startup and `gpu doctor`.
+- **OpenCode** (`agent_runner = "opencode"`): set `opencode_executable`, or have `opencode` on the service `PATH`. The broker checks that the executable runs and reports a version at `gpu config check`, startup and `gpu doctor`. OpenCode runs with an isolated XDG config home that excludes the user's `opencode` directory; provider settings are passed in `OPENCODE_CONFIG_CONTENT`.
+
+The installer and broker refuse to continue with an enabled runner that is missing or whose version cannot be confirmed, before any agent task can start. Cloud agents always use OpenCode and are configured separately with `[cloud_agents]`; they do not receive local MCP profiles.
+
+Each local agent gets an isolated git worktree under `agent_worktree_root`, a systemd user unit `gpu-agent-<id>`, and a report written last to `agent_report_root/<id>.json` plus `<id>.patch` (the patch path is in `report_path`). `allowed_workspace_roots` limits which repositories may be used (default `~`); `start_agent` resolves the workspace through `git rev-parse --show-toplevel` to the repository root. Worktree-local rules come from the worktree root's `AGENTS.md` and `CLAUDE.md`; the broker's or home folder's rule files are not loaded into Pi. Pi uses a per-agent directory containing only `mcp.json`, `models.json` and `settings.json` (removed when the agent ends) and flags that disable sessions, skills, prompt templates, project approvals and updates. For OpenCode, `agent_external_read_dirs` lists extra directories it may read while edits there stay denied. Compaction reserves `min(context_length // 4, 24576)` tokens and keeps 20000 recent tokens; `agent_report_message_chars` (16000) is the answer tail kept in the report.
+
+### MCP servers for agents
+
+The broker has one explicit source for agent MCP servers: `[agent_mcp.servers]` and `[agent_mcp.profiles]` in the broker config. It never reads `~/.config/opencode/opencode.json` or any other personal agent config. If a profile grants no servers, the agent starts with an empty MCP configuration.
+
+Example (values are examples; put real paths, URLs and environment variables in `config/local/broker.toml` or `config/local/service.env`):
+
+```toml
+[agent_mcp.servers.search]
+type = "remote"
+url = "http://127.0.0.1:3000/mcp"
+# Optional allow-list. Pi exposes only these tools; OpenCode gets the server
+# and per-tool permission patterns. Omit tools to expose all server tools.
+tools = ["searxng_web_search", "web_url_read"]
+deny = ["agent_*"]
+
+[agent_mcp.servers.editor]
+type = "local"
+command = ["/opt/tools/editor-mcp", "serve"]
+environment = { TOKEN = "{env:EDITOR_TOKEN}" }
+timeout_seconds = 1800
+
+[agent_mcp.profiles.default]
+servers = ["search"]
+
+[agent_mcp.profiles.demo]
+workspaces = ["/srv/projects/demo"]
+servers = ["search", "editor"]
+```
+
+- A server is either remote (`url`, optional `headers`) or local (`command`, optional `environment`, `cwd`). `enabled = false` hides a server. `timeout_seconds` overrides `agent_mcp_timeout_seconds` (1800) for Pi; `{env:NAME}` in headers or environment is passed through as the runner's environment reference. `tools` and `deny` are optional lists.
+- A profile is selected by the agent's verified git repository root, compared case-sensitively after resolving paths against the absolute `workspaces` entries. The exact repository root gets that profile; a workspace inside an unrelated repository does not inherit it. A profile without `workspaces` is the single default for all other repositories. With no matching profile and no default, the agent gets no MCP servers. Overlapping workspace entries and more than one default profile are configuration errors.
+- `gpu config check`, startup and `gpu doctor` validate runner, profile references, URLs and that local server executables exist and are executable. Old keys `agent_mcp_exclude`, `agent_tool_mcp`, `agent_web_mcp`, `agent_web_tools`, `agent_web_deny` and `agent_web_fallback_*` are rejected with a migration message pointing here.
+
+`mcp_instructions_extra` (optional string in `config/local/broker.toml`) appends deployment-specific notes to the MCP `instructions`; the portable defaults stay independent of any model or project.
+
+### Guidance
+
+`gpu docs [levels|forms|acceptance]` and the MCP guidance resources read `guidance_path` when set (relative to the broker folder, or absolute), otherwise `config/guidance.toml`. A deployment can point at its own file without copying the shipped task levels and forms.
+
+## Permissions and LAN
+
+`lan_networks` and `lan_hosts` are matched by source address/host; `remote_hosts` extends the accepted Host headers for `/mcp`. Keep the default loopback/Tailscale-only exposure unless the LAN needs the read-only endpoints in `lan_open_paths`.

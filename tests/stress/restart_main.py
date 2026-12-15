@@ -10,6 +10,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
+sys.path.insert(0, str(HERE))
+from fake_config import write_config
 
 
 def main():
@@ -22,12 +24,7 @@ def main():
     workdir = Path(args.workdir)
     state = workdir / "state"
     state.mkdir(parents=True, exist_ok=True)
-    config = workdir / "config"
-    if config.exists():
-        shutil.rmtree(config)
-    shutil.copytree(ROOT / "config", config)
-    text = (config / "broker.toml").read_text()
-    (config / "broker.toml").write_text(text.replace('state_dir = "var"', f'state_dir = "{state}"'))
+    config = write_config(ROOT, workdir / "config", state)
     source = sqlite3.connect(f"file:{args.source_db}?mode=ro", uri=True)
     target = sqlite3.connect(state / "broker.sqlite3")
     source.backup(target)
