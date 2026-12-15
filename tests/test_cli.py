@@ -98,6 +98,27 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertEqual(open(os.path.join(tmp, "local", "aliases.toml")).read(), before)
 
+    def test_model_check_uses_one_card_on_a_single_gpu_broker(self):
+        config = {"model_aliases": {"local": "first"},
+                  "container_runtime": {"models": {"first": {}}}}
+        with patch("config_loader.load", return_value=config), patch.object(cli.os, "execvp") as execvp:
+            calls, _, _ = self.run_cli(["model", "check"], {"/v1/machine": {"managed_gpus": [0]}})
+        command = execvp.call_args.args[1]
+        self.assertEqual(calls, [("GET", "/v1/machine", None)])
+        self.assertEqual(command[4:6], ["--cards", "0"])
+        self.assertEqual(command[-1], "first")
+
+    def test_model_check_uses_pinned_cards_unless_overridden(self):
+        config = {"model_aliases": {},
+                  "container_runtime": {"models": {"first": {"gpu_indices": [1, 3]}}}}
+        with patch("config_loader.load", return_value=config), patch.object(cli.os, "execvp") as execvp:
+            calls, _, _ = self.run_cli(["model", "check", "first"], {})
+            self.assertEqual(calls, [])
+            self.assertEqual(execvp.call_args.args[1][4:6], ["--cards", "1,3"])
+            calls, _, _ = self.run_cli(["model", "check", "first", "--gpus", "1"], {})
+            self.assertEqual(calls, [])
+            self.assertEqual(execvp.call_args.args[1][4:6], ["--gpus", "1"])
+
     def test_stats_day_means_24_hours(self):
         calls, _, _ = self.run_cli(["stats", "--day"], {"*": {"summary": {}}})
         self.assertEqual(calls[0][1], "/v1/metrics?hours=24.0")

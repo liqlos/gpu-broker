@@ -866,13 +866,23 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.queue.job(small["id"])["state"], "queued")
         self.assertIn("waits behind job", self.queue.public(self.queue.job(small["id"]))["reason"])
 
-    async def test_exit_zero_at_the_limit_is_timed_out(self):
+    async def test_systemd_timeout_is_reported_even_if_the_command_exits_zero(self):
         job = await self.submit(max_runtime=60, hold=0)
         await self.settle()
-        self.queue.update(job["id"], started=time.time() - 61)
         self.runner.finish(self.unit_of(job["id"]), 0)
+        (self.queue.job_dir(job["id"]) / "service-result").write_text("timeout\n")
         await self.settle()
         self.assertEqual(self.queue.job(job["id"])["state"], "timed_out")
+
+    async def test_success_just_before_the_limit_starts_dependent_job(self):
+        parent = await self.submit(max_runtime=10, hold=0)
+        child = await self.submit(after=parent["id"], hold=0)
+        await self.settle()
+        self.queue.update(parent["id"], started=time.time() - 9)
+        self.runner.finish(self.unit_of(parent["id"]), 0)
+        await self.settle()
+        self.assertEqual(self.queue.job(parent["id"])["state"], "succeeded")
+        self.assertEqual(self.queue.job(child["id"])["state"], "running")
 
     async def test_complete_uses_the_fresh_state_of_a_cancelled_job(self):
         job = await self.submit(grace=1, hold=0)

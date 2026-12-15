@@ -323,9 +323,23 @@ def cmd_model_unload(args):
 
 def cmd_model_check(args):
     smoke = os.path.join(ROOT, "tools", "smoke", "run.sh")
-    model = getattr(args, "model", None)
-    command = [smoke] + ([model] if model else [])
-    os.execvp("gpuq", ["gpuq", "submit", "--class", "normal", "--gpus", str(getattr(args, "gpus", 2)), "--max", "1h", "--note", "Read summary.md in the smoke output; report PASS/FAIL per test", "--wait", "--"] + command)
+    import config_loader
+
+    config_path = os.environ.get("GPU_BROKER_CONFIG", os.path.join(ROOT, "config"))
+    config = config_loader.load(config_path)
+    name = args.model or config["model_aliases"].get("local")
+    model = config["container_runtime"]["models"].get(name)
+    if model is None:
+        sys.exit(f"gpu: unknown model {name!r}; name a model or set the local alias")
+    if args.gpus is None:
+        cards = model.get("gpu_indices") or call("/v1/machine")["managed_gpus"]
+        gpu_args = ["--cards", ",".join(map(str, cards))]
+    else:
+        gpu_args = ["--gpus", str(args.gpus)]
+    os.execvp("gpuq", ["gpuq", "submit", "--class", "normal", *gpu_args,
+                      "--env", f"GPU_BROKER_CONFIG={os.path.abspath(config_path)}",
+                      "--max", "1h", "--note", "Read summary.md in the smoke output; report PASS/FAIL per test",
+                      "--wait", "--", smoke, name])
 
 
 def cmd_model_use(args):
@@ -627,7 +641,7 @@ def build_parser():
     p.set_defaults(func=cmd_model_pin)
     p = model.add_parser("check", help="smoke test through the queue (unloads the model while it runs)")
     p.add_argument("model", nargs="?", help="model name (default: what local points to)")
-    p.add_argument("--gpus", type=int, default=2)
+    p.add_argument("--gpus", type=int, help="override the model's configured cards with a card count")
     p.set_defaults(func=cmd_model_check)
     p = add("unload", cmd_model_unload, "same as model unload")
     p.add_argument("--force", action="store_true")

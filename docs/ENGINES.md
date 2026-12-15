@@ -24,7 +24,7 @@ command = ["--model", "/models/mymodel", "--max-model-len", "{max_context_tokens
 - Weights: `[[mounts]]` with `source = "{models_root}"`, `target = "/models"`.
 - Cards: `gpu_indices = [..]` (default: all broker cards).
 - `max_context_tokens` and `max_concurrency` must match the launch command (only llama.cpp and vLLM report their own limits).
-- Point clients at it: `gpu model use <name>` (writes `config/local/aliases.toml`).
+- Set `local = "<name>"` in `config/local/aliases.toml` before the first start. Once the broker is running, switch it with `gpu model use <name>`.
 
 Requirements, all optional; an unmet one refuses the load with 409 `model_requirements_unmet`:
 
@@ -39,7 +39,7 @@ disk = "ssd"            # network < hdd < usb < ssd < nvme, checked on the weigh
 min_free_disk_gb = 50
 ```
 
-Apply: `gpu config check`, `gpu config reload`, `gpu model ls`. The model starts on its first request (cold start can take minutes). llama.cpp models: `gpu model check <model>` runs a smoke and speed check through the queue (unloads the model meanwhile).
+Apply: `gpu config check`, `gpu config reload`, `gpu model ls`. The model starts on its first request (cold start can take minutes). For llama.cpp models, `gpu model check <model>` reserves the model's configured cards through the queue and runs a smoke and speed check. Use `--gpus N` to test with a different card count.
 
 ## What the engine must do
 
