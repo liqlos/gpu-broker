@@ -16,6 +16,9 @@ class FakeBroker:
         self.db = sqlite3.connect(":memory:", isolation_level=None)
         self.db.row_factory = sqlite3.Row
 
+    def ledger_on(self):
+        return False
+
 
 class FakeResponse:
     def __init__(self, status_code=200, finish_reason="stop"):

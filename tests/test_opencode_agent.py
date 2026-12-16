@@ -134,7 +134,7 @@ class AgentResultTests(TestCase):
 
 class LocalProviderTests(IsolatedAsyncioTestCase):
     def make_broker(self, response=None, error=None):
-        return SimpleNamespace(canonical_model=lambda name: name, config={"default_reasoning_level": "xhigh"}, acquire_waiting=AsyncMock(return_value={"lease_id": "lease-1"}), proxy=AsyncMock(return_value=response, side_effect=error), release=AsyncMock())
+        return SimpleNamespace(canonical_model=lambda name: name, ledger_on=lambda: False, config={"default_reasoning_level": "xhigh"}, acquire_waiting=AsyncMock(return_value={"lease_id": "lease-1"}), proxy=AsyncMock(return_value=response, side_effect=error), release=AsyncMock())
 
     async def test_stream_holds_lease_until_body_finishes(self):
         async def body():

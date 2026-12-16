@@ -1,4 +1,5 @@
 import unittest
+import unittest.mock
 from unittest.mock import AsyncMock, MagicMock
 
 import app
@@ -179,6 +180,127 @@ class InstructionTests(unittest.TestCase):
         self.assertIn("/ctx/N/v1", on)
         self.assertNotIn("X-Context-Window", off)
         self.assertIn("one shared pool", off)
+
+
+class LedgerReviewTests(LedgerTests):
+    def shared_lease(self, broker, lease_id, sequences=8):
+        broker.db.execute("INSERT INTO leases(id,owner,kind,model_name,requested_agents,context_length,expires,state,created,updated,context_mode) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (lease_id, "Codex", "agent", "qwen3.8-27b", sequences, None, 9999999999, "active", 1, 1, "share_remaining"))
+        return lease_id
+
+    async def test_a_window_the_pool_holds_only_before_page_rounding_is_refused_for_good(self):
+        broker = self.make(pool=100000, seats=4)
+        exc = await self.refused(broker, self.lease(broker, "big", 100000), leave=False)
+        self.assertEqual(exc.detail["code"], "context_window_unavailable")
+        self.assertFalse(exc.detail["retryable"])
+        self.assertEqual(exc.detail["available"]["max_context_tokens"], 99840)
+        self.assertEqual(broker.seat_queue, {})
+        await self.call(broker, self.lease(broker, "small", 8 * K))
+        await self.call(broker, self.lease(broker, "largest", 99840 - 8 * K))
+
+    async def test_an_agent_asking_for_the_whole_pool_is_refused_instead_of_waiting_forever(self):
+        import asyncio
+        broker = self.make(pool=100000, seats=4)
+        broker.config["agent_seat_poll_seconds"] = 0.01
+        broker.update_agent_job = MagicMock()
+        broker.renew = AsyncMock()
+        lease_id = self.lease(broker, "agent", 100000)
+        with self.assertRaises(HTTPException) as caught:
+            await asyncio.wait_for(broker.wait_agent_seat("job", lease_id, "qwen3.8-27b", 900, 100000), 1)
+        self.assertEqual(caught.exception.detail["code"], "context_window_unavailable")
+
+    async def test_every_seat_can_hold_the_default_agent_window_at_once(self):
+        broker = self.make(pool=1000000, seats=32)
+        share = broker.default_agent_context("qwen3.8-27b")
+        self.assertEqual(share % 512, 0)
+        for index in range(32):
+            await self.call(broker, self.lease(broker, f"a{index}", share))
+        self.assertLessEqual(broker.ledger_committed(), 1000000)
+
+    async def test_one_shot_requests_without_tools_hold_exactly_their_size_and_give_it_back(self):
+        broker = self.make(pool=320 * K, seats=8, prompt=30 * K)
+        body = {"messages": [{"role": "user", "content": "x"}], "max_tokens": 8000}
+        lease_id = self.shared_lease(broker, "batch")
+        calls = []
+        for index in range(6):
+            calls.append((await broker.reserve_inference(lease_id, dict(body), "chat/completions", counted={}, seat_key=f"batch:{index}"))[0])
+        exact = broker.ledger_round(30 * K + 8000)
+        self.assertEqual(broker.ledger_committed(), 6 * exact)
+        exc = await self.refused(broker, self.lease(broker, "other", 280 * K))
+        self.assertEqual(exc.detail["limiting_factor"], "context_pool")
+        for call_id in calls:
+            broker.release_inference_reservation(call_id)
+        self.assertEqual(broker.ledger_committed(), 0)
+        await self.call(broker, "other")
+
+    async def test_parallel_requests_in_one_session_wait_when_their_window_is_full(self):
+        broker = self.make(pool=1290240, seats=32, prompt=40 * K)
+        lease_id = self.shared_lease(broker, "direct")
+        body = dict(BODY, max_tokens=8 * K)
+        first = (await broker.reserve_inference(lease_id, dict(body), "chat/completions", counted={"seat_window": 64 * K}, seat_key="session:p"))[0]
+        exc = await self.refused(broker, lease_id, seat="session:p", body=body)
+        self.assertEqual(exc.status_code, 409)
+        self.assertEqual(exc.detail["limiting_factor"], "seat_window_busy")
+        self.assertTrue(exc.detail["retryable"])
+        broker.release_inference_reservation(first)
+        await self.call(broker, lease_id, seat="session:p", body=body)
+
+    async def test_two_first_requests_of_one_session_share_the_window_the_first_one_took(self):
+        import asyncio
+        broker = self.make(pool=1290240, seats=32, prompt=60 * K)
+        first, second = self.lease(broker, "la"), self.lease(broker, "lb")
+        body = dict(BODY, max_tokens=100 * K)
+        early, late = {"seat_window": 64 * K}, {"seat_window": 200 * K}
+        await broker.lock.acquire()
+        tasks = [asyncio.create_task(broker.reserve_inference(lease_id, dict(body), "chat/completions", counted=counted, seat_key="session:z")) for lease_id, counted in ((first, early), (second, late))]
+        for _ in range(20):
+            await asyncio.sleep(0)
+        broker.lock.release()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        self.assertEqual(broker.seats["session:z"]["window"], 64 * K)
+        self.assertEqual(broker.ledger_committed(), 64 * K)
+        self.assertEqual(early["window"], 64 * K)
+        self.assertEqual(late["window"], 64 * K)
+        self.assertIsInstance(results[1], HTTPException)
+        self.assertEqual(results[1].detail["limiting_factor"], "seat_window_busy")
+
+    async def test_an_agent_seat_taken_by_its_first_request_is_pinned(self):
+        broker = self.make(pool=400 * K, seats=4)
+        broker.agent_leases = {"job": "adopted"}
+        await self.call(broker, self.lease(broker, "adopted", 300 * K))
+        self.assertTrue(broker.seats["adopted"].get("pinned"))
+        broker.config["conversation_idle_busy_seconds"] = 0
+        await self.refused(broker, self.lease(broker, "other", 300 * K), leave=False)
+        self.assertIn("adopted", broker.seats)
+
+    async def test_windows_held_on_another_model_do_not_count(self):
+        import time
+        broker = self.make(pool=400 * K, seats=8)
+        broker.seats["session:other"] = {"inflight": 0, "last": time.monotonic(), "since": time.monotonic(), "model": "another-model", "lease_id": "x", "window": 300 * K, "committed": 300 * K, "pinned": True}
+        await self.call(broker, self.lease(broker, "mine", 200 * K))
+        self.assertEqual(broker.ledger_committed("qwen3.8-27b"), 200 * K)
+        self.assertEqual([item["seat"] for item in broker.context_grant_snapshot("qwen3.8-27b", 400 * K)["holders"]], ["mine"])
+
+    async def test_remaining_mode_takes_the_largest_window_the_pool_holds(self):
+        broker = self.make(pool=200 * K, seats=4, max_len=256 * K)
+        broker.require_agent_runner = MagicMock()
+        broker.config["managed_models"] = ["qwen3.8-27b"]
+        broker.resolve_agent_model = MagicMock(return_value="qwen3.8-27b")
+        broker._llm_wants = MagicMock()
+        broker.model_reservation_conflicts = MagicMock(return_value=False)
+        with self.assertRaises(HTTPException) as caught:
+            await broker.start_agent("Codex", "task", "/nonexistent", None, context_mode="remaining")
+        detail = caught.exception.detail if isinstance(caught.exception.detail, dict) else {}
+        self.assertNotIn(detail.get("code"), ("context_window_unavailable", "context_limit_exceeded"))
+
+
+class LedgerOffHeaderTests(unittest.TestCase):
+    def test_the_window_header_is_ignored_when_the_ledger_is_off(self):
+        class Request:
+            headers = {"x-context-window": "128k"}
+        broker = base.DirectRuntimeTests.make_broker(None)
+        broker.config["context_ledger"] = False
+        with unittest.mock.patch.object(app, "broker", broker):
+            self.assertIsNone(app.requested_window(Request()))
 
 
 if __name__ == "__main__":

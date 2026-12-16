@@ -245,7 +245,7 @@ class BatchManager:
             while True:
                 try:
                     started = time.monotonic()
-                    response = await self.broker.proxy(lease_id, payload.copy(), None)
+                    response = await self.broker.proxy(lease_id, payload.copy(), None, **({"seat_key": f"{lease_id}:{item_id}"} if self.broker.ledger_on() else {}))
                     if hasattr(response, "body_iterator"):
                         content = bytearray()
                         async for chunk in response.body_iterator:
