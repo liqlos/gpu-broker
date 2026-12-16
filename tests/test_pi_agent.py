@@ -118,7 +118,7 @@ class PiAgentDirTests(TestCase):
             model = provider["models"][0]
             self.assertEqual((model["id"], model["contextWindow"], model["maxTokens"], model["input"]), ("local", 131072, 32768, ["text", "image"]))
             settings = json.loads((root / "settings.json").read_text())
-            self.assertEqual(settings["compaction"]["reserveTokens"], compaction_buffer(131072, 32768))
+            self.assertEqual(settings["compaction"]["reserveTokens"], 131072 - int(131072 * 0.85))
 
     def test_context_is_only_the_worktree_root_rules(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -141,7 +141,7 @@ class PiAgentDirTests(TestCase):
 
     def test_settings_keep_long_waits_and_skip_cache_warming(self):
         settings = pi_agent.agent_settings(131072, 32768, "high")
-        self.assertEqual(settings["compaction"], {"enabled": True, "reserveTokens": 24576, "keepRecentTokens": 20000})
+        self.assertEqual(settings["compaction"], {"enabled": True, "reserveTokens": 19661, "keepRecentTokens": 20000})
         self.assertEqual(settings["httpIdleTimeoutMs"], 21660000)
         self.assertEqual(settings["cacheWarming"], "off")
         self.assertEqual(settings["defaultThinkingLevel"], "xhigh")
@@ -193,3 +193,29 @@ class PiDenyTests(TestCase):
         args = pi_agent.agent_args("/pi", "/d", "local", "w", "Task", False, exclude=pi_agent.excluded_tools(entries))
         self.assertEqual(args[args.index("--exclude-tools") + 1], "mcp__mifblender__run_python,mcp__searxng__agent_*,mcp__searxng__x")
         self.assertNotIn("--exclude-tools", pi_agent.agent_args("/pi", "/d", "local", "w", "Task", False))
+
+
+class CompactionPlanTests(TestCase):
+    def test_compaction_starts_at_85_percent_of_the_granted_window(self):
+        for window in (100000, 300000):
+            plan = pi_agent.compaction_plan(window, 16384)
+            self.assertEqual(plan["threshold_tokens"], int(window * 0.85))
+            self.assertLessEqual(plan["output_tokens"], plan["reserve_tokens"])
+
+    def test_small_windows_keep_room_for_the_summary_and_scale_the_recent_tail(self):
+        plan = pi_agent.compaction_plan(32768, 8192)
+        self.assertEqual(plan["reserve_tokens"], 8192)
+        self.assertEqual(plan["threshold_tokens"], 24576)
+        self.assertEqual(plan["keep_recent_tokens"], 32768 // 5)
+        self.assertLess(plan["keep_recent_tokens"] + plan["reserve_tokens"], plan["threshold_tokens"])
+
+    def test_a_reply_started_below_the_threshold_fits_the_window(self):
+        for window, output in ((32768, 8192), (100000, 16384), (300000, 16384), (1048576, 32768)):
+            plan = pi_agent.compaction_plan(window, output)
+            self.assertLessEqual(plan["threshold_tokens"] + plan["output_tokens"], window)
+
+    def test_threshold_is_configurable_and_clamped(self):
+        self.assertEqual(pi_agent.compaction_plan(100000, 16384, 0.9)["threshold_tokens"], 90000)
+        self.assertEqual(pi_agent.compaction_plan(100000, 16384, 0.99)["threshold_tokens"], 100000 - 8192)
+        settings = pi_agent.agent_settings(100000, 16384, None, 0.9)
+        self.assertEqual(settings["compaction"]["reserveTokens"], 10000)

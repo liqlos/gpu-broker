@@ -3,7 +3,6 @@ import json
 import re
 from pathlib import Path
 
-from opencode_agent import compaction_buffer
 
 PI_VERSION = "1.10.0"
 PI_PACKAGE = "@earendil-works/pi-coding-agent"
@@ -77,6 +76,15 @@ THINKING_LEVELS = {"off": "none", "minimal": None, "low": "low", "medium": "medi
 THINKING_ALIASES = {"high": "xhigh", "max": "xhigh"}
 HTTP_IDLE_TIMEOUT_MS = 21660000
 KEEP_RECENT_TOKENS = 20000
+COMPACTION_THRESHOLD = 0.85
+MIN_COMPACTION_ROOM = 8192
+
+
+def compaction_plan(context_length, output_limit, threshold=COMPACTION_THRESHOLD):
+    window = int(context_length)
+    share = min(0.95, max(0.5, float(threshold)))
+    reserve = max(window - int(window * share), min(window // 4, MIN_COMPACTION_ROOM))
+    return {"reserve_tokens": reserve, "keep_recent_tokens": min(KEEP_RECENT_TOKENS, window // 5), "output_tokens": max(256, min(int(output_limit), reserve)), "threshold_tokens": window - reserve}
 
 
 def thinking_level(level):
@@ -90,15 +98,16 @@ def agent_models(base_url, model_name, context_length, output_limit, display_nam
     return {"providers": {PROVIDER: {"name": "Local GPU broker", "baseUrl": base_url, "api": "openai-completions", "apiKey": "local-pi-broker-lease", "models": [model]}}}
 
 
-def agent_settings(context_length, output_limit, reasoning_level=None):
-    return {"compaction": {"enabled": True, "reserveTokens": compaction_buffer(context_length, output_limit), "keepRecentTokens": KEEP_RECENT_TOKENS}, "defaultThinkingLevel": thinking_level(reasoning_level), "httpIdleTimeoutMs": HTTP_IDLE_TIMEOUT_MS, "cacheWarming": "off", "quietStartup": True}
+def agent_settings(context_length, output_limit, reasoning_level=None, compaction_threshold=COMPACTION_THRESHOLD):
+    plan = compaction_plan(context_length, output_limit, compaction_threshold)
+    return {"compaction": {"enabled": True, "reserveTokens": plan["reserve_tokens"], "keepRecentTokens": plan["keep_recent_tokens"]}, "defaultThinkingLevel": thinking_level(reasoning_level), "httpIdleTimeoutMs": HTTP_IDLE_TIMEOUT_MS, "cacheWarming": "off", "quietStartup": True}
 
 
 def context_files(worktree_path):
     return [Path(worktree_path) / name for name in CONTEXT_NAMES if (Path(worktree_path) / name).is_file()]
 
 
-def write_agent_dir(root, entries, base_url, model_name, context_length, output_limit, display_name=None, vision=False, timeout_seconds=1800, reasoning_level=None):
+def write_agent_dir(root, entries, base_url, model_name, context_length, output_limit, display_name=None, vision=False, timeout_seconds=1800, reasoning_level=None, compaction_threshold=COMPACTION_THRESHOLD):
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     for stale in root.iterdir():
@@ -106,7 +115,7 @@ def write_agent_dir(root, entries, base_url, model_name, context_length, output_
             stale.unlink()
     (root / "mcp.json").write_text(json.dumps(agent_mcp(entries, timeout_seconds), indent=1))
     (root / "models.json").write_text(json.dumps(agent_models(base_url, model_name, context_length, output_limit, display_name, vision), indent=1))
-    (root / "settings.json").write_text(json.dumps(agent_settings(context_length, output_limit, reasoning_level), indent=1))
+    (root / "settings.json").write_text(json.dumps(agent_settings(context_length, output_limit, reasoning_level, compaction_threshold), indent=1))
     return root
 
 

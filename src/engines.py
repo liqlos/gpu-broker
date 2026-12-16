@@ -145,6 +145,8 @@ def tokenizer_unavailable(exc):
     response = getattr(exc, "response", None)
     if backend_out_of_memory(response):
         return HTTPException(503, {"reason": "backend_out_of_memory", "message": response.text[:300], "requested": {}, "available": {}, "limiting_factor": "backend_vram", "retryable": True, "alternatives": [{"action": "retry"}]}, headers={"Retry-After": "5"})
+    if isinstance(exc, (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError)):
+        return HTTPException(503, {"code": "backend_unreachable", "reason": "backend_unreachable", "message": f"the model server refused or dropped the connection ({type(exc).__name__}): it is down or restarting, see its log", "requested": {}, "available": {}, "limiting_factor": "backend_process", "retryable": True, "alternatives": [{"action": "retry_after_backend_restarts"}]}, headers={"Retry-After": "15"})
     return HTTPException(503, {"reason": "tokenizer_unavailable", "requested": {}, "available": {}, "limiting_factor": "backend_tokenizer", "retryable": True, "alternatives": [{"action": "retry"}]}, headers={"Retry-After": "5"})
 
 

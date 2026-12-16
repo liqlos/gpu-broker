@@ -62,8 +62,8 @@ class EngineBusy(Exception):
         self.retry_after = retry_after
 
 
-QUEUE_LIMITS = ("conversation_seats", "engine_busy_protected", "max_num_seqs", "measured_kv_capacity", "owner_priority", "lease_sequence_limit")
-WAITABLE_LIMITS = ("measured_kv_capacity", "max_num_seqs", "owner_priority", "lease_sequence_limit", "conversation_seats", "engine_busy_protected")
+QUEUE_LIMITS = ("conversation_seats", "context_pool", "engine_busy_protected", "max_num_seqs", "measured_kv_capacity", "owner_priority", "lease_sequence_limit")
+WAITABLE_LIMITS = ("measured_kv_capacity", "max_num_seqs", "owner_priority", "lease_sequence_limit", "conversation_seats", "context_pool", "engine_busy_protected")
 import pi_agent
 from opencode_agent import agent_config, clean_config_home, cloud_agent_config, parse_events, run_facts, worker_prompt as opencode_worker_prompt
 
@@ -373,6 +373,16 @@ class Broker:
         if isinstance(name, str) and name in aliases:
             return aliases[name]
         return name
+
+    def public_context_windows(self, name):
+        spec = ((self.config.get("container_runtime") or {}).get("models") or {}).get(name) or {}
+        ceiling = int(spec.get("max_context_tokens") or 0)
+        seats = max(1, int(spec.get("max_concurrency") or 1))
+        pool = int(getattr(self, "kv_capacity_by_model", {}).get(name) or spec.get("kv_pool_tokens") or ceiling * seats)
+        if not ceiling or not pool:
+            return None
+        limits = {"max-model-len": ceiling, "max-num-seqs": seats}
+        return {"default": self.session_default_window(limits, pool), "largest": min(ceiling, pool), "pool": pool}
 
     def model_public_info(self, name):
         spec = ((self.config.get("container_runtime") or {}).get("models") or {}).get(name) or {}
@@ -2018,7 +2028,48 @@ class Broker:
 
     def context_grant_snapshot(self, model_name, kv_capacity=None, page_tokens=None):
         model = self.config.get("container_runtime", {}).get("models", {}).get(model_name, {})
-        return {"backend": engine_for(model).name, "physical_kv_tokens": kv_capacity, "committed_grant_tokens": 0, "reserved_request_tokens": sum(int(item["reserved_tokens"]) for item in self.inference_reservations.values()), "available_guaranteed_tokens": kv_capacity}
+        ledger = self.ledger_on()
+        committed = self.ledger_committed() if ledger else 0
+        snapshot = {"backend": engine_for(model).name, "ledger": ledger, "physical_kv_tokens": kv_capacity, "committed_grant_tokens": committed, "reserved_request_tokens": sum(int(item["reserved_tokens"]) for item in self.inference_reservations.values()), "available_guaranteed_tokens": None if kv_capacity is None else max(0, int(kv_capacity) - committed)}
+        if ledger:
+            snapshot["page_tokens"] = self.ledger_page()
+            snapshot["holders"] = [{"seat": key, "window_tokens": seat.get("window"), "committed_tokens": seat.get("committed", 0), "kind": "agent" if seat.get("pinned") else "session", "lease_id": seat.get("lease_id")} for key, seat in self.seats.items()]
+            snapshot["waiting"] = [{"seat": item["key"], "window_tokens": item.get("window")} for item in self.seat_queue.values()]
+        return snapshot
+
+    def ledger_on(self):
+        return bool(self.config.get("context_ledger", False))
+
+    def ledger_page(self):
+        return max(1, int(self.config.get("context_page_tokens", 512)))
+
+    def ledger_round(self, tokens):
+        page = self.ledger_page()
+        return ((int(tokens) + page - 1) // page) * page
+
+    def ledger_committed(self):
+        return sum(int(seat.get("committed") or 0) for seat in self.seats.values())
+
+    def session_default_window(self, limits, kv_capacity):
+        configured = self.config.get("session_default_context_tokens")
+        if configured:
+            window = int(configured)
+        else:
+            page = self.ledger_page()
+            window = int(kv_capacity) // self.seat_cap(limits) // page * page
+        return max(2048, min(window, int(limits["max-model-len"]), int(kv_capacity)))
+
+    def seat_window(self, lease, limits, kv_capacity, requested=None):
+        if requested is not None:
+            window = int(requested)
+        elif lease["context_mode"] == "fixed" and lease["context_length"]:
+            window = int(lease["context_length"])
+        else:
+            window = self.session_default_window(limits, kv_capacity)
+        largest = min(int(limits["max-model-len"]), int(kv_capacity))
+        if window < 2048 or window > largest:
+            raise HTTPException(409, {"code": "context_window_unavailable", "reason": "context_window_unavailable", "requested": {"context_tokens": window}, "available": {"min_context_tokens": 2048, "max_context_tokens": largest, "kv_pool_tokens": int(kv_capacity)}, "limiting_factor": "context_pool_size", "retryable": False, "alternatives": [{"context_tokens": largest}]})
+        return window
 
     def allocate_context_grant(self, model_name, mode, requested_context, requested_agents, limits, kv_capacity, page_tokens):
         max_context = int(limits["max-model-len"])
@@ -2106,7 +2157,7 @@ class Broker:
         idle = float(self.config.get("conversation_idle_seconds", 900))
         if self.seat_queue:
             idle = min(idle, float(self.config.get("conversation_idle_busy_seconds", 180)))
-        gone = [key for key, seat in self.seats.items() if seat["inflight"] == 0 and now - seat["last"] >= idle]
+        gone = [key for key, seat in self.seats.items() if seat["inflight"] == 0 and not seat.get("pinned") and now - seat["last"] >= idle]
         for key in gone:
             seat = self.seats.pop(key)
             self.seat_returning[key] = now
@@ -2139,22 +2190,25 @@ class Broker:
     def seat_returning(self):
         return self.__dict__.setdefault("_seat_returning", {})
 
-    def seat_blocked(self, key, ticket, cap, now, queue=True, front=False):
+    def seat_short(self, tokens, pool):
+        return pool is not None and self.ledger_committed() + int(tokens) > int(pool)
+
+    def seat_blocked(self, key, ticket, cap, now, queue=True, front=False, tokens=0, pool=None):
         self.seat_purge(now)
         if key in self.seats:
             self.seat_queue.pop(ticket, None)
             return False
         if not queue:
-            return len(self.seats) >= cap or bool(self.seat_queue)
+            return len(self.seats) >= cap or bool(self.seat_queue) or self.seat_short(tokens, pool)
         if ticket not in self.seat_queue:
             returning = self.seat_returning.pop(key, None) is not None
-            self.seat_queue[ticket] = {"key": key, "seen": now, "rank": 0 if front else 1 if returning else 2}
+            self.seat_queue[ticket] = {"key": key, "seen": now, "rank": 0 if front else 1 if returning else 2, "window": int(tokens) if pool is not None else None}
             ordered = sorted(self.seat_queue.items(), key=lambda entry: entry[1]["rank"])
             self.seat_queue.clear()
             self.seat_queue.update(ordered)
         self.seat_queue[ticket]["seen"] = now
         head = next(iter(self.seat_queue))
-        return len(self.seats) >= cap or head != ticket
+        return len(self.seats) >= cap or head != ticket or self.seat_short(tokens, pool)
 
     def seat_state(self, lease_id):
         if lease_id in self.seats:
@@ -2164,12 +2218,20 @@ class Broker:
         return "none"
 
     def seat_summary(self):
-        return {"cap": int(self.config.get("conversation_seats") or max([int(spec.get("max_concurrency") or 1) for spec in self.config["container_runtime"].get("models", {}).values()] or [1])), "in_use": len(self.seats), "queued": len(self.seat_queue)}
+        summary = {"cap": int(self.config.get("conversation_seats") or max([int(spec.get("max_concurrency") or 1) for spec in self.config["container_runtime"].get("models", {}).values()] or [1])), "in_use": len(self.seats), "queued": len(self.seat_queue)}
+        if self.ledger_on():
+            summary["committed_context_tokens"] = self.ledger_committed()
+        return summary
 
-    def seat_take(self, key, ticket, model_name, lease_id, now):
+    def seat_take(self, key, ticket, model_name, lease_id, now, window=None, pinned=False):
         self.seat_queue.pop(ticket, None)
         fresh = key not in self.seats
         seat = self.seats.setdefault(key, {"inflight": 0, "last": now, "since": now, "model": model_name, "lease_id": lease_id})
+        if fresh and window is not None:
+            seat["window"] = int(window)
+            seat["committed"] = self.ledger_round(window)
+        if pinned:
+            seat["pinned"] = True
         if fresh:
             self.usage_seat_event("acquired", key, seat, now)
         seat["inflight"] += 1
@@ -2226,7 +2288,11 @@ class Broker:
         limits = self.backend_limits(model)
         lease_limit = int(lease["context_length"] or limits["max-model-len"])
         lease_limit = min(lease_limit, int(limits["max-model-len"]))
-        if lease["context_mode"] == "remaining":
+        ledger = self.ledger_on()
+        held = self.seats.get(seat_key or lease_id)
+        if ledger:
+            lease_limit = int(held["window"]) if held is not None and held.get("window") else self.seat_window(lease, limits, kv_capacity, (counted or {}).get("seat_window"))
+        elif lease["context_mode"] == "remaining":
             lease_limit = min(lease_limit, self.default_agent_context(lease["model_name"], lease_limit))
         if counted is not None:
             counted["window"] = lease_limit
@@ -2267,7 +2333,9 @@ class Broker:
             seat = seat_key or lease_id
             ticket = (counted if counted is not None else {}).setdefault("seat_ticket", f"seat:{seat}")
             now_s = time.monotonic()
-            seat_blocked = self.seat_blocked(seat, ticket, self.seat_cap(limits), now_s, queue=counted is not None, front=lease["owner"] == "OpenCode owner")
+            seat_tokens = self.ledger_round(lease_limit) if ledger else 0
+            seat_pool = kv_capacity if ledger else None
+            seat_blocked = self.seat_blocked(seat, ticket, self.seat_cap(limits), now_s, queue=counted is not None, front=lease["owner"] == "OpenCode owner", tokens=seat_tokens, pool=seat_pool)
             if prompt_tokens + min_output > overflow_limit:
                 limiting_factor = "lease_context" if overflow_limit == lease_limit else "engine_context" if overflow_limit == int(limits["max-model-len"]) else "kv_pool"
             elif prompt_tokens + output_tokens > lease_limit:
@@ -2276,19 +2344,19 @@ class Broker:
                 limiting_factor = "engine_context"
             elif not interactive and getattr(self, "owner_waiting", 0) > 0:
                 limiting_factor = "owner_priority"
-            elif request_total > available_kv:
+            elif not ledger and request_total > available_kv:
                 limiting_factor = "measured_kv_capacity"
             elif lease_sequences + choices > int(lease["requested_agents"]):
                 limiting_factor = "lease_sequence_limit"
             elif active_sequences + choices > max_sequences or (not interactive and other_sequences + choices > max_sequences - reserved_seats):
                 limiting_factor = "max_num_seqs"
             elif seat_blocked:
-                limiting_factor = "conversation_seats"
+                limiting_factor = "context_pool" if seat not in self.seats and len(self.seats) < self.seat_cap(limits) and self.seat_short(seat_tokens, seat_pool) else "conversation_seats"
             if limiting_factor in ("lease_context", "engine_context", "kv_pool"):
                 message = f"This model's maximum context length is {overflow_limit} tokens. However, you requested {prompt_tokens + output_tokens} tokens ({prompt_tokens} in the messages, {output_tokens} in the completion). Please reduce the length of the messages or completion."
                 raise HTTPException(400, {"error": {"message": message, "type": "invalid_request_error", "param": "messages", "code": "context_length_exceeded"}, "code": "context_length_exceeded", "limiting_factor": limiting_factor, "requested": {"input_tokens": prompt_tokens, "output_tokens": output_tokens}, "available": {"context_tokens": overflow_limit, "lease_context_tokens": lease_limit, "kv_capacity_tokens": kv_capacity, "max_model_len": int(limits["max-model-len"])}, "retryable": False})
             if limiting_factor:
-                available_output = max(0, min(lease_limit - prompt_tokens, int(limits["max-model-len"]) - prompt_tokens, available_kv - prompt_tokens))
+                available_output = max(0, min(lease_limit - prompt_tokens, int(limits["max-model-len"]) - prompt_tokens, (lease_limit if ledger else available_kv) - prompt_tokens))
                 alternatives = []
                 if available_output > 0:
                     alternatives.append({"max_output_tokens": available_output})
@@ -2297,7 +2365,7 @@ class Broker:
                 raise self.capacity_error(
                     "inference_capacity_exceeded",
                     {"input_tokens": prompt_tokens, "output_tokens": output_tokens, "choices": choices, "total_tokens": request_total},
-                {"lease_context_tokens": lease_limit, "context_grant_tokens": grant, "kv_capacity_tokens": kv_capacity, "reserved_kv_tokens": reserved, "available_kv_tokens": available_kv, "lease_sequences": lease["requested_agents"], "active_lease_sequences": lease_sequences, "max_num_seqs": max_sequences, "interactive_reserved_seats": 0 if interactive else reserved_seats, "active_sequences": active_sequences},
+                {"lease_context_tokens": lease_limit, "context_grant_tokens": grant, "kv_capacity_tokens": kv_capacity, "reserved_kv_tokens": reserved, "available_kv_tokens": available_kv, **({"committed_context_tokens": self.ledger_committed(), "seat_window_tokens": seat_tokens} if ledger else {}), "lease_sequences": lease["requested_agents"], "active_lease_sequences": lease_sequences, "max_num_seqs": max_sequences, "interactive_reserved_seats": 0 if interactive else reserved_seats, "active_sequences": active_sequences},
                     limiting_factor,
                     limiting_factor in WAITABLE_LIMITS,
                     alternatives,
@@ -2311,7 +2379,7 @@ class Broker:
             else:
                 body["max_tokens"] = output_tokens
             call_id = uuid.uuid4().hex
-            fresh_seat = self.seat_take(seat, ticket, lease["model_name"], lease_id, now_s)
+            fresh_seat = self.seat_take(seat, ticket, lease["model_name"], lease_id, now_s, window=lease_limit if ledger else None)
             self.inference_reservations[call_id] = {"lease_id": lease_id, "input_tokens": prompt_tokens, "output_tokens": output_tokens, "choices": choices, "reserved_tokens": request_total, "interactive": interactive, "seat": seat, "oneshot": bool(fresh_seat and not body.get("tools"))}
             self.revise_budget()
             return call_id, prompt_tokens, output_tokens, request_total
@@ -2861,7 +2929,7 @@ class Broker:
         else:
             self.usage_finish(ctx, status=500, error_code=type(exc).__name__)
 
-    async def proxy(self, lease_id, body, request, api="chat/completions", seat_key=None):
+    async def proxy(self, lease_id, body, request, api="chat/completions", seat_key=None, seat_window=None):
         deadline = time.monotonic() + float(self.config.get("inference_capacity_wait_seconds", 900))
         queue_deadline = time.monotonic() + float(self.config.get("agent_max_queue_wait_seconds", 21600))
         attempt = 0
@@ -2869,7 +2937,7 @@ class Broker:
         try:
             while True:
                 try:
-                    response = await self.proxy_once(lease_id, copy.deepcopy(body) if attempt else body, request, api, seat_key, deadline, ctx)
+                    response = await self.proxy_once(lease_id, copy.deepcopy(body) if attempt else body, request, api, seat_key, deadline, ctx, seat_window)
                     if not isinstance(response, StreamingResponse):
                         self.usage_finish(ctx, status=response.status_code)
                     return response
@@ -2888,7 +2956,7 @@ class Broker:
             self.usage_failure(ctx, exc)
             raise
 
-    async def proxy_once(self, lease_id, body, request, api, seat_key, deadline, ctx=None):
+    async def proxy_once(self, lease_id, body, request, api, seat_key, deadline, ctx=None, seat_window=None):
         row = self.lease(lease_id)
         if row["kind"] != "agent" or row["state"] != "active":
             raise HTTPException(409, "Agent lease is not active for inference")
@@ -2928,7 +2996,7 @@ class Broker:
             if agent_temperature is not None:
                 body["temperature"] = agent_temperature
             wait_deadline = deadline
-            counted = {}
+            counted = {} if seat_window is None else {"seat_window": int(seat_window)}
             owner_waiting = False
             requested_output = body.get("max_output_tokens", body.get("max_completion_tokens", body.get("max_tokens")))
             wait_started = time.monotonic()
@@ -3153,6 +3221,9 @@ class Broker:
         context_length = int(model_context_limit if context_length is None else context_length)
         if context_length < 2048 or context_length > model_context_limit:
             raise self.capacity_error("context_limit_exceeded", {"context_tokens": context_length}, {"max_context_tokens": model_context_limit}, "max_model_len", False, [{"max_context_tokens": model_context_limit}])
+        pool = getattr(self, "kv_capacity_by_model", {}).get(model_name)
+        if self.ledger_on() and pool and context_length > int(pool):
+            raise self.capacity_error("context_limit_exceeded", {"context_tokens": context_length}, {"max_context_tokens": int(pool), "kv_pool_tokens": int(pool)}, "context_pool_size", False, [{"max_context_tokens": int(pool)}])
         reasoning_level = normalize_reasoning_level(reasoning_level, self.config.get("default_reasoning_level", "medium"))
         temperature = normalize_temperature(temperature)
         if test_command is not None and (not test_command.strip() or len(test_command) > 500 or "\n" in test_command or "\r" in test_command):
@@ -3298,11 +3369,15 @@ class Broker:
         if not model_name:
             raise HTTPException(503, {"code": "model_unavailable"})
         model = await self.model(model_name)
-        max_sequences = int(self.backend_limits(model).get("max-num-seqs", 1))
-        if not isinstance(tasks, list) or not 2 <= len(tasks) <= min(8, max_sequences):
-            raise HTTPException(422, {"code": "invalid_agent_group_size", "requested": len(tasks) if isinstance(tasks, list) else None, "available": {"max_agents": min(8, max_sequences)}})
+        limits = self.backend_limits(model)
+        max_sequences = int(limits.get("max-num-seqs", 1))
+        group_limit = self.seat_cap(limits) if self.ledger_on() else min(8, max_sequences)
+        if not isinstance(tasks, list) or not 2 <= len(tasks) <= group_limit:
+            raise HTTPException(422, {"code": "invalid_agent_group_size", "requested": len(tasks) if isinstance(tasks, list) else None, "available": {"max_agents": group_limit}})
         if context_lengths is not None and (not isinstance(context_lengths, list) or len(context_lengths) != len(tasks)):
             raise HTTPException(422, "context_lengths must contain one context length for each group agent")
+        if context_lengths is None and self.ledger_on():
+            context_lengths = [min(int(limits["max-model-len"]), self.default_agent_context(model_name))] * len(tasks)
         if context_lengths is None:
             lease = await self.acquire(LeaseRequest(owner=owner, kind="agent", model_name=model_name, requested_agents=len(tasks), context_mode="share_remaining", ttl_seconds=int(self.config.get("agent_lease_ttl_seconds", 900))))
             group_id = lease["lease_id"]
@@ -3393,7 +3468,7 @@ class Broker:
     def agent_executable(self, runner):
         return runners.executable(self.config, self.broker_root(), runner)
 
-    async def wait_agent_seat(self, agent_id, lease_id, model_name, lease_ttl):
+    async def wait_agent_seat(self, agent_id, lease_id, model_name, lease_ttl, context_length=None):
         ticket = f"seat:{lease_id}"
         renew_interval = float(self.config.get("agent_renew_interval_seconds", 120))
         poll = float(self.config.get("agent_seat_poll_seconds", 1))
@@ -3401,18 +3476,28 @@ class Broker:
         cap = None
         cap_checked = 0.0
         shown = None
+        ledger = self.ledger_on()
+        window = None
+        pool = None
         while True:
             if cap is None or time.monotonic() - cap_checked >= 30:
-                cap = self.seat_cap(self.backend_limits(await self.model(model_name)))
+                model = await self.model(model_name)
+                limits = self.backend_limits(model)
+                cap = self.seat_cap(limits)
+                if ledger:
+                    pool = await self.kv_capacity_tokens(model)
+                    window = self.seat_window(self.lease(lease_id), limits, pool, context_length)
                 cap_checked = time.monotonic()
             async with self.lock:
                 now = time.monotonic()
-                if not self.seat_blocked(lease_id, ticket, cap, now):
-                    self.seat_take(lease_id, ticket, model_name, lease_id, now)
+                tokens = self.ledger_round(window) if ledger else 0
+                if not self.seat_blocked(lease_id, ticket, cap, now, tokens=tokens, pool=pool):
+                    self.seat_take(lease_id, ticket, model_name, lease_id, now, window=window, pinned=ledger)
                     self.seat_finished(lease_id)
                     break
                 ahead = list(self.seat_queue).index(ticket) if ticket in self.seat_queue else 0
-            progress = f"waiting for an LLM seat ({ahead} ahead, {len(self.seats)} of {cap} in use)"
+                committed = self.ledger_committed()
+            progress = f"waiting for an LLM seat ({ahead} ahead, {len(self.seats)} of {cap} in use" + (f", {committed} of {pool} context tokens committed, this agent needs {tokens})" if ledger else ")")
             if progress != shown:
                 self.update_agent_job(agent_id, state="queued", progress=progress)
                 shown = progress
@@ -3573,6 +3658,8 @@ class Broker:
                     raise RuntimeError(f"{RUNNER_NAMES[runner]} executable is unavailable")
                 output_path = []
                 output_limit = default_output_tokens(self.config.get("default_inference_output_tokens", 16384), context_length)
+                if runner == "pi":
+                    output_limit = pi_agent.compaction_plan(context_length, output_limit, self.config.get("agent_compaction_threshold", pi_agent.COMPACTION_THRESHOLD))["output_tokens"]
                 if not hasattr(self, "agent_output_limits"):
                     self.agent_output_limits = {}
                 self.agent_output_limits[lease_id] = output_limit
@@ -3587,7 +3674,7 @@ class Broker:
                 agent_env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
                 if runner == "pi":
                     vision = self.model_has_vision(model_name)
-                    agent_dir = pi_agent.write_agent_dir(self.pi_agent_dir(agent_id), granted_servers, base_url, model_name, context_length, output_limit, display_name=self.model_label(model_name, True), vision=vision, timeout_seconds=int(self.config.get("agent_mcp_timeout_seconds", 1800)), reasoning_level=reasoning_level)
+                    agent_dir = pi_agent.write_agent_dir(self.pi_agent_dir(agent_id), granted_servers, base_url, model_name, context_length, output_limit, display_name=self.model_label(model_name, True), vision=vision, timeout_seconds=int(self.config.get("agent_mcp_timeout_seconds", 1800)), reasoning_level=reasoning_level, compaction_threshold=self.config.get("agent_compaction_threshold", pi_agent.COMPACTION_THRESHOLD))
                     worker_prompt = opencode_worker_prompt(vision)
                     args = pi_agent.agent_args(executable, agent_dir, model_name, worker_prompt, instructions, ask_mode, pi_agent.context_files(worktree_path), [worktree_path / value for value in selected_files], pi_agent.excluded_tools(granted_servers))
                     agent_env["PI_OFFLINE"] = "1"
@@ -3601,8 +3688,8 @@ class Broker:
                     agent_env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
                     agent_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(agent_config(base_url, model_name, context_length, output_limit, ask_mode, (), servers=granted_servers, display_name=self.model_label(model_name, True), vision=self.model_has_vision(model_name), read_dirs=self.config.get("agent_external_read_dirs", ())))
                 spec = {"lease_id": lease_id, "label": label, "worktree_path": str(worktree_path), "branch": branch, "model_name": model_name, "context_length": context_length, "reasoning_level": reasoning_level, "temperature": temperature, "output_limit": output_limit, "shared_lease_id": shared_lease_id, "test_command": test_command, "repo_root": repo_root, "runner": runner, "started_at": time.time()}
-                if not shared_lease_id:
-                    await self.wait_agent_seat(agent_id, lease_id, model_name, lease_ttl)
+                if not shared_lease_id or self.ledger_on():
+                    await self.wait_agent_seat(agent_id, lease_id, model_name, lease_ttl, context_length)
                     spec["started_at"] = time.time()
             else:
                 spec = adopt
@@ -4079,21 +4166,30 @@ def hardware_facts():
     gpus = broker.model_gpus(name) if spec else list(broker.gpu_indices)
     where = "all cards" if set(gpus) >= set(broker.gpu_indices) else "GPU " + ", ".join(map(str, gpus))
     return {"machine": inventory.summary_text(machine), "model": name, "label": spec.get("display_name") or name, "backend": spec.get("backend") or "its engine",
-            "where": where, "seats": spec.get("max_concurrency") or "several", "context": spec.get("max_context_tokens") or "the model limit", "agent_window": broker.default_agent_context(name) if spec.get("max_context_tokens") else "a share of the pool"}
+            "where": where, "seats": spec.get("max_concurrency") or "several", "context": spec.get("max_context_tokens") or "the model limit", "agent_window": broker.default_agent_context(name) if spec.get("max_context_tokens") else "a share of the pool", "ledger": broker.ledger_on()}
 
 
 def _mcp_instructions(hardware, extra=""):
     instructions = (
-        f"Local GPU broker of the owner's machine ({hardware['machine']}). Clients should address the model by the stable alias `local` (GET /v1/models lists it with resolves_to, display_name, backend and context_length, the largest window one session can get); the broker maps it to whatever model runs on the cards, so a new engine or model needs no client changes. It serves {hardware['model']} by default: {hardware['label']} "
+        f"Local GPU broker of the owner's machine ({hardware['machine']}). Clients should address the model by the stable alias `local` (GET /v1/models lists it with resolves_to, display_name, backend and {'context_length, the window a session gets by default, and max_context_length, the largest one it can ask for' if hardware.get('ledger') else 'context_length, the largest window one session can get'}); the broker maps it to whatever model runs on the cards, so a new engine or model needs no client changes. It serves {hardware['model']} by default: {hardware['label']} "
         f"on {hardware['backend']}, {hardware['where']}, up to {hardware['seats']} requests decoded at once. "
         "Call gpu_status or read broker://live for speed and the usable context pool. All seats are shared; when all are busy, new requests wait in order. Repeated prefixes "
         "come from the prompt cache, so reuse the same system prompt and history across turns. Call gpu_status first; it shows "
         "whether the model is loaded, starting or idle and, per card, which model occupies it and who reserved it. Use gpu_agent_start or gpu_agents_start for coding agents (configured runner in a Git "
         "worktree), gpu_batch_submit for independent prompts, cloud_agent_start only when the user asks for cloud agents. "
         "Reasoning: reasoning_level off, low, medium or xhigh (high and max are aliases of xhigh; the default is medium). Sampling: leave temperature unset unless an override is intended; the engine and model file own the recommended sampling. "
-        "Context is one shared pool per loaded model (measured at start; the broker hands out its configured share). "
-        f"Agents get a window of {hardware['agent_window']} tokens by default (pass context_length up to {hardware['context']} for more). A request whose prompt plus reply exceeds its window or the pool "
-        "gets HTTP 400 context_length_exceeded (OpenAI format); when only the reply does not fit its window, max_tokens is lowered to the room left. When the pool or seats are busy, the request waits, then answers 409. Tools that manage their own reservation reserve GPU cards with gpu_reserve (some cards or all; disjoint "
+        + (
+            "Context is a ledger over one pool per loaded model: every session and agent holds a fixed window of its own, set when it takes a seat and kept until it ends, and the windows together never exceed the pool. "
+            f"Agents get {hardware['agent_window']} tokens by default; pass context_length (2048 up to {hardware['context']}) for another size, and the agent's harness compacts its history at that window. "
+            "A direct client picks its window with the header X-Context-Window: N or the base URL /ctx/N/v1 (whose /models reports N as the window); without one it gets one seat's share of the pool. "
+            "gpu_status shows the pool, what is committed and who holds it. A request whose prompt plus reply exceeds its own window gets HTTP 400 context_length_exceeded (OpenAI format); when only the reply does not fit, max_tokens is lowered to the room left. "
+            "When the free pool or the seats are short, a new session waits in order, then answers 409 (limiting_factor context_pool or conversation_seats); a window larger than the whole pool is refused at once. "
+            if hardware.get("ledger") else
+            "Context is one shared pool per loaded model (measured at start; the broker hands out its configured share). "
+            f"Agents get a window of {hardware['agent_window']} tokens by default (pass context_length up to {hardware['context']} for more). A request whose prompt plus reply exceeds its window or the pool "
+            "gets HTTP 400 context_length_exceeded (OpenAI format); when only the reply does not fit its window, max_tokens is lowered to the room left. When the pool or seats are busy, the request waits, then answers 409. "
+        )
+        + "Tools that manage their own reservation reserve GPU cards with gpu_reserve (some cards or all; disjoint "
         "reservations may run at once): it unloads the models on those cards and is refused while work runs on them; while a card is reserved, requests for a model on it wait or get a retryable 409. Renew with gpu_reservation_renew and give cards "
         "back with gpu_release. Do not unload models, reserve cards for others or cancel jobs you did not start. "
         "Settings per task type, task templates (prompt agent_task, forms F1-F5) and acceptance rules for local agents are in the resources broker://guidance/levels and broker://guidance/acceptance; measured speed, seats and pool in broker://live."
@@ -4228,7 +4324,7 @@ async def gpu_status():
 
 @mcp.tool()
 async def gpu_agent_start(task: str, workspace: str, context_length: int | None = None, files: list[str] | None = None, test_command: str | None = None, idempotency_key: str | None = None, reasoning_level: str | None = None, context_mode: str | None = None, temperature: float | None = None, model: str | None = None):
-    """Start a local coding agent with the configured agent runner in an isolated Git worktree. model defaults to the alias local (see gpu_status for its context limit). context_mode is fixed or remaining; omitted context_length gives the default window, one seat's share of the pool (gpu_status shows the pool). Set reasoning_level to off, low, medium, or xhigh; default is medium, high and max are aliases for xhigh. off disables thinking; low, medium and xhigh select the model's low, high and xhigh reasoning effort (the broker does not cap thinking length). temperature (0 to 2) overrides sampling for every model call of the agent when set. All seats are shared: up to max_concurrency requests (gpu_status) decode at once, the rest wait, so independent agents can run in parallel. Prefix task with [ask] for a read-only answer. Use idempotency_key for safe retries; poll or cancel by job_id."""
+    """Start a local coding agent with the configured agent runner in an isolated Git worktree. model defaults to the alias local (see gpu_status for its context limit). context_mode is fixed or remaining; omitted context_length gives the default window, one seat's share of the pool (gpu_status shows the pool). When the broker runs the context ledger, context_length is the agent's own fixed window: it is held from the agent's first call until it ends, other sessions cannot use it, the agent's harness compacts its history at about 85% of it, and a window larger than the pool is refused. Set reasoning_level to off, low, medium, or xhigh; default is medium, high and max are aliases for xhigh. off disables thinking; low, medium and xhigh select the model's low, high and xhigh reasoning effort (the broker does not cap thinking length). temperature (0 to 2) overrides sampling for every model call of the agent when set. All seats are shared: up to max_concurrency requests (gpu_status) decode at once, the rest wait, so independent agents can run in parallel. Prefix task with [ask] for a read-only answer. Use idempotency_key for safe retries; poll or cancel by job_id."""
     if not task.strip() or len(task) > 30000:
         raise HTTPException(422, "task must contain 1 to 30000 characters")
     return await broker.start_agent("Codex", task, workspace, context_length, files, test_command, idempotency_key, reasoning_level, context_mode, temperature=temperature, model=model)
@@ -4244,7 +4340,7 @@ async def cloud_agent_start(task: str, workspace: str, files: list[str] | None =
 
 @mcp.tool()
 async def gpu_agents_start(tasks: list[dict], workspace: str | None = None, reasoning_level: str | None = None, context_lengths: list[int] | None = None, temperature: float | None = None, model: str | None = None):
-    """Start coding agents with atomic group context grants on one model (default: the alias local). Omit context_lengths for the default window (one seat's share of the pool) each, or provide one length per agent (2048 up to the model's context_length in gpu_status). Each task may set task, workspace, files, and test_command. reasoning_level (off, low, medium, xhigh; default medium) and optional temperature (0 to 2) apply to all of them. All seats are shared: up to max_concurrency decode at once, the rest wait their turn."""
+    """Start coding agents with atomic group context grants on one model (default: the alias local). Omit context_lengths for the default window (one seat's share of the pool) each, or provide one length per agent (2048 up to the model's context_length in gpu_status). With the context ledger every agent holds its own window until it ends, and the group may mix sizes, for example one of 300000 or thirty of 32768, as long as the pool has room. Each task may set task, workspace, files, and test_command. reasoning_level (off, low, medium, xhigh; default medium) and optional temperature (0 to 2) apply to all of them. All seats are shared: up to max_concurrency decode at once, the rest wait their turn."""
     return await broker.start_agents("Codex", tasks, workspace, reasoning_level, context_lengths, temperature, model)
 
 
@@ -4591,12 +4687,50 @@ async def chat_completions(lease_id: str, body: dict, request: Request):
     return await broker.proxy(lease_id, body, request)
 
 
+def public_model_entry(name, window=None):
+    info = broker.model_public_info(name)
+    windows = broker.public_context_windows(name) if broker.ledger_on() else None
+    if windows:
+        info["context_length"] = int(window or windows["default"])
+        info["max_model_len"] = info["context_length"]
+        info["max_context_length"] = windows["largest"]
+    return info
+
+
+def requested_window(request, value=None):
+    if value is None:
+        value = (getattr(request, "headers", None) or {}).get("x-context-window")
+    if value in (None, ""):
+        return None
+    try:
+        window = int(str(value).strip())
+    except ValueError:
+        raise HTTPException(422, {"code": "invalid_context_window", "message": "the context window is a whole number of tokens, for example /ctx/100000/v1 or X-Context-Window: 100000"}) from None
+    if window < 2048:
+        raise HTTPException(422, {"code": "invalid_context_window", "message": "the context window is at least 2048 tokens"})
+    return window
+
+
 @app.get("/v1/models")
 async def local_models():
+    return models_listing(None)
+
+
+def models_listing(window):
     names = broker.config.get("codex_model_names", [])
-    entries = [{"id": alias, "object": "model", "created": 0, "owned_by": "local-broker", "resolves_to": target, **broker.model_public_info(target)} for alias, target in (broker.config.get("model_aliases") or {}).items() if target in names]
-    entries += [{"id": name, "object": "model", "created": 0, "owned_by": "local-broker", **broker.model_public_info(name)} for name in names]
+    entries = [{"id": alias, "object": "model", "created": 0, "owned_by": "local-broker", "resolves_to": target, **public_model_entry(target, window)} for alias, target in (broker.config.get("model_aliases") or {}).items() if target in names]
+    entries += [{"id": name, "object": "model", "created": 0, "owned_by": "local-broker", **public_model_entry(name, window)} for name in names]
     return {"object": "list", "data": entries}
+
+
+@app.get("/ctx/{tokens}/v1/models")
+async def window_models(tokens: str):
+    return models_listing(requested_window(None, tokens))
+
+
+@app.post("/ctx/{tokens}/v1/chat/completions")
+async def window_chat_completions(tokens: str, body: dict, request: Request):
+    return await chat_completions_with_window(body, request, requested_window(request, tokens))
 
 
 SESSION_HEADERS = ("x-session-affinity", "x-session-id", "x-conversation-id", "x-opencode-session")
@@ -4625,6 +4759,10 @@ def session_key(request, body):
 
 @app.post("/v1/chat/completions")
 async def local_chat_completions(body: dict, request: Request):
+    return await chat_completions_with_window(body, request, requested_window(request))
+
+
+async def chat_completions_with_window(body, request, window):
     model_name = broker.canonical_model(body.get("model"))
     if isinstance(model_name, str):
         body["model"] = model_name
@@ -4637,12 +4775,12 @@ async def local_chat_completions(body: dict, request: Request):
     seat = session_key(request, body)
     if not body.get("stream"):
         lease = await broker.acquire_waiting(lease_request)
-        return await run_with_lease(lease["lease_id"], body, request, seat)
+        return await run_with_lease(lease["lease_id"], body, request, seat, window)
     task = asyncio.ensure_future(broker.acquire_waiting(lease_request))
     await asyncio.wait({task}, timeout=2.0)
     if task.done():
         lease = task.result()
-        return await run_with_lease(lease["lease_id"], body, request, seat)
+        return await run_with_lease(lease["lease_id"], body, request, seat, window)
 
     def sse(payload):
         return ("data: " + json.dumps(payload, ensure_ascii=False) + "\n\n").encode("utf-8")
@@ -4672,7 +4810,7 @@ async def local_chat_completions(body: dict, request: Request):
                 lease_id = task.result()["lease_id"]
                 elapsed = int(time.monotonic() - started)
                 yield progress(f"[broker] model ready after {elapsed // 60}:{elapsed % 60:02d}, generating the answer.")
-                response = await broker.proxy(lease_id, body, request, seat_key=seat)
+                response = await broker.proxy(lease_id, body, request, seat_key=seat, seat_window=window)
             except HTTPException as exc:
                 yield error_frame(exc)
                 yield b"data: [DONE]\n\n"
@@ -4703,9 +4841,9 @@ async def local_chat_completions(body: dict, request: Request):
     return StreamingResponse(loading_stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-async def run_with_lease(lease_id, body, request, seat_key=None):
+async def run_with_lease(lease_id, body, request, seat_key=None, seat_window=None):
     try:
-        response = await broker.proxy(lease_id, body, request, seat_key=seat_key)
+        response = await broker.proxy(lease_id, body, request, seat_key=seat_key, seat_window=seat_window)
         if isinstance(response, StreamingResponse):
             upstream_iterator = response.body_iterator
 
