@@ -119,6 +119,15 @@ def write_agent_dir(root, entries, base_url, model_name, context_length, output_
     return root
 
 
+START_MESSAGE = "Begin the assigned task described in your system prompt."
+
+
+def write_brief(root, instructions):
+    path = Path(root) / "brief.md"
+    path.write_text("# Assigned task\n\n" + instructions, encoding="utf-8")
+    return path
+
+
 def tool_prefix(name):
     return "mcp__" + re.sub(r"[^A-Za-z0-9_]", "_", name) + "__"
 

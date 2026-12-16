@@ -219,3 +219,15 @@ class CompactionPlanTests(TestCase):
         self.assertEqual(pi_agent.compaction_plan(100000, 16384, 0.99)["threshold_tokens"], 100000 - 8192)
         settings = pi_agent.agent_settings(100000, 16384, None, 0.9)
         self.assertEqual(settings["compaction"]["reserveTokens"], 10000)
+
+
+class BriefTests(TestCase):
+    def test_the_task_lives_in_the_system_prompt_which_compaction_never_summarizes(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            path = pi_agent.write_brief(root, "Edit only src/a.py. Do not touch tests.")
+            self.assertTrue(path.read_text(encoding="utf-8").endswith("Edit only src/a.py. Do not touch tests."))
+            args = pi_agent.agent_args("pi", root, "m", "worker", pi_agent.START_MESSAGE, False, [path])
+            self.assertEqual(args[args.index(str(path)) - 1], "--append-system-prompt")
+            self.assertEqual(args[-1], pi_agent.START_MESSAGE)
+            self.assertNotIn("Do not touch tests", " ".join(args))
