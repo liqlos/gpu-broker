@@ -82,6 +82,7 @@ class DirectRuntimeTests(unittest.IsolatedAsyncioTestCase):
             CREATE UNIQUE INDEX active_photo_gpu_reservation ON photo_gpu_reservations(state) WHERE state IN ('starting','active');
             CREATE TABLE runtime_maintenance_reservations(id TEXT PRIMARY KEY,owner TEXT NOT NULL,expires REAL NOT NULL,state TEXT NOT NULL,created REAL NOT NULL,updated REAL NOT NULL);
             CREATE UNIQUE INDEX active_runtime_maintenance_reservation ON runtime_maintenance_reservations(state) WHERE state='active';
+            CREATE TABLE seat_windows(seat TEXT PRIMARY KEY,model_name TEXT,lease_id TEXT,state TEXT NOT NULL,updated REAL NOT NULL);
         """)
         broker.lock = asyncio.Lock()
         broker.model_start_lock = asyncio.Lock()

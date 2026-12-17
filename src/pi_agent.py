@@ -78,6 +78,9 @@ HTTP_IDLE_TIMEOUT_MS = 21660000
 KEEP_RECENT_TOKENS = 20000
 COMPACTION_THRESHOLD = 0.85
 MIN_COMPACTION_ROOM = 8192
+EXTENSION_NAME = "context-window.js"
+EXTENSION_SOURCE = Path(__file__).with_name("pi_context_window.js")
+BASE_PROMPT_TOKENS = 6000
 
 
 def compaction_plan(context_length, output_limit, threshold=COMPACTION_THRESHOLD):
@@ -98,16 +101,28 @@ def agent_models(base_url, model_name, context_length, output_limit, display_nam
     return {"providers": {PROVIDER: {"name": "Local GPU broker", "baseUrl": base_url, "api": "openai-completions", "apiKey": "local-pi-broker-lease", "models": [model]}}}
 
 
-def agent_settings(context_length, output_limit, reasoning_level=None, compaction_threshold=COMPACTION_THRESHOLD):
+def prompt_estimate(*texts_and_files):
+    chars = 0
+    for item in texts_and_files:
+        for part in item if isinstance(item, (list, tuple)) else [item]:
+            if isinstance(part, Path):
+                chars += part.stat().st_size if part.is_file() else 0
+            else:
+                chars += len(part or "")
+    return BASE_PROMPT_TOKENS + chars // 3
+
+
+def agent_settings(context_length, output_limit, reasoning_level=None, compaction_threshold=COMPACTION_THRESHOLD, reserve_tokens=None):
     plan = compaction_plan(context_length, output_limit, compaction_threshold)
-    return {"compaction": {"enabled": True, "reserveTokens": plan["reserve_tokens"], "keepRecentTokens": plan["keep_recent_tokens"]}, "defaultThinkingLevel": thinking_level(reasoning_level), "httpIdleTimeoutMs": HTTP_IDLE_TIMEOUT_MS, "cacheWarming": "off", "quietStartup": True}
+    reserve = int(reserve_tokens) if reserve_tokens else plan["reserve_tokens"]
+    return {"compaction": {"enabled": True, "reserveTokens": reserve, "keepRecentTokens": plan["keep_recent_tokens"] if not reserve_tokens else KEEP_RECENT_TOKENS}, "defaultThinkingLevel": thinking_level(reasoning_level), "httpIdleTimeoutMs": HTTP_IDLE_TIMEOUT_MS, "cacheWarming": "off", "quietStartup": True}
 
 
 def context_files(worktree_path):
     return [Path(worktree_path) / name for name in CONTEXT_NAMES if (Path(worktree_path) / name).is_file()]
 
 
-def write_agent_dir(root, entries, base_url, model_name, context_length, output_limit, display_name=None, vision=False, timeout_seconds=1800, reasoning_level=None, compaction_threshold=COMPACTION_THRESHOLD):
+def write_agent_dir(root, entries, base_url, model_name, context_length, output_limit, display_name=None, vision=False, timeout_seconds=1800, reasoning_level=None, compaction_threshold=COMPACTION_THRESHOLD, reserve_tokens=None):
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     for stale in root.iterdir():
@@ -115,7 +130,9 @@ def write_agent_dir(root, entries, base_url, model_name, context_length, output_
             stale.unlink()
     (root / "mcp.json").write_text(json.dumps(agent_mcp(entries, timeout_seconds), indent=1))
     (root / "models.json").write_text(json.dumps(agent_models(base_url, model_name, context_length, output_limit, display_name, vision), indent=1))
-    (root / "settings.json").write_text(json.dumps(agent_settings(context_length, output_limit, reasoning_level, compaction_threshold), indent=1))
+    (root / "settings.json").write_text(json.dumps(agent_settings(context_length, output_limit, reasoning_level, compaction_threshold, reserve_tokens), indent=1))
+    if reserve_tokens:
+        (root / EXTENSION_NAME).write_text(EXTENSION_SOURCE.read_text(encoding="utf-8"), encoding="utf-8")
     return root
 
 
@@ -142,8 +159,10 @@ def excluded_tools(entries=()):
     return found
 
 
-def agent_args(executable, agent_dir, model_name, prompt, instructions, ask_mode, contexts=(), files=(), exclude=()):
+def agent_args(executable, agent_dir, model_name, prompt, instructions, ask_mode, contexts=(), files=(), exclude=(), extension=None):
     args = [executable, "--agent-dir", str(agent_dir), "--mode", "json", "--no-session", "--no-approve", "--offline", "--no-context-files", "--no-skills", "--no-prompt-templates", "--model", f"{PROVIDER}/{model_name}", "--append-system-prompt", prompt]
+    if extension:
+        args.extend(["--extension", str(extension)])
     for path in contexts:
         args.extend(["--append-system-prompt", str(path)])
     if ask_mode:

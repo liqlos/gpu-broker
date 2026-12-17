@@ -62,8 +62,9 @@ class EngineBusy(Exception):
         self.retry_after = retry_after
 
 
-QUEUE_LIMITS = ("conversation_seats", "context_pool", "seat_window_busy", "engine_busy_protected", "max_num_seqs", "measured_kv_capacity", "owner_priority", "lease_sequence_limit")
-WAITABLE_LIMITS = ("seat_window_busy", "measured_kv_capacity", "max_num_seqs", "owner_priority", "lease_sequence_limit", "conversation_seats", "context_pool", "engine_busy_protected")
+QUEUE_LIMITS = ("conversation_seats", "context_pool", "context_guarantee", "seat_window_busy", "engine_busy_protected", "max_num_seqs", "measured_kv_capacity", "owner_priority", "lease_sequence_limit")
+WAITABLE_LIMITS = ("seat_window_busy", "measured_kv_capacity", "max_num_seqs", "owner_priority", "lease_sequence_limit", "conversation_seats", "context_pool", "context_guarantee", "guarantee_growth", "engine_busy_protected")
+GROWTH_DEFAULTS = {"agent_guarantee_tokens": 131072, "agent_ceiling_tokens": 409600, "batch_reserve_tokens": 65536, "context_headroom_tokens": 32768, "context_start_extra_tokens": 65536, "context_grow_step_tokens": 65536, "growth_free_buffer_tokens": 81920, "compacted_context_tokens": 32768, "reclaim_cooldown_seconds": 600, "reclaim_max_per_run": 3, "guarantee_wait_seconds": 30}
 import pi_agent
 from opencode_agent import agent_config, clean_config_home, cloud_agent_config, parse_events, run_facts, worker_prompt as opencode_worker_prompt
 
@@ -234,6 +235,13 @@ class Broker:
                 expires REAL NOT NULL,
                 state TEXT NOT NULL,
                 created REAL NOT NULL,
+                updated REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS seat_windows (
+                seat TEXT PRIMARY KEY,
+                model_name TEXT,
+                lease_id TEXT,
+                state TEXT NOT NULL,
                 updated REAL NOT NULL
             );
             CREATE UNIQUE INDEX IF NOT EXISTS active_runtime_maintenance_reservation ON runtime_maintenance_reservations(state) WHERE state='active';
@@ -545,6 +553,7 @@ class Broker:
         for row in rows:
             if row["id"] not in adopted:
                 self.job_event(row["id"], "interrupted", "broker restarted")
+        self.restore_seats(set(keep_leases))
         for agent_id, row in adopted.items():
             spec = json.loads(row["spec"])
             self.job_event(agent_id, "adopted", "broker restarted; agent unit still running")
@@ -2057,6 +2066,177 @@ class Broker:
     def ledger_committed(self, model_name=None):
         return sum(int(seat.get("committed") or 0) for seat in self.seats.values() if model_name is None or seat.get("model") == model_name)
 
+    def growth_on(self):
+        return self.ledger_on() and bool(self.config.get("context_growth", False))
+
+    def growth_knob(self, name):
+        return int(self.config.get(name, GROWTH_DEFAULTS[name]))
+
+    @property
+    def agent_growth(self):
+        return self.__dict__.setdefault("_agent_growth", {})
+
+    def growth_profile(self, ceiling, largest, prompt_estimate=0):
+        guarantee = self.ledger_round(self.growth_knob("agent_guarantee_tokens"))
+        ceiling = self.ledger_floor(min(int(largest), max(int(ceiling or self.growth_knob("agent_ceiling_tokens")), guarantee)))
+        guarantee = min(guarantee, ceiling)
+        start = min(ceiling, max(2048, self.ledger_round(int(prompt_estimate or 0) + self.growth_knob("context_start_extra_tokens"))))
+        return {"guarantee": guarantee, "ceiling": ceiling, "start": start}
+
+    def seat_budget(self, seat):
+        return int(seat["guarantee"]) if seat.get("guarantee") else int(seat.get("committed") or 0)
+
+    def ledger_guaranteed(self, model_name=None):
+        return sum(self.seat_budget(seat) for seat in self.seats.values() if model_name is None or seat.get("model") == model_name)
+
+    def guarantee_short(self, budget, pool, model_name=None, growing=False):
+        if pool is None or not budget or not self.growth_on():
+            return False
+        limit = int(pool) - (self.growth_knob("batch_reserve_tokens") if growing else 0)
+        return self.ledger_guaranteed(model_name) + int(budget) > limit
+
+    def growth_frozen(self, model_name, pool, cap):
+        head = next(iter(self.seat_queue.values()), None)
+        if head is None or head.get("model") not in (None, model_name) or not head.get("window") or len(self.seats) >= cap:
+            return False
+        if self.guarantee_short(head.get("budget") or head["window"], pool, model_name, head.get("growing", False)):
+            return False
+        return self.seat_short(head["window"], pool, model_name)
+
+    def seat_set_window(self, key, seat, window, reason):
+        window = self.ledger_round(window)
+        previous = int(seat.get("window") or 0)
+        if window == previous:
+            return window
+        seat["window"] = window
+        seat["committed"] = window
+        self.event(seat.get("lease_id"), "SEAT_WINDOW", seat=key, reason=reason, previous=previous, window=window, guarantee=seat.get("guarantee"), committed=self.ledger_committed(seat.get("model")))
+        if self.usage_log is not None:
+            self.usage_emit("seats", usage_module.seat_record("window", key, seat["model"], queue_len=len(self.seat_queue), seats=len(self.seats)) | {"reason": reason, "previous": previous, "window": window})
+        self.seat_save(key, seat)
+        return window
+
+    def reclaim_room(self, model_name, need, now, exclude=None):
+        if need <= 0 or not self.growth_on():
+            return
+        headroom = self.growth_knob("context_headroom_tokens")
+        page = self.ledger_page()
+        growing = [(key, seat) for key, seat in self.seats.items() if key != exclude and seat.get("guarantee") and seat.get("model") == model_name]
+        idle = []
+        for key, seat in growing:
+            if seat["inflight"] == 0 and seat.get("target") is None and seat.get("used"):
+                floor = max(int(seat["guarantee"]), self.ledger_round(int(seat["used"]) + 2 * headroom))
+                idle.append((int(seat["window"]) - floor, key, seat))
+        freed = 0
+        for excess, key, seat in sorted(idle, key=lambda item: item[0], reverse=True):
+            if freed >= need or excess < page:
+                break
+            self.seat_set_window(key, seat, int(seat["window"]) - excess, "trim")
+            freed += excess
+        pending = sum(int(seat["window"]) - int(seat["target"]) for key, seat in growing if seat.get("target") is not None)
+        rest = need - freed - pending
+        if rest <= 0:
+            return
+        floor = self.ledger_round(self.growth_knob("compacted_context_tokens") + 2 * headroom)
+        cooldown = self.growth_knob("reclaim_cooldown_seconds")
+        limit = self.growth_knob("reclaim_max_per_run")
+        candidates = []
+        for key, seat in growing:
+            if seat.get("target") is None and seat.get("reclaims", 0) < limit and now - seat.get("reclaimed_at", float("-inf")) >= cooldown:
+                excess = int(seat["window"]) - max(int(seat["guarantee"]), floor)
+                if excess >= page:
+                    candidates.append((excess, key, seat))
+        if sum(item[0] for item in candidates) < rest:
+            return
+        step = self.growth_knob("context_grow_step_tokens")
+        for excess, key, seat in sorted(candidates, key=lambda item: item[0], reverse=True):
+            if rest <= 0:
+                break
+            take = min(excess, self.ledger_round(max(rest, step)))
+            seat["target"] = int(seat["window"]) - take
+            seat["target_at"] = now
+            rest -= take
+            self.event(seat.get("lease_id"), "SEAT_TARGET", seat=key, window=int(seat["window"]), target=seat["target"], reclaims=seat.get("reclaims", 0))
+            self.seat_save(key, seat)
+
+    def seat_resize(self, key, seat, prompt_tokens, output_tokens, pool, cap, now):
+        window = int(seat["window"])
+        if seat["inflight"] > 0:
+            return window, None
+        headroom = self.growth_knob("context_headroom_tokens")
+        step_min = self.growth_knob("context_grow_step_tokens")
+        target = seat.get("target")
+        if target is not None:
+            if prompt_tokens + headroom > target:
+                return target, "target"
+            seat["target"] = None
+            seat["reclaims"] = seat.get("reclaims", 0) + 1
+            seat["reclaimed_at"] = now
+            window = self.seat_set_window(key, seat, target, "target")
+        used = int(seat.get("used") or 0)
+        if used - prompt_tokens >= step_min and window - self.ledger_round(prompt_tokens + 2 * headroom) >= step_min:
+            window = self.seat_set_window(key, seat, max(int(seat["start"]), prompt_tokens + 2 * headroom), "compacted")
+        seat["used"] = prompt_tokens
+        ceiling = int(seat["ceiling"])
+        fits = prompt_tokens + min(output_tokens, int(self.config.get("min_clipped_output_tokens", 4096))) <= window
+        if prompt_tokens + 2 * headroom <= window or window >= ceiling:
+            seat.pop("waiting_since", None)
+            return window, None if fits else "full"
+        guarantee = int(seat["guarantee"])
+        want = min(ceiling, max(window + max(step_min, window // 4), self.ledger_round(prompt_tokens + 2 * headroom)))
+        model_name = seat["model"]
+        free = int(pool) - self.ledger_committed(model_name)
+        if want > guarantee and free - (want - window) >= self.growth_knob("growth_free_buffer_tokens") and not self.growth_frozen(model_name, pool, cap):
+            seat.pop("waiting_since", None)
+            return self.seat_set_window(key, seat, want, "grow"), None
+        if window >= guarantee:
+            return window, None if fits else "full"
+        want = min(want, guarantee)
+        if free < want - window:
+            self.reclaim_room(model_name, want - window - free, now, exclude=key)
+            free = int(pool) - self.ledger_committed(model_name)
+        if free >= want - window:
+            seat.pop("waiting_since", None)
+            return self.seat_set_window(key, seat, want, "grow"), None
+        if fits:
+            return window, None
+        since = seat.setdefault("waiting_since", now)
+        if now - since < self.growth_knob("guarantee_wait_seconds"):
+            return window, "wait"
+        seat.pop("waiting_since", None)
+        seat["guarantee_misses"] = seat.get("guarantee_misses", 0) + 1
+        self.event(seat.get("lease_id"), "SEAT_GUARANTEE_MISSED", seat=key, window=window, prompt=prompt_tokens)
+        return window, "full"
+
+    def seat_save(self, key, seat):
+        if not seat.get("pinned"):
+            return
+        state = {name: seat.get(name) for name in ("window", "guarantee", "ceiling", "start", "used", "target", "reclaims")}
+        reclaimed = seat.get("reclaimed_at")
+        state["reclaimed_ago"] = None if reclaimed is None else time.monotonic() - reclaimed
+        self.db.execute("INSERT INTO seat_windows(seat,model_name,lease_id,state,updated) VALUES(?,?,?,?,?) ON CONFLICT(seat) DO UPDATE SET model_name=excluded.model_name,lease_id=excluded.lease_id,state=excluded.state,updated=excluded.updated", (key, seat.get("model"), seat.get("lease_id"), json.dumps(state), time.time()))
+
+    def seat_forget(self, key):
+        self.db.execute("DELETE FROM seat_windows WHERE seat=?", (key,))
+
+    def restore_seats(self, lease_ids):
+        now = time.monotonic()
+        for row in self.db.execute("SELECT seat,model_name,lease_id,state FROM seat_windows").fetchall():
+            if row["lease_id"] not in lease_ids:
+                self.seat_forget(row["seat"])
+                continue
+            state = json.loads(row["state"])
+            seat = {"inflight": 0, "last": now, "since": now, "model": row["model_name"], "lease_id": row["lease_id"], "pinned": True, "window": int(state["window"]), "committed": self.ledger_round(state["window"])}
+            if state.get("guarantee"):
+                seat.update(guarantee=int(state["guarantee"]), ceiling=int(state["ceiling"]), start=int(state["start"]), used=int(state.get("used") or 0), target=state.get("target"), reclaims=int(state.get("reclaims") or 0))
+                if state.get("reclaimed_ago") is not None:
+                    seat["reclaimed_at"] = now - float(state["reclaimed_ago"])
+                if state.get("target") is not None:
+                    seat["target_at"] = now
+                self.agent_growth[row["lease_id"]] = {"guarantee": seat["guarantee"], "ceiling": seat["ceiling"], "start": seat["start"]}
+            self.seats[row["seat"]] = seat
+            self.event(row["lease_id"], "SEAT_RESTORED", seat=row["seat"], window=seat["window"], guarantee=seat.get("guarantee"))
+
     def session_default_window(self, limits, kv_capacity):
         configured = self.config.get("session_default_context_tokens")
         if configured:
@@ -2200,22 +2380,28 @@ class Broker:
     def seat_short(self, tokens, pool, model_name=None):
         return pool is not None and self.ledger_committed(model_name) + int(tokens) > int(pool)
 
-    def seat_blocked(self, key, ticket, cap, now, queue=True, front=False, tokens=0, pool=None, model=None):
+    def seat_blocked(self, key, ticket, cap, now, queue=True, front=False, tokens=0, pool=None, model=None, budget=None, growing=False):
         self.seat_purge(now)
         if key in self.seats:
             self.seat_queue.pop(ticket, None)
             return False
+        budget = int(tokens) if budget is None else int(budget)
         if not queue:
-            return len(self.seats) >= cap or bool(self.seat_queue) or self.seat_short(tokens, pool, model)
+            return len(self.seats) >= cap or bool(self.seat_queue) or self.seat_short(tokens, pool, model) or self.guarantee_short(budget, pool, model, growing)
         if ticket not in self.seat_queue:
             returning = self.seat_returning.pop(key, None) is not None
-            self.seat_queue[ticket] = {"key": key, "seen": now, "rank": 0 if front else 1 if returning else 2, "window": int(tokens) if pool is not None else None, "model": model}
+            self.seat_queue[ticket] = {"key": key, "seen": now, "rank": 0 if front else 1 if returning else 2, "window": int(tokens) if pool is not None else None, "model": model, "budget": budget, "growing": growing}
             ordered = sorted(self.seat_queue.items(), key=lambda entry: entry[1]["rank"])
             self.seat_queue.clear()
             self.seat_queue.update(ordered)
         self.seat_queue[ticket]["seen"] = now
         head = next(iter(self.seat_queue))
-        return len(self.seats) >= cap or head != ticket or self.seat_short(tokens, pool, model)
+        if len(self.seats) >= cap or head != ticket or self.guarantee_short(budget, pool, model, growing):
+            return True
+        if self.seat_short(tokens, pool, model):
+            self.reclaim_room(model, self.ledger_committed(model) + int(tokens) - int(pool), now)
+            return self.seat_short(tokens, pool, model)
+        return False
 
     def seat_state(self, lease_id):
         if lease_id in self.seats:
@@ -2230,17 +2416,20 @@ class Broker:
             summary["committed_context_tokens"] = self.ledger_committed()
         return summary
 
-    def seat_take(self, key, ticket, model_name, lease_id, now, window=None, pinned=False):
+    def seat_take(self, key, ticket, model_name, lease_id, now, window=None, pinned=False, growth=None):
         self.seat_queue.pop(ticket, None)
         fresh = key not in self.seats
         seat = self.seats.setdefault(key, {"inflight": 0, "last": now, "since": now, "model": model_name, "lease_id": lease_id})
         if fresh and window is not None:
             seat["window"] = int(window)
             seat["committed"] = self.ledger_round(window)
+        if fresh and growth is not None and window is not None:
+            seat.update(guarantee=int(growth["guarantee"]), ceiling=int(growth["ceiling"]), start=int(growth["start"]), used=0, target=None, reclaims=0)
         if pinned:
             seat["pinned"] = True
         if fresh:
             self.usage_seat_event("acquired", key, seat, now)
+            self.seat_save(key, seat)
         seat["inflight"] += 1
         seat["last"] = now
         return fresh
@@ -2254,6 +2443,7 @@ class Broker:
     def seat_drop(self, key):
         seat = self.seats.pop(key, None)
         if seat is not None:
+            self.seat_forget(key)
             self.event(None, "SEAT_RELEASED", seat=key)
             self.usage_seat_event("released", key, seat, time.monotonic())
             self.notify_session_end(seat["model"], key)
@@ -2308,9 +2498,12 @@ class Broker:
         agent_seat = lease_id in set(getattr(self, "agent_leases", {}).values())
         held = self.seats.get(seat)
         requested_window = (counted or {}).get("seat_window")
+        growth = self.agent_growth.get(lease_id) if ledger and agent_seat and seat == lease_id and self.growth_on() else None
         if ledger:
             if held is not None and held.get("window"):
                 lease_limit = int(held["window"])
+            elif growth is not None:
+                lease_limit = min(int(growth["ceiling"]), max(int(growth["start"]), self.ledger_round(prompt_tokens + self.growth_knob("context_start_extra_tokens"))))
             elif requested_window is None and not body.get("tools") and not agent_seat:
                 lease_limit = max(2048, min(self.ledger_round(prompt_tokens + output_tokens * choices), lease_limit, self.ledger_largest(limits["max-model-len"], kv_capacity)))
             else:
@@ -2325,8 +2518,14 @@ class Broker:
             held = self.seats.get(seat)
             if ledger and held is not None and held.get("window"):
                 lease_limit = int(held["window"])
+            resize = None
+            growing_seat = ledger and held is not None and bool(held.get("guarantee"))
+            if growing_seat:
+                lease_limit, resize = self.seat_resize(seat, held, prompt_tokens, output_tokens * choices, kv_capacity, self.seat_cap(limits), time.monotonic())
             if counted is not None:
                 counted["window"] = lease_limit
+                if growing_seat:
+                    counted["context_headers"] = {"X-Context-Window": str(int(held["window"]))} | ({"X-Context-Target": str(int(held["target"]))} if held.get("target") is not None else {})
             if auto_output:
                 output_tokens = min(output_tokens, max(1, lease_limit - prompt_tokens))
             context_limit = min(lease_limit, int(limits["max-model-len"]))
@@ -2354,8 +2553,13 @@ class Broker:
             seat_pool = kv_capacity if ledger else None
             seat_use = prompt_tokens + output_tokens * choices
             seat_inflight = sum(int(item.get("seat_tokens") or 0) for item in active if item.get("seat") == seat) if ledger else 0
-            seat_blocked = self.seat_blocked(seat, ticket, self.seat_cap(limits), now_s, queue=counted is not None, front=lease["owner"] == "OpenCode owner", tokens=seat_tokens, pool=seat_pool, model=lease["model_name"])
-            if prompt_tokens + min_output > overflow_limit:
+            fresh_growth = growth if held is None else None
+            seat_blocked = self.seat_blocked(seat, ticket, self.seat_cap(limits), now_s, queue=counted is not None, front=lease["owner"] == "OpenCode owner", tokens=seat_tokens, pool=seat_pool, model=lease["model_name"], budget=fresh_growth["guarantee"] if fresh_growth else None, growing=fresh_growth is not None)
+            if resize == "target":
+                limiting_factor = "lease_context"
+            elif resize == "wait":
+                limiting_factor = "guarantee_growth"
+            elif prompt_tokens + min_output > overflow_limit:
                 limiting_factor = "lease_context" if overflow_limit == lease_limit else "engine_context" if overflow_limit == int(limits["max-model-len"]) else "kv_pool"
             elif prompt_tokens + output_tokens > lease_limit:
                 limiting_factor = "lease_context"
@@ -2369,13 +2573,15 @@ class Broker:
                 limiting_factor = "lease_sequence_limit"
             elif active_sequences + choices > max_sequences or (not interactive and other_sequences + choices > max_sequences - reserved_seats):
                 limiting_factor = "max_num_seqs"
+            elif seat_blocked and fresh_growth is not None and seat not in self.seats and len(self.seats) < self.seat_cap(limits) and self.guarantee_short(fresh_growth["guarantee"], seat_pool, lease["model_name"], True):
+                limiting_factor = "context_guarantee"
             elif seat_blocked:
                 limiting_factor = "context_pool" if seat not in self.seats and len(self.seats) < self.seat_cap(limits) and self.seat_short(seat_tokens, seat_pool, lease["model_name"]) else "conversation_seats"
             elif ledger and held is not None and seat_inflight > 0 and seat_inflight + seat_use > int(held.get("committed") or 0):
                 limiting_factor = "seat_window_busy"
             if limiting_factor in ("lease_context", "engine_context", "kv_pool"):
                 message = f"This model's maximum context length is {overflow_limit} tokens. However, you requested {prompt_tokens + output_tokens} tokens ({prompt_tokens} in the messages, {output_tokens} in the completion). Please reduce the length of the messages or completion."
-                raise HTTPException(400, {"error": {"message": message, "type": "invalid_request_error", "param": "messages", "code": "context_length_exceeded"}, "code": "context_length_exceeded", "limiting_factor": limiting_factor, "requested": {"input_tokens": prompt_tokens, "output_tokens": output_tokens}, "available": {"context_tokens": overflow_limit, "lease_context_tokens": lease_limit, "kv_capacity_tokens": kv_capacity, "max_model_len": int(limits["max-model-len"])}, "retryable": False})
+                raise HTTPException(400, {"error": {"message": message, "type": "invalid_request_error", "param": "messages", "code": "context_length_exceeded"}, "code": "context_length_exceeded", "limiting_factor": limiting_factor, "requested": {"input_tokens": prompt_tokens, "output_tokens": output_tokens}, "available": {"context_tokens": overflow_limit, "lease_context_tokens": lease_limit, "kv_capacity_tokens": kv_capacity, "max_model_len": int(limits["max-model-len"])}, "retryable": False}, headers=(counted or {}).get("context_headers"))
             if limiting_factor:
                 available_output = max(0, min(lease_limit - prompt_tokens, int(limits["max-model-len"]) - prompt_tokens, (lease_limit if ledger else available_kv) - prompt_tokens))
                 alternatives = []
@@ -2400,7 +2606,7 @@ class Broker:
             else:
                 body["max_tokens"] = output_tokens
             call_id = uuid.uuid4().hex
-            fresh_seat = self.seat_take(seat, ticket, lease["model_name"], lease_id, now_s, window=lease_limit if ledger else None, pinned=ledger and agent_seat)
+            fresh_seat = self.seat_take(seat, ticket, lease["model_name"], lease_id, now_s, window=lease_limit if ledger else None, pinned=ledger and agent_seat, growth=fresh_growth)
             self.inference_reservations[call_id] = {"lease_id": lease_id, "input_tokens": prompt_tokens, "output_tokens": output_tokens, "choices": choices, "reserved_tokens": request_total, "interactive": interactive, "seat": seat, "seat_tokens": seat_use, "oneshot": bool(fresh_seat and not body.get("tools") and not agent_seat)}
             self.revise_budget()
             return call_id, prompt_tokens, output_tokens, request_total
@@ -3098,7 +3304,7 @@ class Broker:
                     raise EngineBusy(busy_code, retry_after)
                 if ctx is not None:
                     ctx["error_code"] = str(busy_code or upstream.status_code)
-                return JSONResponse(status_code=upstream.status_code, content=payload)
+                return JSONResponse(status_code=upstream.status_code, content=payload, headers=counted.get("context_headers"))
 
             source = self.stream_until_client_disconnect(lease_id, call_id, request, upstream)
             if body.get("stream") and upstream.status_code == 200:
@@ -3145,7 +3351,7 @@ class Broker:
                         self.calls.pop(stream_task, None)
                         self.release_inference_reservation(reservation_id)
 
-            headers = {key: value for key, value in upstream.headers.items() if key.lower() in ("x-request-id", "x-ratelimit-limit", "x-ratelimit-remaining")}
+            headers = {key: value for key, value in upstream.headers.items() if key.lower() in ("x-request-id", "x-ratelimit-limit", "x-ratelimit-remaining")} | (counted.get("context_headers") or {})
             return StreamingResponse(stream(), status_code=upstream.status_code, media_type=upstream.headers.get("content-type", "application/json"), headers=headers)
         except BaseException:
             if upstream is not None:
@@ -3336,6 +3542,8 @@ class Broker:
                 share = min(int(spec.get("max_context_tokens") or measured), int(measured) // seats)
             else:
                 share = int(spec.get("max_context_tokens") or 131072) // seats
+        if self.growth_on():
+            share = self.growth_knob("agent_ceiling_tokens")
         if self.ledger_on():
             share = max(2048, self.ledger_floor(share))
         return min(share, int(fallback)) if fallback else share
@@ -3495,7 +3703,13 @@ class Broker:
     def agent_executable(self, runner):
         return runners.executable(self.config, self.broker_root(), runner)
 
-    async def wait_agent_seat(self, agent_id, lease_id, model_name, lease_ttl, context_length=None):
+    async def agent_growth_profile(self, model_name, ceiling, prompt_estimate):
+        model = await self.model(model_name)
+        limits = self.backend_limits(model)
+        pool = await self.kv_capacity_tokens(model)
+        return self.growth_profile(ceiling, self.ledger_largest(limits["max-model-len"], pool), prompt_estimate)
+
+    async def wait_agent_seat(self, agent_id, lease_id, model_name, lease_ttl, context_length=None, growth=None):
         ticket = f"seat:{lease_id}"
         renew_interval = float(self.config.get("agent_renew_interval_seconds", 120))
         poll = float(self.config.get("agent_seat_poll_seconds", 1))
@@ -3513,18 +3727,18 @@ class Broker:
                 cap = self.seat_cap(limits)
                 if ledger:
                     pool = await self.kv_capacity_tokens(model)
-                    window = self.seat_window(self.lease(lease_id), limits, pool, context_length)
+                    window = int(growth["start"]) if growth else self.seat_window(self.lease(lease_id), limits, pool, context_length)
                 cap_checked = time.monotonic()
             async with self.lock:
                 now = time.monotonic()
                 tokens = self.ledger_round(window) if ledger else 0
-                if not self.seat_blocked(lease_id, ticket, cap, now, tokens=tokens, pool=pool, model=model_name):
-                    self.seat_take(lease_id, ticket, model_name, lease_id, now, window=window, pinned=ledger)
+                if not self.seat_blocked(lease_id, ticket, cap, now, tokens=tokens, pool=pool, model=model_name, budget=growth["guarantee"] if growth else None, growing=bool(growth)):
+                    self.seat_take(lease_id, ticket, model_name, lease_id, now, window=window, pinned=ledger, growth=growth)
                     self.seat_finished(lease_id)
                     break
                 ahead = list(self.seat_queue).index(ticket) if ticket in self.seat_queue else 0
                 committed = self.ledger_committed(model_name)
-            progress = f"waiting for an LLM seat ({ahead} ahead, {len(self.seats)} of {cap} in use" + (f", {committed} of {pool} context tokens committed, this agent needs {tokens})" if ledger else ")")
+            progress = f"waiting for an LLM seat ({ahead} ahead, {len(self.seats)} of {cap} in use" + (f", {committed} of {pool} context tokens committed, this agent needs {tokens}" + (f", guarantees {self.ledger_guaranteed(model_name)} of {pool - self.growth_knob('batch_reserve_tokens')} taken, this agent needs {growth['guarantee']})" if growth else ")") if ledger else ")")
             if progress != shown:
                 self.update_agent_job(agent_id, state="queued", progress=progress)
                 shown = progress
@@ -3699,12 +3913,19 @@ class Broker:
                 web_hint = f" For current information on the internet use the web tools ({', '.join(web_tool_names)}); do not fetch search engines with curl." if web_tool_names else ""
                 instructions = f"You are a local {label} coding subagent in an isolated Git worktree. Complete only the assigned task. Do not launch another agent or start GPU jobs on your own; per-worktree project tools required by the task or the project's rules may start and stop their own instances as those rules direct. Give a concise summary of changes and checks.{web_hint} Task: " + task_text
                 agent_env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+                growth = None
                 if runner == "pi":
                     vision = self.model_has_vision(model_name)
-                    agent_dir = pi_agent.write_agent_dir(self.pi_agent_dir(agent_id), granted_servers, base_url, model_name, context_length, output_limit, display_name=self.model_label(model_name, True), vision=vision, timeout_seconds=int(self.config.get("agent_mcp_timeout_seconds", 1800)), reasoning_level=reasoning_level, compaction_threshold=self.config.get("agent_compaction_threshold", pi_agent.COMPACTION_THRESHOLD))
                     worker_prompt = opencode_worker_prompt(vision)
+                    contexts = pi_agent.context_files(worktree_path)
+                    if self.growth_on() and (not shared_lease_id or lease_id not in self.seats):
+                        growth = await self.agent_growth_profile(model_name, context_length, pi_agent.prompt_estimate(worker_prompt, instructions, [*contexts, *(worktree_path / value for value in selected_files)]))
+                        self.agent_growth[lease_id] = growth
+                        output_limit = min(output_limit, self.growth_knob("context_headroom_tokens"))
+                        self.agent_output_limits[lease_id] = output_limit
+                    agent_dir = pi_agent.write_agent_dir(self.pi_agent_dir(agent_id), granted_servers, base_url, model_name, growth["start"] if growth else context_length, output_limit, display_name=self.model_label(model_name, True), vision=vision, timeout_seconds=int(self.config.get("agent_mcp_timeout_seconds", 1800)), reasoning_level=reasoning_level, compaction_threshold=self.config.get("agent_compaction_threshold", pi_agent.COMPACTION_THRESHOLD), reserve_tokens=self.growth_knob("context_headroom_tokens") if growth else None)
                     brief = pi_agent.write_brief(agent_dir, instructions)
-                    args = pi_agent.agent_args(executable, agent_dir, model_name, worker_prompt, pi_agent.START_MESSAGE, ask_mode, [*pi_agent.context_files(worktree_path), brief], [worktree_path / value for value in selected_files], pi_agent.excluded_tools(granted_servers))
+                    args = pi_agent.agent_args(executable, agent_dir, model_name, worker_prompt, pi_agent.START_MESSAGE, ask_mode, [*contexts, brief], [worktree_path / value for value in selected_files], pi_agent.excluded_tools(granted_servers), extension=agent_dir / pi_agent.EXTENSION_NAME if growth else None)
                     agent_env["PI_OFFLINE"] = "1"
                     agent_env.pop("PI_CODING_AGENT_DIR", None)
                 else:
@@ -3715,9 +3936,9 @@ class Broker:
                     agent_env["XDG_CONFIG_HOME"] = str(clean_config_home(self.config.get("agent_config_home") or self.broker_root() / "var" / "agents" / "config-home"))
                     agent_env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
                     agent_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(agent_config(base_url, model_name, context_length, output_limit, ask_mode, (), servers=granted_servers, display_name=self.model_label(model_name, True), vision=self.model_has_vision(model_name), read_dirs=self.config.get("agent_external_read_dirs", ())))
-                spec = {"lease_id": lease_id, "label": label, "worktree_path": str(worktree_path), "branch": branch, "model_name": model_name, "context_length": context_length, "reasoning_level": reasoning_level, "temperature": temperature, "output_limit": output_limit, "shared_lease_id": shared_lease_id, "test_command": test_command, "repo_root": repo_root, "runner": runner, "started_at": time.time()}
+                spec = {"lease_id": lease_id, "label": label, "worktree_path": str(worktree_path), "branch": branch, "model_name": model_name, "context_length": context_length, "reasoning_level": reasoning_level, "temperature": temperature, "output_limit": output_limit, "shared_lease_id": shared_lease_id, "test_command": test_command, "repo_root": repo_root, "runner": runner, "started_at": time.time(), "growth": growth}
                 if not shared_lease_id or self.ledger_on():
-                    await self.wait_agent_seat(agent_id, lease_id, model_name, lease_ttl, context_length)
+                    await self.wait_agent_seat(agent_id, lease_id, model_name, lease_ttl, context_length, growth=growth)
                     spec["started_at"] = time.time()
             else:
                 spec = adopt
@@ -3734,6 +3955,8 @@ class Broker:
                 if spec.get("temperature") is not None:
                     self.__dict__.setdefault("agent_temperatures", {})[lease_id] = spec["temperature"]
                 self.__dict__.setdefault("agent_output_limits", {})[lease_id] = spec["output_limit"]
+                if spec.get("growth") and lease_id not in self.agent_growth:
+                    self.agent_growth[lease_id] = spec["growth"]
                 self.agent_leases[agent_id] = lease_id
                 self.update_agent_job(agent_id, progress=f"{RUNNER_NAMES[runner]} {label} agent adopted after broker restart")
             if use_units:
@@ -3846,6 +4069,8 @@ class Broker:
                     getattr(self, "agent_reasoning_levels", {}).pop(lease_id, None)
                     getattr(self, "agent_temperatures", {}).pop(lease_id, None)
                     getattr(self, "agent_output_limits", {}).pop(lease_id, None)
+                if lease_id:
+                    self.agent_growth.pop(lease_id, None)
                 if lease_id and not shared_lease_id:
                     self.seat_drop_idle(lease_id)
                     with contextlib.suppress(Exception):
