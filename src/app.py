@@ -2171,8 +2171,10 @@ class Broker:
             self.event(seat.get("lease_id"), "SEAT_TARGET", seat=key, window=int(seat["window"]), target=seat["target"], reclaims=seat.get("reclaims", 0))
             self.seat_save(key, seat)
 
-    def drop_stale_targets(self):
-        if any(not item.get("oneshot") for item in self.seat_queue.values()) or any(seat.get("waiting_since") is not None for seat in self.seats.values()):
+    def drop_stale_targets(self, now):
+        if any(not item.get("oneshot") for item in self.seat_queue.values()):
+            return
+        if any((seat.get("waiting_since") is not None or seat.get("needs_room") is not None) and now - seat.get("last", now) < 2 * self.growth_knob("guarantee_wait_seconds") for seat in self.seats.values()):
             return
         for key, seat in self.seats.items():
             if seat.get("target") is not None:
@@ -2202,6 +2204,7 @@ class Broker:
         fits = prompt_tokens + min(output_tokens, int(self.config.get("min_clipped_output_tokens", 4096))) <= window
         if prompt_tokens + 2 * headroom <= window or window >= ceiling:
             seat.pop("waiting_since", None)
+            seat.pop("needs_room", None)
             return window, None if fits else "full"
         guarantee = int(seat["guarantee"])
         want = min(ceiling, max(window + max(step_min, window // 4), self.ledger_round(prompt_tokens + 2 * headroom)))
@@ -2209,15 +2212,18 @@ class Broker:
         free = int(pool) - self.ledger_committed(model_name)
         if want > guarantee and free - (want - window) >= self.growth_knob("growth_free_buffer_tokens") and not self.growth_frozen(model_name, pool, cap):
             seat.pop("waiting_since", None)
+            seat.pop("needs_room", None)
             return self.seat_set_window(key, seat, want, "grow"), None
         if window >= guarantee:
             return window, None if fits else "full"
         want = min(want, guarantee)
         if free < want - window:
+            seat["needs_room"] = now
             self.reclaim_room(model_name, want - window - free, now, exclude=key)
             free = int(pool) - self.ledger_committed(model_name)
         if free >= want - window:
             seat.pop("waiting_since", None)
+            seat.pop("needs_room", None)
             return self.seat_set_window(key, seat, want, "grow"), None
         if fits:
             return window, None
@@ -2225,6 +2231,7 @@ class Broker:
         if now - since < self.growth_knob("guarantee_wait_seconds"):
             return window, "wait"
         seat.pop("waiting_since", None)
+        seat.pop("needs_room", None)
         seat["guarantee_misses"] = seat.get("guarantee_misses", 0) + 1
         self.event(seat.get("lease_id"), "SEAT_GUARANTEE_MISSED", seat=key, window=window, prompt=prompt_tokens)
         return window, "full"
@@ -2362,7 +2369,7 @@ class Broker:
         stale = float(self.config.get("seat_ticket_stale_seconds", 20))
         for ticket in [t for t, item in self.seat_queue.items() if now - item["seen"] > stale or item["key"] in self.seats]:
             del self.seat_queue[ticket]
-        self.drop_stale_targets()
+        self.drop_stale_targets(now)
         idle = float(self.config.get("conversation_idle_seconds", 900))
         if self.seat_queue:
             idle = min(idle, float(self.config.get("conversation_idle_busy_seconds", 180)))
@@ -2412,14 +2419,15 @@ class Broker:
             return len(self.seats) >= cap or bool(self.seat_queue) or self.seat_short(tokens, pool, model) or (not front and self.guarantee_short(budget, pool, model, growing))
         if ticket not in self.seat_queue:
             returning = self.seat_returning.pop(key, None) is not None
-            self.seat_queue[ticket] = {"key": key, "seen": now, "rank": 0 if front else 1 if returning else 2, "window": int(tokens) if pool is not None else None, "model": model, "budget": budget, "growing": growing, "oneshot": oneshot}
+            self.seat_queue[ticket] = {"key": key, "seen": now, "rank": 0 if front else 1 if returning else 2, "window": int(tokens) if pool is not None else None, "model": model, "budget": budget, "growing": growing, "oneshot": oneshot, "since": now}
             ordered = sorted(self.seat_queue.items(), key=lambda entry: entry[1]["rank"])
             self.seat_queue.clear()
             self.seat_queue.update(ordered)
         self.seat_queue[ticket]["seen"] = now
         head = next(iter(self.seat_queue))
-        if oneshot:
-            head = next((name for name, item in self.seat_queue.items() if not (item.get("growing") and self.guarantee_short(item.get("budget"), pool, item.get("model"), True))), ticket)
+        if not growing:
+            passable = float(self.config.get("guarantee_pass_seconds", 120))
+            head = next((name for name, item in self.seat_queue.items() if not (item.get("growing") and now - item.get("since", now) < passable and self.guarantee_short(item.get("budget"), pool, item.get("model"), True))), ticket)
         if len(self.seats) >= cap or head != ticket or (self.seat_queue[ticket]["rank"] != 0 and self.guarantee_short(budget, pool, model, growing)):
             return True
         if self.seat_short(tokens, pool, model):

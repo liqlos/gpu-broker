@@ -312,6 +312,44 @@ class GrowthTests(unittest.IsolatedAsyncioTestCase):
         await self.call(broker, "batch", seat="item", body={"messages": [{"role": "user", "content": "x"}], "max_tokens": 1000})
         self.assertNotIn("item", broker.seats)
 
+    async def test_a_session_with_tools_passes_an_agent_that_waits_for_a_guarantee(self):
+        broker = self.grow_broker(pool=300 * K)
+        await self.turn(broker, self.agent(broker, "a", pool=300 * K), 10 * K)
+        exc = await self.turn_refused(broker, self.agent(broker, "b", pool=300 * K), 10 * K, leave=False)
+        self.assertEqual(exc.detail["limiting_factor"], "context_guarantee")
+        self.lease(broker, "chat", 32 * K)
+        broker.client = TokenClient(10 * K)
+        await self.call(broker, "chat", seat="talk", body={"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "function", "function": {"name": "f"}}], "max_tokens": 1000})
+        self.assertIn("talk", broker.seats)
+
+    async def test_others_stop_passing_an_agent_after_two_minutes(self):
+        broker = self.grow_broker(pool=300 * K)
+        await self.turn(broker, self.agent(broker, "a", pool=300 * K), 10 * K)
+        await self.turn_refused(broker, self.agent(broker, "b", pool=300 * K), 10 * K, leave=False)
+        for item in broker.seat_queue.values():
+            item["since"] -= 121
+        self.lease(broker, "batch", None)
+        broker.client = TokenClient(10 * K)
+        exc = await self.refused(broker, "batch", seat="item", body={"messages": [{"role": "user", "content": "x"}], "max_tokens": 1000})
+        self.assertEqual(exc.detail["limiting_factor"], "conversation_seats")
+
+    async def test_proactive_reclaim_keeps_its_targets(self):
+        broker = self.grow_broker(pool=700 * K)
+        first = self.agent(broker, "a", pool=700 * K)
+        await self.turn(broker, first, 10 * K)
+        await self.turn(broker, first, 300 * K)
+        broker.seats[first]["inflight"] = 1
+        filler = self.agent(broker, "f", pool=700 * K)
+        await self.turn(broker, filler, 180 * K)
+        broker.seats[filler]["inflight"] = 1
+        second = self.agent(broker, "b", pool=700 * K)
+        await self.turn(broker, second, 10 * K)
+        await self.turn(broker, second, 60 * K)
+        targets = [k for k, seat in broker.seats.items() if seat.get("target") is not None]
+        self.assertTrue(targets)
+        await self.turn(broker, second, 61 * K)
+        self.assertEqual(targets, [k for k, seat in broker.seats.items() if seat.get("target") is not None])
+
     async def test_a_target_is_cancelled_once_nobody_waits_for_room(self):
         broker = self.grow_broker(pool=700 * K)
         first = self.agent(broker, "a", pool=700 * K)
