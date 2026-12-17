@@ -287,6 +287,19 @@ class DirectRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 task.cancel()
             await asyncio.gather(*broker.agent_tasks.values(), return_exceptions=True)
 
+    async def test_growing_agents_default_to_the_growth_ceiling(self):
+        broker = self.make_broker()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            self.assertEqual(__import__("subprocess").run(["git", "init", str(root)], capture_output=True, text=True).returncode, 0)
+            broker.config.update({"allowed_workspace_roots": [str(root)], "agent_worktree_root": str(Path(directory) / "worktrees"), "context_ledger": True, "context_growth": True, "agent_runner": "pi", "agent_default_context_tokens": 215040})
+            broker.backend_limits = lambda model: {"max-model-len": 524288, "max-num-seqs": 32}
+            broker.run_agent = AsyncMock()
+            await broker.start_agent("Codex", "inspect this", str(root))
+            self.assertEqual(broker.run_agent.call_args.args[4], 409600)
+            await asyncio.gather(*broker.agent_tasks.values(), return_exceptions=True)
+
     async def test_disabled_agent_runner_returns_503(self):
         broker = self.make_broker()
         broker.config["agent_runner"] = "none"
