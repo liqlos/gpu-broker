@@ -3,6 +3,7 @@ import json
 import re
 from pathlib import Path
 
+from opencode_agent import compaction_buffer
 
 PI_VERSION = "1.10.0"
 PI_PACKAGE = "@earendil-works/pi-coding-agent"
@@ -113,9 +114,14 @@ def prompt_estimate(*texts_and_files):
 
 
 def agent_settings(context_length, output_limit, reasoning_level=None, compaction_threshold=COMPACTION_THRESHOLD, reserve_tokens=None):
-    plan = compaction_plan(context_length, output_limit, compaction_threshold)
-    reserve = int(reserve_tokens) if reserve_tokens else plan["reserve_tokens"]
-    return {"compaction": {"enabled": True, "reserveTokens": reserve, "keepRecentTokens": plan["keep_recent_tokens"] if not reserve_tokens else KEEP_RECENT_TOKENS}, "defaultThinkingLevel": thinking_level(reasoning_level), "httpIdleTimeoutMs": HTTP_IDLE_TIMEOUT_MS, "cacheWarming": "off", "quietStartup": True}
+    if reserve_tokens:
+        reserve, keep = int(reserve_tokens), KEEP_RECENT_TOKENS
+    elif compaction_threshold is None:
+        reserve, keep = compaction_buffer(context_length, output_limit), KEEP_RECENT_TOKENS
+    else:
+        plan = compaction_plan(context_length, output_limit, compaction_threshold)
+        reserve, keep = plan["reserve_tokens"], plan["keep_recent_tokens"]
+    return {"compaction": {"enabled": True, "reserveTokens": reserve, "keepRecentTokens": keep}, "defaultThinkingLevel": thinking_level(reasoning_level), "httpIdleTimeoutMs": HTTP_IDLE_TIMEOUT_MS, "cacheWarming": "off", "quietStartup": True}
 
 
 def context_files(worktree_path):

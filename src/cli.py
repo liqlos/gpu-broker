@@ -597,6 +597,11 @@ def cmd_config(args):
         if config is not None:
             show(config)
     print("\n".join(problems) if problems else "configuration is valid", file=sys.stderr if args.action == "show" else sys.stdout)
+    if config is not None and not problems:
+        sys.path.insert(0, HERE)
+        import config_loader
+        for line in config_loader.growth_warnings(config):
+            print(line, file=sys.stderr)
     sys.exit(1 if problems else 0)
 
 

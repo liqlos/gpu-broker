@@ -1,27 +1,23 @@
-status = "provisional: general levels from the first local-agent runs (2026-12-05); per-project rules come from gpu eval and live in the project's AGENTS.md; context_length per level applies only to the fixed context ledger; with growing windows (context_growth) levels set no window and context_length is only a ceiling"
+status = "provisional: general levels from the first local-agent runs (2026-12-05); per-project rules come from gpu eval and live in the project's AGENTS.md; levels set no window: with growing windows (context_growth) context_length is only a ceiling"
 
 [levels.mechanical]
 title = "mechanical edit (rename, move, translate calls)"
 reasoning_level = "low"
-context_length = 65536
 note = "give files and lines (form F1); check by compiler and tests"
 
 [levels.rule]
 title = "change of a domain rule"
 reasoning_level = "medium"
-context_length = 98304
 note = "form F1, or F5 when the acceptance checks already exist; xhigh only if medium failed once"
 
 [levels.audit]
 title = "read-only audit"
 reasoning_level = "medium"
-context_length = 131072
 note = "list what to find; count found against known causes and false positives"
 
 [levels.feature]
 title = "multi-file feature or refactor"
 reasoning_level = "medium"
-context_length = 131072
 note = "split by file ownership first; one agent per independent part"
 
 [forms.F1]

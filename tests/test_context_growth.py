@@ -473,6 +473,29 @@ class GrowthTests(unittest.IsolatedAsyncioTestCase):
         broker.seat_purge(time.monotonic())
         self.assertIsNone(broker.seats[first]["target"])
 
+    async def test_a_target_is_cancelled_when_only_guarantee_blocked_agents_wait(self):
+        broker = self.grow_broker(pool=700 * K)
+        first = self.agent(broker, "a", pool=700 * K)
+        await self.turn(broker, first, 10 * K)
+        await self.turn(broker, first, 300 * K)
+        broker.seats[first]["inflight"] = 1
+        await self.turn_refused(broker, self.agent(broker, "b", pool=700 * K), 300 * K, leave=False)
+        self.assertIsNotNone(broker.seats[first]["target"])
+        broker.seats[first]["target_hits"] = 1
+        broker.seat_queue.clear()
+        broker.seat_queue["seat:z"] = {"key": "z", "seen": time.monotonic(), "rank": 2, "window": 74 * K, "model": "qwen3.8-27b", "budget": 600 * K, "growing": True, "oneshot": False, "since": time.monotonic(), "pool": 700 * K}
+        broker.seat_purge(time.monotonic())
+        self.assertIsNone(broker.seats[first]["target"])
+        self.assertEqual(broker.seats[first]["target_hits"], 0)
+
+    async def test_a_held_seat_with_the_default_ceiling_raises_it_for_a_big_prompt(self):
+        broker = self.grow_broker(pool=900 * K)
+        first = self.agent(broker, "a", ceiling=409600, pool=900 * K)
+        self.assertFalse(broker.agent_growth[first]["explicit"])
+        await self.turn(broker, first, 10 * K)
+        await self.turn(broker, first, 390 * K)
+        self.assertEqual(broker.seats[first]["ceiling"], 422 * K)
+
     def test_a_small_pool_lowers_the_guarantee_so_one_agent_still_fits(self):
         broker = self.grow_broker(pool=160 * K)
         profile = broker.growth_profile(None, 160 * K, 10 * K, 160 * K)
@@ -509,9 +532,9 @@ class GrowthTextTests(unittest.TestCase):
         self.assertIn("context_length is only that ceiling (default 409600)", text)
         self.assertIn("do not plan around an agent count", text)
         self.assertIn("only where the project's instructions or the user ask for them", text)
-        self.assertNotIn("task type's row", text)
+        self.assertNotIn("holds a seat's share", text)
         hardware["growth"] = False
-        self.assertIn("task type's row", app._mcp_instructions(hardware))
+        self.assertIn("holds a seat's share", app._mcp_instructions(hardware))
         for ledger in (True, False):
             hardware["ledger"] = ledger
             self.assertIn("Use local coding agents only where the project's instructions or the user ask for them", app._mcp_instructions(hardware))
@@ -519,9 +542,16 @@ class GrowthTextTests(unittest.TestCase):
     def test_config_check_flags_a_model_window_below_the_guarantee(self):
         import config_loader
         config = {"context_ledger": True, "context_growth": True, "agent_runner": "pi", "managed_models": ["m"], "container_runtime": {"models": {"m": {"max_context_tokens": 39936}}}}
-        self.assertTrue(any("below agent_guarantee_tokens" in line for line in config_loader.validate(config)))
-        config["context_growth"] = False
         self.assertFalse(any("below agent_guarantee_tokens" in line for line in config_loader.validate(config)))
+        self.assertTrue(any("below agent_guarantee_tokens 163840" in line for line in config_loader.growth_warnings(config)))
+        config["context_growth"] = False
+        self.assertEqual(config_loader.growth_warnings(config), [])
+
+    def test_pi_settings_with_the_ledger_off_match_the_old_compaction(self):
+        from opencode_agent import compaction_buffer
+        settings = pi_agent.agent_settings(39936, 9984, None, None)
+        self.assertEqual(settings["compaction"]["reserveTokens"], compaction_buffer(39936, 9984))
+        self.assertEqual(settings["compaction"]["keepRecentTokens"], pi_agent.KEEP_RECENT_TOKENS)
 
     def test_levels_drop_the_window_column_when_windows_grow(self):
         import guidance
