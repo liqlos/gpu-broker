@@ -5,7 +5,7 @@ idx={(o["name"],o["curve"],o["rework"],o["mode"]):o for o in O}
 names=[]
 for o in O:
     if o["name"] not in names: names.append(o["name"])
-for curve in ("pess","mid","opt"):
+for curve in ("pess","mid"):
     print(f"\n=== curve {curve}: SATURATED (all 384 queued at t=0). tasks/h (10-90%) for rework 0/2/5/10 min | svc min | comp(forced) | no-comp% | lost Mtok  [rw=0]")
     for n in names:
         r=[idx[(n,curve,rw,"sat")] for rw in (0,120,300,600)]

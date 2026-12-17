@@ -87,12 +87,13 @@ def cmd_resources(args):
         print("nothing holds the cards")
 
 
-def guidance_from_config():
+def guidance_from_config(full=False):
     sys.path.insert(0, HERE)
     import config_loader
     path = os.environ.get("GPU_BROKER_CONFIG", os.path.join(ROOT, "config"))
     try:
-        return config_loader.load(path).get("guidance") or {}
+        config = config_loader.load(path)
+        return config if full else config.get("guidance") or {}
     except config_loader.ConfigError as exc:
         print("\n".join(exc.problems), file=sys.stderr)
         sys.exit(1)
@@ -101,18 +102,20 @@ def guidance_from_config():
 def cmd_docs(args):
     sys.path.insert(0, HERE)
     import guidance
-    data = guidance_from_config()
+    config = guidance_from_config(full=True)
+    data = config.get("guidance") or {}
     if not data:
         print("gpu: no guidance.toml found")
         sys.exit(1)
+    growth = bool(config.get("context_ledger") and config.get("context_growth") and config.get("agent_runner") == "pi")
     if args.section == "levels":
-        print(guidance.levels_text(data))
+        print(guidance.levels_text(data, growth))
     elif args.section == "acceptance":
         print(guidance.acceptance_text(data))
     elif args.section == "forms":
         print(guidance.forms_text(data))
     else:
-        print(guidance.markdown(data), end="")
+        print(guidance.markdown(data, growth), end="")
 
 
 def eval_dir(args):

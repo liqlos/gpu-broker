@@ -1,4 +1,4 @@
-status = "provisional: general levels from the first local-agent runs (2026-12-05); per-project rules come from gpu eval and live in the project's AGENTS.md; context_length per level is a starting value (2026-12-16) for the context ledger, to be calibrated from how often agents of each level compact"
+status = "provisional: general levels from the first local-agent runs (2026-12-05); per-project rules come from gpu eval and live in the project's AGENTS.md; context_length per level applies only to the fixed context ledger; with growing windows (context_growth) levels set no window and context_length is only a ceiling"
 
 [levels.mechanical]
 title = "mechanical edit (rename, move, translate calls)"

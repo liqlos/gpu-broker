@@ -66,11 +66,11 @@ def render_task(data, form, task, files=None, test_command=None):
     return row["template"].format(task=task, files=", ".join(files or []) or "<files>", test_command=test_command or "<test command>")
 
 
-def markdown(data):
+def markdown(data, growth=False):
     return "\n\n".join([
         "## Local agents of the GPU broker",
-        "Task types and settings for `gpu_agent_start`:",
-        levels_text(data),
+        "Use local agents only where the project's instructions or the user ask for them. Task types and settings for `gpu_agent_start`:",
+        levels_text(data, growth),
         "Task forms (fill the angle-bracket parts):",
         forms_text(data),
         "Acceptance:",

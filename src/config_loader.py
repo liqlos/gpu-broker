@@ -210,6 +210,12 @@ def validate(config):
         if port in ports:
             problems.append(f"models {ports[port]} and {name} use the same host_port {port}")
         ports.setdefault(port, name)
+    if config.get("context_ledger") and config.get("context_growth") and config.get("agent_runner") == "pi":
+        guarantee = int(config.get("agent_guarantee_tokens", 131072))
+        for name in config.get("managed_models") or []:
+            limit = (models.get(name) or {}).get("max_context_tokens")
+            if limit is not None and int(limit) < guarantee:
+                problems.append(f"model {name}: max_context_tokens {limit} is below agent_guarantee_tokens {guarantee}; growing windows would be capped at {limit}")
     problems.extend(resources.validate(config))
     problems.extend(guidance.validate(config.get("guidance") or {}))
     problems.extend(validate_agent_mcp(config))

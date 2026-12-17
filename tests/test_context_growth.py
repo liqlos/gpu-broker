@@ -364,12 +364,23 @@ class GrowthTextTests(unittest.TestCase):
         self.assertNotIn("task type's row", text)
         hardware["growth"] = False
         self.assertIn("task type's row", app._mcp_instructions(hardware))
+        for ledger in (True, False):
+            hardware["ledger"] = ledger
+            self.assertIn("Use local coding agents only where the project's instructions or the user ask for them", app._mcp_instructions(hardware))
+
+    def test_config_check_flags_a_model_window_below_the_guarantee(self):
+        import config_loader
+        config = {"context_ledger": True, "context_growth": True, "agent_runner": "pi", "managed_models": ["m"], "container_runtime": {"models": {"m": {"max_context_tokens": 39936}}}}
+        self.assertTrue(any("below agent_guarantee_tokens" in line for line in config_loader.validate(config)))
+        config["context_growth"] = False
+        self.assertFalse(any("below agent_guarantee_tokens" in line for line in config_loader.validate(config)))
 
     def test_levels_drop_the_window_column_when_windows_grow(self):
         import guidance
         data = {"status": "s", "levels": {"rule": {"title": "t", "reasoning_level": "low", "context_length": 98304}}}
         self.assertNotIn("98304", guidance.levels_text(data, True))
         self.assertIn("98304", guidance.levels_text(data))
+        self.assertNotIn("98304", guidance.markdown(data, True))
 
 
 class PiGrowthConfigTests(unittest.TestCase):
