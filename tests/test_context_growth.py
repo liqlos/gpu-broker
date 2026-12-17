@@ -302,6 +302,41 @@ class GrowthTests(unittest.IsolatedAsyncioTestCase):
         await self.call(broker, lease_id)
         self.assertEqual(broker.seats[lease_id]["window"], 74 * K)
 
+    async def test_a_batch_item_passes_an_agent_that_waits_for_a_guarantee(self):
+        broker = self.grow_broker(pool=300 * K)
+        await self.turn(broker, self.agent(broker, "a", pool=300 * K), 10 * K)
+        exc = await self.turn_refused(broker, self.agent(broker, "b", pool=300 * K), 10 * K, leave=False)
+        self.assertEqual(exc.detail["limiting_factor"], "context_guarantee")
+        self.lease(broker, "batch", None)
+        broker.client = TokenClient(10 * K)
+        await self.call(broker, "batch", seat="item", body={"messages": [{"role": "user", "content": "x"}], "max_tokens": 1000})
+        self.assertNotIn("item", broker.seats)
+
+    async def test_a_target_is_cancelled_once_nobody_waits_for_room(self):
+        broker = self.grow_broker(pool=700 * K)
+        first = self.agent(broker, "a", pool=700 * K)
+        await self.turn(broker, first, 10 * K)
+        await self.turn(broker, first, 300 * K)
+        broker.seats[first]["inflight"] = 1
+        exc = await self.turn_refused(broker, self.agent(broker, "b", pool=700 * K), 300 * K, leave=False)
+        self.assertEqual(exc.detail["limiting_factor"], "context_pool")
+        self.assertIsNotNone(broker.seats[first]["target"])
+        broker.seat_queue.clear()
+        broker.seat_purge(time.monotonic())
+        self.assertIsNone(broker.seats[first]["target"])
+
+    def test_a_small_pool_lowers_the_guarantee_so_one_agent_still_fits(self):
+        broker = self.grow_broker(pool=160 * K)
+        profile = broker.growth_profile(None, 160 * K, 10 * K, 160 * K)
+        self.assertEqual(profile["guarantee"], 96 * K)
+        self.assertFalse(broker.guarantee_short(profile["guarantee"], 160 * K, "qwen3.8-27b", True))
+
+    async def test_the_first_request_of_a_seat_made_on_the_fly_carries_the_window(self):
+        broker = self.grow_broker()
+        lease_id = self.agent(broker, "a")
+        counted = await self.turn(broker, lease_id, 10 * K)
+        self.assertEqual(counted["context_headers"], {"X-Context-Window": str(74 * K)})
+
     async def test_opencode_agents_keep_fixed_windows_even_with_the_flag(self):
         broker = self.grow_broker()
         broker.config["agent_runner"] = "opencode"

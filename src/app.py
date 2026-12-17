@@ -2086,10 +2086,12 @@ class Broker:
     def agent_growth(self):
         return self.__dict__.setdefault("_agent_growth", {})
 
-    def growth_profile(self, ceiling, largest, prompt_estimate=0):
+    def growth_profile(self, ceiling, largest, prompt_estimate=0, pool=None):
         guarantee = self.ledger_round(self.growth_knob("agent_guarantee_tokens"))
         ceiling = self.ledger_floor(min(int(largest), max(int(ceiling or self.growth_knob("agent_ceiling_tokens")), guarantee)))
         guarantee = min(guarantee, ceiling)
+        if pool is not None:
+            guarantee = max(2048, min(guarantee, self.ledger_floor(int(pool) - self.growth_knob("batch_reserve_tokens"))))
         start = min(ceiling, max(2048, self.ledger_round(int(prompt_estimate or 0) + self.growth_knob("context_start_extra_tokens"))))
         return {"guarantee": guarantee, "ceiling": ceiling, "start": start}
 
@@ -2168,6 +2170,15 @@ class Broker:
             rest -= take
             self.event(seat.get("lease_id"), "SEAT_TARGET", seat=key, window=int(seat["window"]), target=seat["target"], reclaims=seat.get("reclaims", 0))
             self.seat_save(key, seat)
+
+    def drop_stale_targets(self):
+        if any(not item.get("oneshot") for item in self.seat_queue.values()) or any(seat.get("waiting_since") is not None for seat in self.seats.values()):
+            return
+        for key, seat in self.seats.items():
+            if seat.get("target") is not None:
+                seat["target"] = None
+                self.event(seat.get("lease_id"), "SEAT_TARGET_CANCELLED", seat=key, window=int(seat["window"]))
+                self.seat_save(key, seat)
 
     def seat_resize(self, key, seat, prompt_tokens, output_tokens, pool, cap, now):
         window = int(seat["window"])
@@ -2351,6 +2362,7 @@ class Broker:
         stale = float(self.config.get("seat_ticket_stale_seconds", 20))
         for ticket in [t for t, item in self.seat_queue.items() if now - item["seen"] > stale or item["key"] in self.seats]:
             del self.seat_queue[ticket]
+        self.drop_stale_targets()
         idle = float(self.config.get("conversation_idle_seconds", 900))
         if self.seat_queue:
             idle = min(idle, float(self.config.get("conversation_idle_busy_seconds", 180)))
@@ -2406,6 +2418,8 @@ class Broker:
             self.seat_queue.update(ordered)
         self.seat_queue[ticket]["seen"] = now
         head = next(iter(self.seat_queue))
+        if oneshot:
+            head = next((name for name, item in self.seat_queue.items() if not (item.get("growing") and self.guarantee_short(item.get("budget"), pool, item.get("model"), True))), ticket)
         if len(self.seats) >= cap or head != ticket or (self.seat_queue[ticket]["rank"] != 0 and self.guarantee_short(budget, pool, model, growing)):
             return True
         if self.seat_short(tokens, pool, model):
@@ -2618,6 +2632,9 @@ class Broker:
                 body["max_tokens"] = output_tokens
             call_id = uuid.uuid4().hex
             fresh_seat = self.seat_take(seat, ticket, lease["model_name"], lease_id, now_s, window=lease_limit if ledger else None, pinned=ledger and agent_seat, growth=fresh_growth)
+            if fresh_seat and fresh_growth is not None and counted is not None:
+                self.seats[seat]["used"] = prompt_tokens
+                counted["context_headers"] = {"X-Context-Window": str(int(self.seats[seat]["window"]))}
             self.inference_reservations[call_id] = {"lease_id": lease_id, "input_tokens": prompt_tokens, "output_tokens": output_tokens, "choices": choices, "reserved_tokens": request_total, "interactive": interactive, "seat": seat, "seat_tokens": seat_use, "oneshot": bool(fresh_seat and not body.get("tools") and not agent_seat)}
             self.revise_budget()
             return call_id, prompt_tokens, output_tokens, request_total
@@ -3718,7 +3735,7 @@ class Broker:
         model = await self.model(model_name)
         limits = self.backend_limits(model)
         pool = await self.kv_capacity_tokens(model)
-        return self.growth_profile(ceiling, self.ledger_largest(limits["max-model-len"], pool), prompt_estimate)
+        return self.growth_profile(ceiling, self.ledger_largest(limits["max-model-len"], pool), prompt_estimate, pool)
 
     async def wait_agent_seat(self, agent_id, lease_id, model_name, lease_ttl, context_length=None, growth=None):
         ticket = f"seat:{lease_id}"

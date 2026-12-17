@@ -27,6 +27,7 @@ PY
 }
 run threshold 18761
 run overflow 18762
+run target 18763
 python3 - "$work" <<'PY' || status=1
 import json, sys
 work = sys.argv[1]
@@ -47,6 +48,12 @@ if not overflow or overflow[0]["reason"] != "overflow" or "without a model-writt
     print("FAIL overflow: the 400 did not lead to a mechanical compaction and a successful retry"); ok = False
 else:
     print("PASS overflow: the 400 led to a compaction without a model call and a successful retry")
+target = [e for e in events("target") if e.get("type") == "compaction_end"]
+summary = (target[0].get("result") or {}).get("summary", "") if target else ""
+if not target or target[0]["reason"] != "threshold" or "without a model-written summary" not in summary or any(r["summary"] for r in requests("target")):
+    print("FAIL target: X-Context-Target did not lead to a compaction without a model call"); ok = False
+else:
+    print("PASS target: X-Context-Target led to a compaction without a model call")
 sys.exit(0 if ok else 1)
 PY
 exit $status

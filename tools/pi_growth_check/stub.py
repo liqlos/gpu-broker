@@ -48,6 +48,12 @@ class Handler(BaseHTTPRequestHandler):
         if summary:
             self.sse({}, [{"content": "## Goal\nstub summary"}], {"prompt_tokens": 3000, "completion_tokens": 20, "total_tokens": 3020}, "stop")
             return
+        if SCENARIO == "target":
+            if n <= 4:
+                self.sse({"X-Context-Window": "200000", "X-Context-Target": "40000"}, tool, {"prompt_tokens": 20000, "completion_tokens": 30, "total_tokens": 20030}, "tool_calls")
+            else:
+                self.sse({"X-Context-Window": "40000"}, [{"content": "done"}], {"prompt_tokens": 5000, "completion_tokens": 2, "total_tokens": 5002}, "stop")
+            return
         if SCENARIO == "threshold":
             if n <= 4:
                 self.sse({"X-Context-Window": "40000"}, tool, {"prompt_tokens": 20000, "completion_tokens": 30, "total_tokens": 20030}, "tool_calls")
