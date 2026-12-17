@@ -64,7 +64,7 @@ class EngineBusy(Exception):
 
 QUEUE_LIMITS = ("conversation_seats", "context_pool", "context_guarantee", "seat_window_busy", "engine_busy_protected", "max_num_seqs", "measured_kv_capacity", "owner_priority", "lease_sequence_limit")
 WAITABLE_LIMITS = ("seat_window_busy", "measured_kv_capacity", "max_num_seqs", "owner_priority", "lease_sequence_limit", "conversation_seats", "context_pool", "context_guarantee", "guarantee_growth", "engine_busy_protected")
-GROWTH_DEFAULTS = {"agent_guarantee_tokens": 131072, "agent_ceiling_tokens": 409600, "batch_reserve_tokens": 65536, "context_headroom_tokens": 32768, "context_start_extra_tokens": 65536, "context_grow_step_tokens": 65536, "growth_free_buffer_tokens": 81920, "compacted_context_tokens": 32768, "reclaim_cooldown_seconds": 600, "reclaim_max_per_run": 3, "guarantee_wait_seconds": 30, "guarantee_pass_seconds": 120}
+GROWTH_DEFAULTS = {"agent_guarantee_tokens": 163840, "agent_ceiling_tokens": 409600, "batch_reserve_tokens": 65536, "context_headroom_tokens": 32768, "context_start_extra_tokens": 65536, "context_grow_step_tokens": 65536, "growth_free_buffer_tokens": 81920, "compacted_context_tokens": 32768, "reclaim_cooldown_seconds": 600, "reclaim_max_per_run": 3, "guarantee_wait_seconds": 30, "guarantee_pass_seconds": 120}
 import pi_agent
 from opencode_agent import agent_config, clean_config_home, cloud_agent_config, parse_events, run_facts, worker_prompt as opencode_worker_prompt
 
@@ -2107,19 +2107,19 @@ class Broker:
         if not growing:
             return self.ledger_guaranteed(model_name) + int(budget) > int(pool)
         reserve = self.growth_knob("batch_reserve_tokens")
-        agents, others = self.ledger_split(model_name)
-        return agents + max(0, others - reserve) + int(budget) > int(pool) - reserve
+        held, batches = self.ledger_split(model_name)
+        return held + max(0, batches - reserve) + int(budget) > int(pool) - reserve
 
     def ledger_split(self, model_name=None):
-        agents = others = 0
+        held = batches = 0
         for seat in self.seats.values():
             if model_name is not None and seat.get("model") != model_name:
                 continue
-            if seat.get("guarantee") is not None:
-                agents += self.seat_budget(seat)
+            if seat.get("oneshot"):
+                batches += self.seat_budget(seat)
             else:
-                others += self.seat_budget(seat)
-        return agents, others
+                held += self.seat_budget(seat)
+        return held, batches
 
     def growth_frozen(self, model_name, pool, cap):
         head = next(iter(self.seat_queue.values()), None)
@@ -2441,7 +2441,7 @@ class Broker:
         head = next(iter(self.seat_queue))
         if not growing and self.growth_on():
             passable = self.growth_knob("guarantee_pass_seconds")
-            in_reserve = budget is not None and self.ledger_split(model)[1] + int(budget) <= self.growth_knob("batch_reserve_tokens")
+            in_reserve = oneshot and self.ledger_split(model)[1] + budget <= self.growth_knob("batch_reserve_tokens")
             head = next((name for name, item in self.seat_queue.items() if not (item.get("growing") and (in_reserve or now - item.get("since", now) < passable) and self.guarantee_short(item.get("budget"), pool, item.get("model"), True))), ticket)
         if len(self.seats) >= cap or head != ticket or (self.seat_queue[ticket]["rank"] != 0 and self.guarantee_short(budget, pool, model, growing)):
             return True
@@ -2655,6 +2655,8 @@ class Broker:
                 body["max_tokens"] = output_tokens
             call_id = uuid.uuid4().hex
             fresh_seat = self.seat_take(seat, ticket, lease["model_name"], lease_id, now_s, window=lease_limit if ledger else None, pinned=ledger and agent_seat, growth=fresh_growth)
+            if fresh_seat and ledger and requested_window is None and not body.get("tools") and not agent_seat:
+                self.seats[seat]["oneshot"] = True
             if fresh_seat and fresh_growth is not None and counted is not None:
                 self.seats[seat]["used"] = prompt_tokens
                 counted["context_headers"] = {"X-Context-Window": str(int(self.seats[seat]["window"]))}
@@ -4635,7 +4637,7 @@ async def gpu_status():
 
 @mcp.tool()
 async def gpu_agent_start(task: str, workspace: str, context_length: int | None = None, files: list[str] | None = None, test_command: str | None = None, idempotency_key: str | None = None, reasoning_level: str | None = None, context_mode: str | None = None, temperature: float | None = None, model: str | None = None):
-    """Start a local coding agent with the configured agent runner in an isolated Git worktree. Use it only where the project's instructions or the user ask for local agents. When the broker grows windows (gpu_status ledger.growth), leave context_length unset: it is only the agent's ceiling (409600 by default, never below the guarantee, 131072 by default), the agent starts small and grows while the pool has room. model defaults to the alias local (see gpu_status for its context limit). context_mode is fixed or remaining; without growth, omitted context_length gives the default window, one seat's share of the pool (gpu_status shows the pool). With a fixed context ledger, context_length is the agent's own fixed window: it is held from the agent's first call until it ends, other sessions cannot use it, the agent's harness compacts its history at about 85% of it, and a window larger than the pool is refused; take it from the task type's row in broker://guidance/levels rather than estimating tokens. Set reasoning_level to off, low, medium, or xhigh; default is medium, high and max are aliases for xhigh. off disables thinking; low, medium and xhigh select the model's low, high and xhigh reasoning effort (the broker does not cap thinking length). temperature (0 to 2) overrides sampling for every model call of the agent when set. All seats are shared: up to max_concurrency requests (gpu_status) decode at once, the rest wait, so independent agents can run in parallel. Prefix task with [ask] for a read-only answer. Use idempotency_key for safe retries; poll or cancel by job_id."""
+    """Start a local coding agent with the configured agent runner in an isolated Git worktree. Use it only where the project's instructions or the user ask for local agents. When the broker grows windows (gpu_status ledger.growth), leave context_length unset: it is only the agent's ceiling (409600 by default, never below the guarantee; gpu_status shows both), the agent starts small and grows while the pool has room. model defaults to the alias local (see gpu_status for its context limit). context_mode is fixed or remaining; without growth, omitted context_length gives the default window, one seat's share of the pool (gpu_status shows the pool). With a fixed context ledger, context_length is the agent's own fixed window: it is held from the agent's first call until it ends, other sessions cannot use it, the agent's harness compacts its history at about 85% of it, and a window larger than the pool is refused; take it from the task type's row in broker://guidance/levels rather than estimating tokens. Set reasoning_level to off, low, medium, or xhigh; default is medium, high and max are aliases for xhigh. off disables thinking; low, medium and xhigh select the model's low, high and xhigh reasoning effort (the broker does not cap thinking length). temperature (0 to 2) overrides sampling for every model call of the agent when set. All seats are shared: up to max_concurrency requests (gpu_status) decode at once, the rest wait, so independent agents can run in parallel. Prefix task with [ask] for a read-only answer. Use idempotency_key for safe retries; poll or cancel by job_id."""
     if not task.strip() or len(task) > 30000:
         raise HTTPException(422, "task must contain 1 to 30000 characters")
     return await broker.start_agent("Codex", task, workspace, context_length, files, test_command, idempotency_key, reasoning_level, context_mode, temperature=temperature, model=model)

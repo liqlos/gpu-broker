@@ -23,6 +23,7 @@ class GrowthTests(unittest.IsolatedAsyncioTestCase):
         broker = self.make(pool=pool, prompt=prompt)
         broker.config["context_growth"] = True
         broker.config["agent_runner"] = "pi"
+        broker.config["agent_guarantee_tokens"] = 128 * K
         broker.config.update(knobs)
         return broker
 
@@ -50,6 +51,15 @@ class GrowthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(exc.status_code, 409)
         self.assertEqual(exc.detail["limiting_factor"], "context_guarantee")
         self.assertEqual(broker.ledger_committed(), 9 * 74 * K)
+
+    async def test_the_default_guarantee_admits_seven_agents(self):
+        broker = self.grow_broker()
+        del broker.config["agent_guarantee_tokens"]
+        for index in range(7):
+            await self.turn(broker, self.agent(broker, f"a{index}"), 10 * K)
+        self.assertEqual(broker.ledger_guaranteed(), 7 * 160 * K)
+        exc = await self.turn_refused(broker, self.agent(broker, "a7"), 10 * K)
+        self.assertEqual(exc.detail["limiting_factor"], "context_guarantee")
 
     async def test_an_agent_is_admitted_with_its_start_window_not_its_ceiling(self):
         broker = self.grow_broker()
@@ -336,14 +346,34 @@ class GrowthTests(unittest.IsolatedAsyncioTestCase):
         self.lease(broker, "batch", None)
         await self.call(broker, "batch", seat="item", body={"messages": [{"role": "user", "content": "x"}], "max_tokens": 1000})
 
-    async def test_sessions_inside_the_batch_reserve_do_not_cost_agents_their_guarantee(self):
-        broker = self.grow_broker(pool=320 * K)
-        self.lease(broker, "chat", 60 * K)
+    async def test_batch_items_inside_the_reserve_do_not_cost_agents_their_guarantee(self):
+        broker = self.grow_broker(pool=330 * K)
         broker.client = TokenClient(10 * K)
-        await self.call(broker, "chat", seat="talk", body={"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "function", "function": {"name": "f"}}], "max_tokens": 1000})
-        await self.turn(broker, self.agent(broker, "a", pool=320 * K), 10 * K)
-        await self.turn(broker, self.agent(broker, "b", pool=320 * K), 10 * K)
-        self.assertEqual(broker.ledger_split("qwen3.8-27b"), (256 * K, 60 * K))
+        body = {"messages": [{"role": "user", "content": "x"}], "max_tokens": 1000}
+        for item in ("i1", "i2", "i3"):
+            self.lease(broker, item, None)
+            await broker.reserve_inference(item, dict(body), "chat/completions", counted={}, seat_key=item)
+        await self.turn(broker, self.agent(broker, "a", pool=330 * K), 10 * K)
+        await self.turn(broker, self.agent(broker, "b", pool=330 * K), 10 * K)
+        held, batches = broker.ledger_split("qwen3.8-27b")
+        self.assertEqual(held, 256 * K)
+        self.assertGreater(batches, 30 * K)
+
+    async def test_with_the_owner_in_session_a_batch_item_still_passes_a_long_guarantee_wait(self):
+        broker = self.grow_broker()
+        self.lease(broker, "owner", 256 * K)
+        broker.db.execute("UPDATE leases SET owner='OpenCode owner' WHERE id='owner'")
+        broker.client = TokenClient(10 * K)
+        await self.call(broker, "owner", seat="owner", body={"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "function", "function": {"name": "f"}}], "max_tokens": 1000})
+        for index in range(7):
+            await self.turn(broker, self.agent(broker, f"a{index}"), 10 * K)
+        exc = await self.turn_refused(broker, self.agent(broker, "a7"), 10 * K, leave=False)
+        self.assertEqual(exc.detail["limiting_factor"], "context_guarantee")
+        for item in broker.seat_queue.values():
+            item["since"] -= 600
+        self.lease(broker, "batch", None)
+        broker.client = TokenClient(10 * K)
+        await self.call(broker, "batch", seat="item", body={"messages": [{"role": "user", "content": "x"}], "max_tokens": 1000})
 
     async def test_proactive_reclaim_keeps_its_targets(self):
         broker = self.grow_broker(pool=700 * K)
