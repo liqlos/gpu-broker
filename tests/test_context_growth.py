@@ -325,6 +325,7 @@ class GrowthTextTests(unittest.TestCase):
         text = app._mcp_instructions(hardware)
         self.assertIn("context_length is only that ceiling (default 409600)", text)
         self.assertIn("do not plan around an agent count", text)
+        self.assertIn("only where the project's instructions or the user ask for them", text)
         self.assertNotIn("task type's row", text)
         hardware["growth"] = False
         self.assertIn("task type's row", app._mcp_instructions(hardware))
