@@ -6,10 +6,10 @@ P=[("fixed215",dict(policy="fixed")),("fixed128",dict(policy="fixed",FIX=131072)
 for m in (80,96,128,160,200):
     for c in (256,320,400): P.append((f"M{m}C{c}",dict(policy="hard",M=m*K,C=c*K)))
 jobs=[]
-for curve in ("pess","mid","opt"):
+for curve in ("pess","mid"):
     for rw in (0,120,300,600):
         for name,kw in P: jobs.append((name,curve,rw,"sat",dict(kw,curve=curve,rework=rw,sat=True)))
-for curve in ("pess","mid","opt"):
+for curve in ("pess","mid"):
     for load in (1,2):
         for name,kw in P: jobs.append((name,curve,0,f"x{load}",dict(kw,curve=curve,load=load)))
 def go(j):
