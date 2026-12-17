@@ -53,6 +53,33 @@ class GrowthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(exc.detail["limiting_factor"], "context_guarantee")
         self.assertEqual(broker.ledger_committed(), 9 * 74 * K)
 
+    async def test_a_direct_tool_session_grows_from_a_small_guarantee(self):
+        broker = self.grow_broker(session_default_context_tokens=199680)
+        lease_id = self.lease(broker, "owner")
+        counted = await self.turn(broker, lease_id, 10 * K)
+        seat = broker.seats[lease_id]
+        self.assertEqual((seat["window"], seat["guarantee"], seat["ceiling"]), (74 * K, 64 * K, 195 * K))
+        self.assertEqual(counted["window"], 74 * K)
+        self.assertFalse(seat.get("pinned"))
+        await self.turn(broker, lease_id, 120 * K)
+        self.assertEqual(seat["window"], 184 * K)
+        await self.turn(broker, lease_id, 160 * K)
+        self.assertEqual(seat["window"], 195 * K)
+        exc = await self.turn_refused(broker, lease_id, 196 * K)
+        self.assertEqual(exc.status_code, 400)
+        self.assertEqual(exc.detail["code"], "context_length_exceeded")
+
+    async def test_seven_default_agents_run_beside_a_direct_tool_session(self):
+        broker = self.grow_broker(session_default_context_tokens=199680)
+        del broker.config["agent_guarantee_tokens"]
+        await self.turn(broker, self.lease(broker, "owner"), 10 * K)
+        for index in range(7):
+            await self.turn(broker, self.agent(broker, f"a{index}"), 10 * K)
+        self.assertEqual(broker.ledger_guaranteed(), 64 * K + 7 * 160 * K)
+        exc = await self.turn_refused(broker, self.agent(broker, "a7"), 10 * K)
+        self.assertEqual(exc.detail["limiting_factor"], "context_guarantee")
+        self.assertEqual(sum(1 for key, seat in broker.seats.items() if seat.get("guarantee") and key in set(broker.agent_leases.values())), 7)
+
     async def test_the_default_guarantee_admits_seven_agents(self):
         broker = self.grow_broker()
         del broker.config["agent_guarantee_tokens"]

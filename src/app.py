@@ -65,7 +65,7 @@ class EngineBusy(Exception):
 
 QUEUE_LIMITS = ("conversation_seats", "context_pool", "context_guarantee", "seat_window_busy", "engine_busy_protected", "max_num_seqs", "measured_kv_capacity", "owner_priority", "lease_sequence_limit")
 WAITABLE_LIMITS = ("seat_window_busy", "measured_kv_capacity", "max_num_seqs", "owner_priority", "lease_sequence_limit", "conversation_seats", "context_pool", "context_guarantee", "guarantee_growth", "engine_busy_protected")
-GROWTH_DEFAULTS = {"agent_guarantee_tokens": config_loader.AGENT_GUARANTEE_TOKENS, "agent_ceiling_tokens": 409600, "batch_reserve_tokens": 65536, "context_headroom_tokens": 32768, "context_start_extra_tokens": 65536, "context_grow_step_tokens": 65536, "growth_free_buffer_tokens": 81920, "compacted_context_tokens": 32768, "reclaim_cooldown_seconds": 600, "reclaim_max_per_run": 3, "guarantee_wait_seconds": 30, "guarantee_pass_seconds": 120}
+GROWTH_DEFAULTS = {"agent_guarantee_tokens": config_loader.AGENT_GUARANTEE_TOKENS, "agent_ceiling_tokens": 409600, "session_guarantee_tokens": 65536, "batch_reserve_tokens": 65536, "context_headroom_tokens": 32768, "context_start_extra_tokens": 65536, "context_grow_step_tokens": 65536, "growth_free_buffer_tokens": 81920, "compacted_context_tokens": 32768, "reclaim_cooldown_seconds": 600, "reclaim_max_per_run": 3, "guarantee_wait_seconds": 30, "guarantee_pass_seconds": 120}
 import pi_agent
 from opencode_agent import agent_config, clean_config_home, cloud_agent_config, parse_events, run_facts, worker_prompt as opencode_worker_prompt
 
@@ -2064,8 +2064,9 @@ class Broker:
                 snapshot["agent_guarantee_tokens"] = self.growth_knob("agent_guarantee_tokens")
                 snapshot["agent_ceiling_tokens"] = self.growth_knob("agent_ceiling_tokens")
                 now = time.monotonic()
-                running = sum(1 for seat in self.seats.values() if seat.get("model") == model_name and seat.get("guarantee"))
-                waiting = sum(1 for item in self.seat_queue.values() if item.get("growing") and item.get("model") in (None, model_name))
+                agent_keys = set(getattr(self, "agent_leases", {}).values())
+                running = sum(1 for key, seat in self.seats.items() if seat.get("model") == model_name and seat.get("guarantee") and key in agent_keys)
+                waiting = sum(1 for item in self.seat_queue.values() if item.get("growing") and item.get("model") in (None, model_name) and item.get("key") in agent_keys)
                 runs = sorted(self.__dict__.get("_agent_runs", ()))
                 snapshot["agents_running"] = running
                 snapshot["agents_waiting"] = waiting
@@ -2120,6 +2121,12 @@ class Broker:
             guarantee = max(2048, min(guarantee, self.ledger_floor(int(pool) - self.growth_knob("batch_reserve_tokens"))))
         start = min(ceiling, max(2048, self.ledger_round(int(prompt_estimate or 0) + self.growth_knob("context_start_extra_tokens"))))
         return {"guarantee": guarantee, "ceiling": ceiling, "start": start, "largest": self.ledger_floor(int(largest)), "explicit": explicit}
+
+    def session_growth_profile(self, limits, pool, prompt_tokens):
+        ceiling = self.ledger_floor(self.session_default_window(limits, pool))
+        guarantee = min(ceiling, self.ledger_round(self.growth_knob("session_guarantee_tokens")))
+        start = min(ceiling, max(guarantee, self.ledger_round(int(prompt_tokens) + self.growth_knob("context_start_extra_tokens"))))
+        return {"guarantee": guarantee, "ceiling": ceiling, "start": start, "largest": ceiling, "explicit": True}
 
     def seat_budget(self, seat):
         return int(seat["guarantee"]) if seat.get("guarantee") else int(seat.get("committed") or 0)
@@ -2549,7 +2556,7 @@ class Broker:
         seat = self.seats.pop(key, None)
         if seat is not None:
             self.seat_forget(key)
-            if seat.get("guarantee"):
+            if seat.get("guarantee") and seat.get("pinned"):
                 self.__dict__.setdefault("_agent_runs", collections.deque(maxlen=20)).append(max(0.0, time.monotonic() - float(seat.get("since", time.monotonic()))))
             self.event(None, "SEAT_RELEASED", seat=key)
             self.usage_seat_event("released", key, seat, time.monotonic())
@@ -2606,6 +2613,8 @@ class Broker:
         held = self.seats.get(seat)
         requested_window = (counted or {}).get("seat_window")
         growth = self.agent_growth.get(lease_id) if ledger and agent_seat and seat == lease_id and self.growth_on() else None
+        if growth is None and ledger and held is None and not agent_seat and requested_window is None and body.get("tools") and not (lease["context_mode"] == "fixed" and lease["context_length"]) and self.growth_on():
+            growth = self.session_growth_profile(limits, kv_capacity, prompt_tokens)
         if growth is not None and held is None and not growth.get("explicit", True) and prompt_tokens + self.growth_knob("context_headroom_tokens") > int(growth["ceiling"]):
             growth = dict(growth, ceiling=min(int(growth.get("largest") or growth["ceiling"]), self.ledger_round(prompt_tokens + self.growth_knob("context_headroom_tokens"))))
         if ledger:
@@ -4570,7 +4579,7 @@ def _mcp_instructions(hardware, extra=""):
             f"A local agent's window grows: it starts at its prompt plus {hardware['start_extra']} tokens, is guaranteed {hardware['guarantee']} tokens, and grows in steps while the pool has room, up to its ceiling. When a waiting session needs room, an agent above its guarantee compacts at its next turn. "
             f"context_length is only that ceiling (default {hardware['agent_window']}); leave it unset unless the task is known to need more, and never set it lower. The guarantees decide how many agents run at once, so do not plan around an agent count: "
             "where local agents are in use, submit every task that is ready and does not touch the files or decisions of running or queued ones (chain or merge the ones that do), give tasks on the critical path first, stop submitting while about 6 finished results (a starting value) wait for your review, and treat a queue wait as normal rather than cancelling or restarting. gpu_status shows how many agents run and wait. "
-            "A direct client picks its window with the header X-Context-Window: N or the base URL /ctx/N/v1 (whose /models reports N as the window); without one, a session with tools gets the window GET /v1/models reports as context_length, and a request without tools a window sized to its prompt and reply. "
+            f"A direct client picks its window with the header X-Context-Window: N or the base URL /ctx/N/v1 (whose /models reports N as the window); without one, a session with tools starts at its prompt plus {hardware['start_extra']} tokens and grows up to the window GET /v1/models reports as context_length (a 400 context_length_exceeded means compact and retry), and a request without tools gets a window sized to its prompt and reply. "
             "A request whose prompt plus reply exceeds its own window gets HTTP 400 context_length_exceeded (OpenAI format); when only the reply does not fit, max_tokens is lowered to the room left. "
             if hardware.get("growth") else
             "Context is a ledger over one pool per loaded model: every session and agent holds a fixed window of its own, set when it takes a seat and kept until it ends, and the windows together never exceed the pool. "
