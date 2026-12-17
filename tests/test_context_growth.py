@@ -245,6 +245,63 @@ class GrowthTests(unittest.IsolatedAsyncioTestCase):
         broker.seat_drop(lease_id)
         self.assertEqual(broker.db.execute("SELECT COUNT(*) FROM seat_windows").fetchone()[0], 0)
 
+    def owner_lease(self, broker, name):
+        broker.db.execute("INSERT INTO leases(id,owner,kind,model_name,requested_agents,context_length,expires,state,created,updated,context_mode) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (name, "OpenCode owner", "agent", "qwen3.8-27b", 1, None, 9999999999, "active", 1, 1, "remaining"))
+        return name
+
+    async def test_the_owner_is_admitted_on_room_even_when_nine_agents_hold_every_guarantee(self):
+        broker = self.grow_broker()
+        for index in range(9):
+            await self.turn(broker, self.agent(broker, f"a{index}"), 10 * K)
+        owner = self.owner_lease(broker, "owner")
+        broker.client = TokenClient(10 * K)
+        await self.call(broker, owner, seat="session:owner", window=256 * K)
+        self.assertEqual(broker.seats["session:owner"]["window"], 256 * K)
+        self.assertGreater(broker.ledger_guaranteed(), POOL - 64 * K)
+        exc = await self.turn_refused(broker, self.agent(broker, "late"), 10 * K)
+        self.assertEqual(exc.detail["limiting_factor"], "context_guarantee")
+
+    async def test_an_owner_short_of_room_freezes_growth_and_gets_room_from_targets(self):
+        broker = self.grow_broker(pool=700 * K)
+        first = self.agent(broker, "a", pool=700 * K)
+        await self.turn(broker, first, 10 * K)
+        await self.turn(broker, first, 300 * K)
+        broker.seats[first]["inflight"] = 1
+        owner = self.owner_lease(broker, "owner")
+        broker.client = TokenClient(10 * K)
+        counted = {"seat_window": 400 * K}
+        with self.assertRaises(HTTPException) as caught:
+            await broker.reserve_inference(owner, dict(BODY), "chat/completions", counted=counted, seat_key="session:owner")
+        self.assertEqual(caught.exception.detail["limiting_factor"], "context_pool")
+        self.assertIsNotNone(broker.seats[first]["target"])
+        self.assertTrue(broker.growth_frozen("qwen3.8-27b", 700 * K, 32))
+
+    async def test_a_waiting_batch_item_neither_freezes_growth_nor_takes_room_from_agents(self):
+        broker = self.grow_broker(pool=500 * K)
+        first = self.agent(broker, "a", pool=500 * K)
+        await self.turn(broker, first, 10 * K)
+        await self.turn(broker, first, 300 * K)
+        self.assertEqual(broker.seats[first]["window"], 364 * K)
+        broker.seats[first]["inflight"] = 1
+        self.lease(broker, "batch", None)
+        broker.client = TokenClient(200 * K)
+        counted = {}
+        with self.assertRaises(HTTPException) as caught:
+            await broker.reserve_inference("batch", {"messages": [{"role": "user", "content": "x"}], "max_tokens": 1000}, "chat/completions", counted=counted, seat_key="item")
+        self.assertEqual(caught.exception.detail["limiting_factor"], "context_pool")
+        self.assertTrue(next(iter(broker.seat_queue.values()))["oneshot"])
+        self.assertIsNone(broker.seats[first]["target"])
+        self.assertFalse(broker.growth_frozen("qwen3.8-27b", 500 * K, 32))
+
+    async def test_a_restored_growing_seat_stays_fixed_once_the_flag_is_off(self):
+        broker = self.grow_broker()
+        lease_id = self.agent(broker, "a")
+        await self.turn(broker, lease_id, 10 * K)
+        broker.config["context_growth"] = False
+        broker.client = TokenClient(60 * K)
+        await self.call(broker, lease_id)
+        self.assertEqual(broker.seats[lease_id]["window"], 74 * K)
+
     async def test_opencode_agents_keep_fixed_windows_even_with_the_flag(self):
         broker = self.grow_broker()
         broker.config["agent_runner"] = "opencode"

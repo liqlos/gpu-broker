@@ -2107,9 +2107,9 @@ class Broker:
 
     def growth_frozen(self, model_name, pool, cap):
         head = next(iter(self.seat_queue.values()), None)
-        if head is None or head.get("model") not in (None, model_name) or not head.get("window") or len(self.seats) >= cap:
+        if head is None or head.get("oneshot") or head.get("model") not in (None, model_name) or not head.get("window") or len(self.seats) >= cap:
             return False
-        if self.guarantee_short(head.get("budget") or head["window"], pool, model_name, head.get("growing", False)):
+        if head["rank"] != 0 and self.guarantee_short(head.get("budget") or head["window"], pool, model_name, head.get("growing", False)):
             return False
         return self.seat_short(head["window"], pool, model_name)
 
@@ -2390,26 +2390,27 @@ class Broker:
     def seat_short(self, tokens, pool, model_name=None):
         return pool is not None and self.ledger_committed(model_name) + int(tokens) > int(pool)
 
-    def seat_blocked(self, key, ticket, cap, now, queue=True, front=False, tokens=0, pool=None, model=None, budget=None, growing=False):
+    def seat_blocked(self, key, ticket, cap, now, queue=True, front=False, tokens=0, pool=None, model=None, budget=None, growing=False, oneshot=False):
         self.seat_purge(now)
         if key in self.seats:
             self.seat_queue.pop(ticket, None)
             return False
         budget = int(tokens) if budget is None else int(budget)
         if not queue:
-            return len(self.seats) >= cap or bool(self.seat_queue) or self.seat_short(tokens, pool, model) or self.guarantee_short(budget, pool, model, growing)
+            return len(self.seats) >= cap or bool(self.seat_queue) or self.seat_short(tokens, pool, model) or (not front and self.guarantee_short(budget, pool, model, growing))
         if ticket not in self.seat_queue:
             returning = self.seat_returning.pop(key, None) is not None
-            self.seat_queue[ticket] = {"key": key, "seen": now, "rank": 0 if front else 1 if returning else 2, "window": int(tokens) if pool is not None else None, "model": model, "budget": budget, "growing": growing}
+            self.seat_queue[ticket] = {"key": key, "seen": now, "rank": 0 if front else 1 if returning else 2, "window": int(tokens) if pool is not None else None, "model": model, "budget": budget, "growing": growing, "oneshot": oneshot}
             ordered = sorted(self.seat_queue.items(), key=lambda entry: entry[1]["rank"])
             self.seat_queue.clear()
             self.seat_queue.update(ordered)
         self.seat_queue[ticket]["seen"] = now
         head = next(iter(self.seat_queue))
-        if len(self.seats) >= cap or head != ticket or self.guarantee_short(budget, pool, model, growing):
+        if len(self.seats) >= cap or head != ticket or (self.seat_queue[ticket]["rank"] != 0 and self.guarantee_short(budget, pool, model, growing)):
             return True
         if self.seat_short(tokens, pool, model):
-            self.reclaim_room(model, self.ledger_committed(model) + int(tokens) - int(pool), now)
+            if not oneshot:
+                self.reclaim_room(model, self.ledger_committed(model) + int(tokens) - int(pool), now)
             return self.seat_short(tokens, pool, model)
         return False
 
@@ -2529,7 +2530,7 @@ class Broker:
             if ledger and held is not None and held.get("window"):
                 lease_limit = int(held["window"])
             resize = None
-            growing_seat = ledger and held is not None and bool(held.get("guarantee"))
+            growing_seat = ledger and held is not None and bool(held.get("guarantee")) and self.growth_on()
             if growing_seat:
                 lease_limit, resize = self.seat_resize(seat, held, prompt_tokens, output_tokens * choices, kv_capacity, self.seat_cap(limits), time.monotonic())
             if counted is not None:
@@ -2564,7 +2565,7 @@ class Broker:
             seat_use = prompt_tokens + output_tokens * choices
             seat_inflight = sum(int(item.get("seat_tokens") or 0) for item in active if item.get("seat") == seat) if ledger else 0
             fresh_growth = growth if held is None else None
-            seat_blocked = self.seat_blocked(seat, ticket, self.seat_cap(limits), now_s, queue=counted is not None, front=lease["owner"] == "OpenCode owner", tokens=seat_tokens, pool=seat_pool, model=lease["model_name"], budget=fresh_growth["guarantee"] if fresh_growth else None, growing=fresh_growth is not None)
+            seat_blocked = self.seat_blocked(seat, ticket, self.seat_cap(limits), now_s, queue=counted is not None, front=lease["owner"] == "OpenCode owner", tokens=seat_tokens, pool=seat_pool, model=lease["model_name"], budget=fresh_growth["guarantee"] if fresh_growth else None, growing=fresh_growth is not None, oneshot=ledger and held is None and requested_window is None and not body.get("tools") and not agent_seat)
             if resize == "target":
                 limiting_factor = "lease_context"
             elif resize == "wait":
