@@ -1,6 +1,7 @@
 import asyncio
 from typing import Literal
 import codecs
+import collections
 import contextlib
 import copy
 import hashlib
@@ -2054,6 +2055,21 @@ class Broker:
                 snapshot["guarantee_limit_tokens"] = None if kv_capacity is None else int(kv_capacity) - self.growth_knob("batch_reserve_tokens")
                 snapshot["agent_guarantee_tokens"] = self.growth_knob("agent_guarantee_tokens")
                 snapshot["agent_ceiling_tokens"] = self.growth_knob("agent_ceiling_tokens")
+                now = time.monotonic()
+                running = sum(1 for seat in self.seats.values() if seat.get("model") == model_name and seat.get("guarantee"))
+                waiting = sum(1 for item in self.seat_queue.values() if item.get("growing") and item.get("model") in (None, model_name))
+                runs = sorted(self.__dict__.get("_agent_runs", ()))
+                snapshot["agents_running"] = running
+                snapshot["agents_waiting"] = waiting
+                snapshot["forced_compactions_15m"] = self.compactions_recent(now)
+                snapshot["expected_start_seconds"] = int(runs[len(runs) // 2] / max(1, running) * waiting) if runs and waiting else None
+                warnings = []
+                if kv_capacity:
+                    for holder in snapshot["holders"]:
+                        seat = self.seats[holder["seat"]]
+                        if not seat.get("guarantee") and not seat.get("oneshot") and int(seat.get("committed") or 0) * 100 > 35 * int(kv_capacity):
+                            warnings.append(f"session {holder['seat']} holds {int(seat['committed'])} of {int(kv_capacity)} pool tokens; agents wait for room")
+                snapshot["warnings"] = warnings
         return snapshot
 
     def ledger_on(self):
@@ -2087,13 +2103,14 @@ class Broker:
         return self.__dict__.setdefault("_agent_growth", {})
 
     def growth_profile(self, ceiling, largest, prompt_estimate=0, pool=None):
+        explicit = bool(ceiling)
         guarantee = self.ledger_round(self.growth_knob("agent_guarantee_tokens"))
         ceiling = self.ledger_floor(min(int(largest), max(int(ceiling or self.growth_knob("agent_ceiling_tokens")), guarantee)))
         guarantee = min(guarantee, ceiling)
         if pool is not None:
             guarantee = max(2048, min(guarantee, self.ledger_floor(int(pool) - self.growth_knob("batch_reserve_tokens"))))
         start = min(ceiling, max(2048, self.ledger_round(int(prompt_estimate or 0) + self.growth_knob("context_start_extra_tokens"))))
-        return {"guarantee": guarantee, "ceiling": ceiling, "start": start}
+        return {"guarantee": guarantee, "ceiling": ceiling, "start": start, "largest": self.ledger_floor(int(largest)), "explicit": explicit}
 
     def seat_budget(self, seat):
         return int(seat["guarantee"]) if seat.get("guarantee") else int(seat.get("committed") or 0)
@@ -2175,15 +2192,30 @@ class Broker:
         if sum(item[0] for item in candidates) < rest:
             return
         step = self.growth_knob("context_grow_step_tokens")
-        for excess, key, seat in sorted(candidates, key=lambda item: item[0], reverse=True):
+        idle_limit = float(self.config.get("seat_strike_idle_seconds", 120))
+        for excess, key, seat in sorted(candidates, key=lambda item: (item[0], now - item[2].get("last", now)), reverse=True):
             if rest <= 0:
                 break
             take = min(excess, self.ledger_round(max(rest, step)))
-            seat["target"] = int(seat["window"]) - take
-            seat["target_at"] = now
+            if seat["inflight"] == 0 and now - seat.get("last", now) >= idle_limit:
+                self.seat_set_window(key, seat, int(seat["window"]) - take, "strike")
+                seat["reclaims"] = seat.get("reclaims", 0) + 1
+                seat["reclaimed_at"] = now
+                self.note_compaction(now)
+                self.seat_save(key, seat)
+            else:
+                seat["target"] = int(seat["window"]) - take
+                seat["target_at"] = now
+                self.event(seat.get("lease_id"), "SEAT_TARGET", seat=key, window=int(seat["window"]), target=seat["target"], reclaims=seat.get("reclaims", 0))
+                self.seat_save(key, seat)
             rest -= take
-            self.event(seat.get("lease_id"), "SEAT_TARGET", seat=key, window=int(seat["window"]), target=seat["target"], reclaims=seat.get("reclaims", 0))
-            self.seat_save(key, seat)
+
+    def note_compaction(self, now):
+        history = self.__dict__.setdefault("_compactions", collections.deque(maxlen=512))
+        history.append(now)
+
+    def compactions_recent(self, now, window=900.0):
+        return sum(1 for moment in self.__dict__.get("_compactions", ()) if now - moment <= window)
 
     def drop_stale_targets(self, now):
         if any(not item.get("oneshot") for item in self.seat_queue.values()):
@@ -2203,12 +2235,23 @@ class Broker:
         headroom = self.growth_knob("context_headroom_tokens")
         step_min = self.growth_knob("context_grow_step_tokens")
         target = seat.get("target")
-        if target is not None:
-            if prompt_tokens + headroom > target:
+        if target is not None and prompt_tokens + headroom > target:
+            seat["target_hits"] = seat.get("target_hits", 0) + 1
+            if seat["target_hits"] < 2:
                 return target, "target"
+            seat["target"] = None
+            seat["target_hits"] = 0
+            seat["reclaims"] = seat.get("reclaims", 0) + 1
+            seat["reclaimed_at"] = now
+            self.note_compaction(now)
+            self.event(seat.get("lease_id"), "SEAT_TARGET_ABANDONED", seat=key, window=window, target=target, prompt=prompt_tokens)
+            target = None
+        if target is not None:
+            seat["target_hits"] = 0
             seat["target"] = None
             seat["reclaims"] = seat.get("reclaims", 0) + 1
             seat["reclaimed_at"] = now
+            self.note_compaction(now)
             window = self.seat_set_window(key, seat, target, "target")
         used = int(seat.get("used") or 0)
         if used - prompt_tokens >= step_min and window - self.ledger_round(prompt_tokens + 2 * headroom) >= step_min:
@@ -2247,13 +2290,14 @@ class Broker:
         seat.pop("waiting_since", None)
         seat.pop("needs_room", None)
         seat["guarantee_misses"] = seat.get("guarantee_misses", 0) + 1
+        self.note_compaction(now)
         self.event(seat.get("lease_id"), "SEAT_GUARANTEE_MISSED", seat=key, window=window, prompt=prompt_tokens)
         return window, "full"
 
     def seat_save(self, key, seat):
         if not seat.get("pinned"):
             return
-        state = {name: seat.get(name) for name in ("window", "guarantee", "ceiling", "start", "used", "target", "reclaims")}
+        state = {name: seat.get(name) for name in ("window", "guarantee", "ceiling", "start", "largest", "explicit", "used", "target", "reclaims")}
         reclaimed = seat.get("reclaimed_at")
         state["reclaimed_ago"] = None if reclaimed is None else time.monotonic() - reclaimed
         self.db.execute("INSERT INTO seat_windows(seat,model_name,lease_id,state,updated) VALUES(?,?,?,?,?) ON CONFLICT(seat) DO UPDATE SET model_name=excluded.model_name,lease_id=excluded.lease_id,state=excluded.state,updated=excluded.updated", (key, seat.get("model"), seat.get("lease_id"), json.dumps(state), time.time()))
@@ -2270,12 +2314,12 @@ class Broker:
             state = json.loads(row["state"])
             seat = {"inflight": 0, "last": now, "since": now, "model": row["model_name"], "lease_id": row["lease_id"], "pinned": True, "window": int(state["window"]), "committed": self.ledger_round(state["window"])}
             if state.get("guarantee"):
-                seat.update(guarantee=int(state["guarantee"]), ceiling=int(state["ceiling"]), start=int(state["start"]), used=int(state.get("used") or 0), target=state.get("target"), reclaims=int(state.get("reclaims") or 0))
+                seat.update(guarantee=int(state["guarantee"]), ceiling=int(state["ceiling"]), start=int(state["start"]), largest=int(state.get("largest") or state["ceiling"]), explicit=bool(state.get("explicit", True)), used=int(state.get("used") or 0), target=state.get("target"), reclaims=int(state.get("reclaims") or 0))
                 if state.get("reclaimed_ago") is not None:
                     seat["reclaimed_at"] = now - float(state["reclaimed_ago"])
                 if state.get("target") is not None:
                     seat["target_at"] = now
-                self.agent_growth[row["lease_id"]] = {"guarantee": seat["guarantee"], "ceiling": seat["ceiling"], "start": seat["start"]}
+                self.agent_growth[row["lease_id"]] = {"guarantee": seat["guarantee"], "ceiling": seat["ceiling"], "start": seat["start"], "largest": seat["largest"], "explicit": seat["explicit"]}
             self.seats[row["seat"]] = seat
             self.event(row["lease_id"], "SEAT_RESTORED", seat=row["seat"], window=seat["window"], guarantee=seat.get("guarantee"))
 
@@ -2472,7 +2516,7 @@ class Broker:
             seat["window"] = int(window)
             seat["committed"] = self.ledger_round(window)
         if fresh and growth is not None and window is not None:
-            seat.update(guarantee=int(growth["guarantee"]), ceiling=int(growth["ceiling"]), start=int(growth["start"]), used=0, target=None, reclaims=0)
+            seat.update(guarantee=int(growth["guarantee"]), ceiling=int(growth["ceiling"]), start=int(growth["start"]), largest=int(growth.get("largest") or growth["ceiling"]), explicit=bool(growth.get("explicit", True)), used=0, target=None, reclaims=0)
         if pinned:
             seat["pinned"] = True
         if fresh:
@@ -2492,6 +2536,8 @@ class Broker:
         seat = self.seats.pop(key, None)
         if seat is not None:
             self.seat_forget(key)
+            if seat.get("guarantee"):
+                self.__dict__.setdefault("_agent_runs", collections.deque(maxlen=20)).append(max(0.0, time.monotonic() - float(seat.get("since", time.monotonic()))))
             self.event(None, "SEAT_RELEASED", seat=key)
             self.usage_seat_event("released", key, seat, time.monotonic())
             self.notify_session_end(seat["model"], key)
@@ -2547,6 +2593,8 @@ class Broker:
         held = self.seats.get(seat)
         requested_window = (counted or {}).get("seat_window")
         growth = self.agent_growth.get(lease_id) if ledger and agent_seat and seat == lease_id and self.growth_on() else None
+        if growth is not None and held is None and not growth.get("explicit", True) and prompt_tokens + self.growth_knob("context_headroom_tokens") > int(growth["ceiling"]):
+            growth = dict(growth, ceiling=min(int(growth.get("largest") or growth["ceiling"]), self.ledger_round(prompt_tokens + self.growth_knob("context_headroom_tokens"))))
         if ledger:
             if held is not None and held.get("window"):
                 lease_limit = int(held["window"])
@@ -2567,6 +2615,8 @@ class Broker:
             if ledger and held is not None and held.get("window"):
                 lease_limit = int(held["window"])
             resize = None
+            if ledger and self.growth_on() and self.ledger_committed(lease["model_name"]) > int(kv_capacity):
+                self.reclaim_room(lease["model_name"], self.ledger_committed(lease["model_name"]) - int(kv_capacity), time.monotonic(), exclude=seat)
             growing_seat = ledger and held is not None and bool(held.get("guarantee")) and self.growth_on()
             if growing_seat:
                 lease_limit, resize = self.seat_resize(seat, held, prompt_tokens, output_tokens * choices, kv_capacity, self.seat_cap(limits), time.monotonic())
@@ -3760,6 +3810,8 @@ class Broker:
         model = await self.model(model_name)
         limits = self.backend_limits(model)
         pool = await self.kv_capacity_tokens(model)
+        if int(pool) - self.growth_knob("batch_reserve_tokens") < 2048:
+            raise RuntimeError(f"the KV pool of {int(pool)} tokens is too small to guarantee any agent window beside the {self.growth_knob('batch_reserve_tokens')}-token batch reserve")
         return self.growth_profile(ceiling, self.ledger_largest(limits["max-model-len"], pool), prompt_estimate, pool)
 
     async def wait_agent_seat(self, agent_id, lease_id, model_name, lease_ttl, context_length=None, growth=None):

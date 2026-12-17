@@ -2,6 +2,7 @@ import json
 import tempfile
 import time
 import unittest
+from unittest.mock import AsyncMock, MagicMock
 from pathlib import Path
 
 import pi_agent
@@ -184,6 +185,73 @@ class GrowthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(broker.seats[first]["reclaims"], 1)
         await self.turn(broker, head, 300 * K)
         self.assertIn(head, broker.seats)
+
+    async def test_a_prompt_above_the_default_ceiling_raises_the_ceiling_but_not_an_explicit_one(self):
+        broker = self.grow_broker(pool=900 * K)
+        lease_id = self.lease(broker, "a", None)
+        broker.agent_leases["job-a"] = lease_id
+        broker.agent_growth[lease_id] = broker.growth_profile(None, 900 * K, 10 * K, 900 * K) | {"ceiling": 160 * K}
+        await self.turn(broker, lease_id, 200 * K)
+        self.assertEqual(broker.seats[lease_id]["ceiling"], 232 * K)
+        self.assertEqual(broker.seats[lease_id]["window"], 232 * K)
+        explicit = self.agent(broker, "b", ceiling=160 * K, pool=900 * K)
+        exc = await self.turn_refused(broker, explicit, 200 * K)
+        self.assertEqual(exc.status_code, 400)
+
+    async def test_an_idle_holder_above_its_guarantee_is_struck_at_once_without_a_target(self):
+        broker = self.grow_broker(pool=700 * K)
+        first = self.agent(broker, "a", pool=700 * K)
+        await self.turn(broker, first, 10 * K)
+        await self.turn(broker, first, 300 * K)
+        broker.seats[first]["last"] -= 200
+        head = self.agent(broker, "b", pool=700 * K)
+        await self.turn(broker, head, 300 * K)
+        self.assertIn(head, broker.seats)
+        self.assertIsNone(broker.seats[first]["target"])
+        self.assertLess(broker.seats[first]["window"], 364 * K)
+        self.assertEqual(broker.seats[first]["reclaims"], 1)
+
+    async def test_a_second_400_for_the_same_target_abandons_it(self):
+        broker = self.grow_broker(pool=700 * K)
+        first = self.agent(broker, "a", pool=700 * K)
+        await self.turn(broker, first, 10 * K)
+        await self.turn(broker, first, 300 * K)
+        broker.seats[first]["inflight"] = 1
+        head = self.agent(broker, "b", pool=700 * K)
+        await self.turn_refused(broker, head, 300 * K, leave=False)
+        self.assertIsNotNone(broker.seats[first]["target"])
+        broker.seats[first]["inflight"] = 0
+        exc = await self.turn_refused(broker, first, 300 * K)
+        self.assertEqual(exc.status_code, 400)
+        await self.turn_refused(broker, head, 300 * K, leave=False)
+        exc = await self.turn(broker, first, 300 * K)
+        self.assertIsNone(broker.seats[first]["target"])
+        self.assertEqual(broker.seats[first]["reclaims"], 1)
+
+    async def test_status_shows_running_waiting_compactions_and_big_session_warning(self):
+        broker = self.grow_broker(pool=300 * K)
+        first = self.agent(broker, "a", pool=300 * K)
+        await self.turn(broker, first, 10 * K)
+        await self.turn_refused(broker, self.agent(broker, "b", pool=300 * K), 10 * K, leave=False)
+        snapshot = broker.context_grant_snapshot("qwen3.8-27b", 300 * K)
+        self.assertEqual(snapshot["agents_running"], 1)
+        self.assertEqual(snapshot["agents_waiting"], 1)
+        self.assertEqual(snapshot["forced_compactions_15m"], 0)
+        self.assertEqual(snapshot["warnings"], [])
+        broker.note_compaction(time.monotonic())
+        self.assertEqual(broker.context_grant_snapshot("qwen3.8-27b", 300 * K)["forced_compactions_15m"], 1)
+        self.lease(broker, "big", 120 * K)
+        broker.client = TokenClient(10 * K)
+        await self.call(broker, "big", seat="big", body={"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "function", "function": {"name": "f"}}], "max_tokens": 1000})
+        self.assertTrue(broker.context_grant_snapshot("qwen3.8-27b", 300 * K)["warnings"])
+
+    async def test_an_agent_is_refused_at_once_when_the_pool_is_too_small_for_any_guarantee(self):
+        broker = self.grow_broker(pool=65 * K)
+        broker.model = AsyncMock(return_value={})
+        broker.backend_limits = MagicMock(return_value={"max-model-len": 1048576})
+        broker.kv_capacity_tokens = AsyncMock(return_value=65 * K)
+        with self.assertRaises(RuntimeError):
+            await broker.agent_growth_profile("qwen3.8-27b", None, 10 * K)
 
     async def test_no_target_is_set_when_the_freed_room_would_not_be_enough(self):
         broker = self.grow_broker(pool=700 * K)
