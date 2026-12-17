@@ -64,7 +64,7 @@ class EngineBusy(Exception):
 
 QUEUE_LIMITS = ("conversation_seats", "context_pool", "context_guarantee", "seat_window_busy", "engine_busy_protected", "max_num_seqs", "measured_kv_capacity", "owner_priority", "lease_sequence_limit")
 WAITABLE_LIMITS = ("seat_window_busy", "measured_kv_capacity", "max_num_seqs", "owner_priority", "lease_sequence_limit", "conversation_seats", "context_pool", "context_guarantee", "guarantee_growth", "engine_busy_protected")
-GROWTH_DEFAULTS = {"agent_guarantee_tokens": 131072, "agent_ceiling_tokens": 409600, "batch_reserve_tokens": 65536, "context_headroom_tokens": 32768, "context_start_extra_tokens": 65536, "context_grow_step_tokens": 65536, "growth_free_buffer_tokens": 81920, "compacted_context_tokens": 32768, "reclaim_cooldown_seconds": 600, "reclaim_max_per_run": 3, "guarantee_wait_seconds": 30}
+GROWTH_DEFAULTS = {"agent_guarantee_tokens": 131072, "agent_ceiling_tokens": 409600, "batch_reserve_tokens": 65536, "context_headroom_tokens": 32768, "context_start_extra_tokens": 65536, "context_grow_step_tokens": 65536, "growth_free_buffer_tokens": 81920, "compacted_context_tokens": 32768, "reclaim_cooldown_seconds": 600, "reclaim_max_per_run": 3, "guarantee_wait_seconds": 30, "guarantee_pass_seconds": 120}
 import pi_agent
 from opencode_agent import agent_config, clean_config_home, cloud_agent_config, parse_events, run_facts, worker_prompt as opencode_worker_prompt
 
@@ -2104,8 +2104,22 @@ class Broker:
     def guarantee_short(self, budget, pool, model_name=None, growing=False):
         if pool is None or not budget or not self.growth_on():
             return False
-        limit = int(pool) - (self.growth_knob("batch_reserve_tokens") if growing else 0)
-        return self.ledger_guaranteed(model_name) + int(budget) > limit
+        if not growing:
+            return self.ledger_guaranteed(model_name) + int(budget) > int(pool)
+        reserve = self.growth_knob("batch_reserve_tokens")
+        agents, others = self.ledger_split(model_name)
+        return agents + max(0, others - reserve) + int(budget) > int(pool) - reserve
+
+    def ledger_split(self, model_name=None):
+        agents = others = 0
+        for seat in self.seats.values():
+            if model_name is not None and seat.get("model") != model_name:
+                continue
+            if seat.get("guarantee") is not None:
+                agents += self.seat_budget(seat)
+            else:
+                others += self.seat_budget(seat)
+        return agents, others
 
     def growth_frozen(self, model_name, pool, cap):
         head = next(iter(self.seat_queue.values()), None)
@@ -2425,9 +2439,10 @@ class Broker:
             self.seat_queue.update(ordered)
         self.seat_queue[ticket]["seen"] = now
         head = next(iter(self.seat_queue))
-        if not growing:
-            passable = float(self.config.get("guarantee_pass_seconds", 120))
-            head = next((name for name, item in self.seat_queue.items() if not (item.get("growing") and now - item.get("since", now) < passable and self.guarantee_short(item.get("budget"), pool, item.get("model"), True))), ticket)
+        if not growing and self.growth_on():
+            passable = self.growth_knob("guarantee_pass_seconds")
+            in_reserve = budget is not None and self.ledger_split(model)[1] + int(budget) <= self.growth_knob("batch_reserve_tokens")
+            head = next((name for name, item in self.seat_queue.items() if not (item.get("growing") and (in_reserve or now - item.get("since", now) < passable) and self.guarantee_short(item.get("budget"), pool, item.get("model"), True))), ticket)
         if len(self.seats) >= cap or head != ticket or (self.seat_queue[ticket]["rank"] != 0 and self.guarantee_short(budget, pool, model, growing)):
             return True
         if self.seat_short(tokens, pool, model):
@@ -4464,14 +4479,14 @@ def _mcp_instructions(hardware, extra=""):
         f"on {hardware['backend']}, {hardware['where']}, up to {hardware['seats']} requests decoded at once. "
         "Call gpu_status or read broker://live for speed and the usable context pool. All seats are shared; when all are busy, new requests wait in order. Repeated prefixes "
         "come from the prompt cache, so reuse the same system prompt and history across turns. Call gpu_status first; it shows "
-        "whether the model is loaded, starting or idle and, per card, which model occupies it and who reserved it. Use local coding agents only where the project's instructions or the user ask for them; then use gpu_agent_start or gpu_agents_start (configured runner in a Git "
+        "whether the model is loaded, starting or idle and, per card, which model occupies it and who reserved it. Use local coding agents only where the project's instructions or the user ask for them (otherwise you may propose them in one line); then use gpu_agent_start or gpu_agents_start (configured runner in a Git "
         "worktree). Use gpu_batch_submit for independent prompts, cloud_agent_start only when the user asks for cloud agents. "
         "Reasoning: reasoning_level off, low, medium or xhigh (high and max are aliases of xhigh; the default is medium). Sampling: leave temperature unset unless an override is intended; the engine and model file own the recommended sampling. "
         + (
             "Context is a ledger over one pool per loaded model: every session holds a window of its own and the windows together never exceed the pool. "
             f"A local agent's window grows: it starts at its prompt plus {hardware['start_extra']} tokens, is guaranteed {hardware['guarantee']} tokens, and grows in steps while the pool has room, up to its ceiling. When a waiting session needs room, an agent above its guarantee compacts at its next turn. "
             f"context_length is only that ceiling (default {hardware['agent_window']}); leave it unset unless the task is known to need more, and never set it lower. The guarantees decide how many agents run at once, so do not plan around an agent count: "
-            "where local agents are in use, submit every task that is ready and does not touch the files or decisions of running or queued ones (chain or merge the ones that do), give tasks on the critical path first, stop submitting while about 6 finished results wait for your review, and treat a queue wait as normal rather than cancelling or restarting. gpu_status shows how many agents run and wait. "
+            "where local agents are in use, submit every task that is ready and does not touch the files or decisions of running or queued ones (chain or merge the ones that do), give tasks on the critical path first, stop submitting while about 6 finished results (a starting value) wait for your review, and treat a queue wait as normal rather than cancelling or restarting. gpu_status shows how many agents run and wait. "
             "A direct client picks its window with the header X-Context-Window: N or the base URL /ctx/N/v1 (whose /models reports N as the window); without one it gets one seat's share of the pool. "
             "A request whose prompt plus reply exceeds its own window gets HTTP 400 context_length_exceeded (OpenAI format); when only the reply does not fit, max_tokens is lowered to the room left. "
             if hardware.get("growth") else

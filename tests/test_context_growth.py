@@ -322,16 +322,28 @@ class GrowthTests(unittest.IsolatedAsyncioTestCase):
         await self.call(broker, "chat", seat="talk", body={"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "function", "function": {"name": "f"}}], "max_tokens": 1000})
         self.assertIn("talk", broker.seats)
 
-    async def test_others_stop_passing_an_agent_after_two_minutes(self):
+    async def test_sessions_beyond_the_reserve_stop_passing_an_agent_after_two_minutes(self):
         broker = self.grow_broker(pool=300 * K)
         await self.turn(broker, self.agent(broker, "a", pool=300 * K), 10 * K)
         await self.turn_refused(broker, self.agent(broker, "b", pool=300 * K), 10 * K, leave=False)
         for item in broker.seat_queue.values():
             item["since"] -= 121
-        self.lease(broker, "batch", None)
+        tools = [{"type": "function", "function": {"name": "f"}}]
+        self.lease(broker, "chat", 100 * K)
         broker.client = TokenClient(10 * K)
-        exc = await self.refused(broker, "batch", seat="item", body={"messages": [{"role": "user", "content": "x"}], "max_tokens": 1000})
+        exc = await self.refused(broker, "chat", seat="talk", body={"messages": [{"role": "user", "content": "x"}], "tools": tools, "max_tokens": 1000})
         self.assertEqual(exc.detail["limiting_factor"], "conversation_seats")
+        self.lease(broker, "batch", None)
+        await self.call(broker, "batch", seat="item", body={"messages": [{"role": "user", "content": "x"}], "max_tokens": 1000})
+
+    async def test_sessions_inside_the_batch_reserve_do_not_cost_agents_their_guarantee(self):
+        broker = self.grow_broker(pool=320 * K)
+        self.lease(broker, "chat", 60 * K)
+        broker.client = TokenClient(10 * K)
+        await self.call(broker, "chat", seat="talk", body={"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "function", "function": {"name": "f"}}], "max_tokens": 1000})
+        await self.turn(broker, self.agent(broker, "a", pool=320 * K), 10 * K)
+        await self.turn(broker, self.agent(broker, "b", pool=320 * K), 10 * K)
+        self.assertEqual(broker.ledger_split("qwen3.8-27b"), (256 * K, 60 * K))
 
     async def test_proactive_reclaim_keeps_its_targets(self):
         broker = self.grow_broker(pool=700 * K)

@@ -2,7 +2,7 @@ import sys,os,json,itertools
 sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
 from sim2 import sim,summary,K
 from multiprocessing import Pool
-P=[("fixed215",dict(policy="fixed")),("fixed128",dict(policy="fixed",FIX=131072))]
+P=[("fixed215",dict(policy="fixed")),("fix215nr",dict(policy="fixed",human=-65536)),("fixed128",dict(policy="fixed",FIX=131072))]
 for m in (80,96,128,160,200):
     for c in (256,320,400): P.append((f"M{m}C{c}",dict(policy="hard",M=m*K,C=c*K)))
 jobs=[]
