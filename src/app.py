@@ -2077,7 +2077,7 @@ class Broker:
         return sum(int(seat.get("committed") or 0) for seat in self.seats.values() if model_name is None or seat.get("model") == model_name)
 
     def growth_on(self):
-        return self.ledger_on() and bool(self.config.get("context_growth", False))
+        return self.ledger_on() and bool(self.config.get("context_growth", False)) and self.config.get("agent_runner") == "pi"
 
     def growth_knob(self, name):
         return int(self.config.get(name, GROWTH_DEFAULTS[name]))

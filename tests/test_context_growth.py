@@ -22,6 +22,7 @@ class GrowthTests(unittest.IsolatedAsyncioTestCase):
     def grow_broker(self, pool=POOL, prompt=10 * K, **knobs):
         broker = self.make(pool=pool, prompt=prompt)
         broker.config["context_growth"] = True
+        broker.config["agent_runner"] = "pi"
         broker.config.update(knobs)
         return broker
 
@@ -243,6 +244,12 @@ class GrowthTests(unittest.IsolatedAsyncioTestCase):
         await self.turn(broker, lease_id, 10 * K)
         broker.seat_drop(lease_id)
         self.assertEqual(broker.db.execute("SELECT COUNT(*) FROM seat_windows").fetchone()[0], 0)
+
+    async def test_opencode_agents_keep_fixed_windows_even_with_the_flag(self):
+        broker = self.grow_broker()
+        broker.config["agent_runner"] = "opencode"
+        self.assertFalse(broker.growth_on())
+        self.assertEqual(broker.default_agent_context("qwen3.8-27b"), broker.ledger_floor(POOL // 32))
 
     async def test_without_the_flag_agents_keep_fixed_windows(self):
         broker = self.make(prompt=10 * K)
