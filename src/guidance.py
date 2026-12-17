@@ -36,7 +36,12 @@ def validate(data):
     return problems
 
 
-def levels_text(data):
+def levels_text(data, growth=False):
+    if growth:
+        lines = [f"Status: {data.get('status', 'unknown')}", "", "Agent windows grow with the work, so task types set no window: leave context_length unset unless a task is known to need more than the default ceiling.", "", "| task type | reasoning_level | temperature | note |", "|---|---|---|---|"]
+        for name, row in (data.get("levels") or {}).items():
+            lines.append(f"| {name}: {row.get('title', '')} | {row.get('reasoning_level')} | {row.get('temperature', 'default')} | {row.get('note', '')} |")
+        return "\n".join(lines)
     lines = [f"Status: {data.get('status', 'unknown')}", "", "| task type | reasoning_level | context_length | temperature | note |", "|---|---|---|---|---|"]
     for name, row in (data.get("levels") or {}).items():
         lines.append(f"| {name}: {row.get('title', '')} | {row.get('reasoning_level')} | {row.get('context_length', 'default')} | {row.get('temperature', 'default')} | {row.get('note', '')} |")

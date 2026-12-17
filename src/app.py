@@ -2044,6 +2044,16 @@ class Broker:
             snapshot["page_tokens"] = self.ledger_page()
             snapshot["holders"] = [{"seat": key, "window_tokens": seat.get("window"), "committed_tokens": seat.get("committed", 0), "kind": "agent" if seat.get("pinned") else "session", "lease_id": seat.get("lease_id")} for key, seat in self.seats.items() if seat.get("model") == model_name]
             snapshot["waiting"] = [{"seat": item["key"], "window_tokens": item.get("window")} for item in self.seat_queue.values() if item.get("model") in (None, model_name)]
+            snapshot["growth"] = self.growth_on()
+            if snapshot["growth"]:
+                for holder in snapshot["holders"]:
+                    seat = self.seats[holder["seat"]]
+                    if seat.get("guarantee"):
+                        holder.update(guarantee_tokens=seat["guarantee"], ceiling_tokens=seat["ceiling"], used_tokens=seat.get("used"), target_tokens=seat.get("target"), forced_compactions=seat.get("reclaims", 0) + seat.get("guarantee_misses", 0))
+                snapshot["guaranteed_tokens"] = self.ledger_guaranteed(model_name)
+                snapshot["guarantee_limit_tokens"] = None if kv_capacity is None else int(kv_capacity) - self.growth_knob("batch_reserve_tokens")
+                snapshot["agent_guarantee_tokens"] = self.growth_knob("agent_guarantee_tokens")
+                snapshot["agent_ceiling_tokens"] = self.growth_knob("agent_ceiling_tokens")
         return snapshot
 
     def ledger_on(self):
@@ -4419,7 +4429,7 @@ def hardware_facts():
     gpus = broker.model_gpus(name) if spec else list(broker.gpu_indices)
     where = "all cards" if set(gpus) >= set(broker.gpu_indices) else "GPU " + ", ".join(map(str, gpus))
     return {"machine": inventory.summary_text(machine), "model": name, "label": spec.get("display_name") or name, "backend": spec.get("backend") or "its engine",
-            "where": where, "seats": spec.get("max_concurrency") or "several", "context": spec.get("max_context_tokens") or "the model limit", "agent_window": broker.default_agent_context(name) if spec.get("max_context_tokens") else "a share of the pool", "ledger": broker.ledger_on()}
+            "where": where, "seats": spec.get("max_concurrency") or "several", "context": spec.get("max_context_tokens") or "the model limit", "agent_window": broker.default_agent_context(name) if spec.get("max_context_tokens") else "a share of the pool", "ledger": broker.ledger_on(), "growth": broker.growth_on(), "guarantee": broker.growth_knob("agent_guarantee_tokens"), "start_extra": broker.growth_knob("context_start_extra_tokens")}
 
 
 def _mcp_instructions(hardware, extra=""):
@@ -4432,6 +4442,13 @@ def _mcp_instructions(hardware, extra=""):
         "worktree), gpu_batch_submit for independent prompts, cloud_agent_start only when the user asks for cloud agents. "
         "Reasoning: reasoning_level off, low, medium or xhigh (high and max are aliases of xhigh; the default is medium). Sampling: leave temperature unset unless an override is intended; the engine and model file own the recommended sampling. "
         + (
+            "Context is a ledger over one pool per loaded model: every session holds a window of its own and the windows together never exceed the pool. "
+            f"A local agent's window grows: it starts at its prompt plus {hardware['start_extra']} tokens, is guaranteed {hardware['guarantee']} tokens, and grows in steps while the pool has room, up to its ceiling. When a waiting session needs room, an agent above its guarantee compacts at its next turn. "
+            f"context_length is only that ceiling (default {hardware['agent_window']}); leave it unset unless the task is known to need more, and never set it lower. The guarantees decide how many agents run at once, so do not plan around an agent count: "
+            "submit every task that is ready and does not touch the files or decisions of running or queued ones (chain or merge the ones that do), give tasks on the critical path first, stop submitting while about 6 finished results wait for your review, and treat a queue wait as normal rather than cancelling or restarting. gpu_status shows how many agents run and wait. "
+            "A direct client picks its window with the header X-Context-Window: N or the base URL /ctx/N/v1 (whose /models reports N as the window); without one it gets one seat's share of the pool. "
+            "A request whose prompt plus reply exceeds its own window gets HTTP 400 context_length_exceeded (OpenAI format); when only the reply does not fit, max_tokens is lowered to the room left. "
+            if hardware.get("growth") else
             "Context is a ledger over one pool per loaded model: every session and agent holds a fixed window of its own, set when it takes a seat and kept until it ends, and the windows together never exceed the pool. "
             f"Agents get {hardware['agent_window']} tokens by default; pass context_length (2048 up to {hardware['context']}) for another size, taken from the task type's row in broker://guidance/levels rather than estimated, and the agent's harness compacts its history at that window. "
             "A direct client picks its window with the header X-Context-Window: N or the base URL /ctx/N/v1 (whose /models reports N as the window); without one it gets one seat's share of the pool. "
@@ -4494,7 +4511,7 @@ mcp.settings.streamable_http_path = "/"
 @mcp.resource("broker://guidance/levels")
 def guidance_levels() -> str:
     """Task type to reasoning level, window and temperature for local agents."""
-    return guidance.levels_text(current_guidance())
+    return guidance.levels_text(current_guidance(), broker.growth_on())
 
 
 @mcp.resource("broker://guidance/acceptance")
@@ -4577,7 +4594,7 @@ async def gpu_status():
 
 @mcp.tool()
 async def gpu_agent_start(task: str, workspace: str, context_length: int | None = None, files: list[str] | None = None, test_command: str | None = None, idempotency_key: str | None = None, reasoning_level: str | None = None, context_mode: str | None = None, temperature: float | None = None, model: str | None = None):
-    """Start a local coding agent with the configured agent runner in an isolated Git worktree. model defaults to the alias local (see gpu_status for its context limit). context_mode is fixed or remaining; omitted context_length gives the default window, one seat's share of the pool (gpu_status shows the pool). When the broker runs the context ledger, context_length is the agent's own fixed window: it is held from the agent's first call until it ends, other sessions cannot use it, the agent's harness compacts its history at about 85% of it, and a window larger than the pool is refused. Take context_length from the task type's row in broker://guidance/levels rather than estimating tokens; models underestimate what an agent run consumes several times over, and a window that is small only means earlier compaction. Set reasoning_level to off, low, medium, or xhigh; default is medium, high and max are aliases for xhigh. off disables thinking; low, medium and xhigh select the model's low, high and xhigh reasoning effort (the broker does not cap thinking length). temperature (0 to 2) overrides sampling for every model call of the agent when set. All seats are shared: up to max_concurrency requests (gpu_status) decode at once, the rest wait, so independent agents can run in parallel. Prefix task with [ask] for a read-only answer. Use idempotency_key for safe retries; poll or cancel by job_id."""
+    """Start a local coding agent with the configured agent runner in an isolated Git worktree. model defaults to the alias local (see gpu_status for its context limit). context_mode is fixed or remaining; omitted context_length gives the default window, one seat's share of the pool (gpu_status shows the pool). When the broker grows windows (gpu_status ledger.growth), context_length is only the agent's ceiling: the agent starts at its prompt plus 64K, is guaranteed the configured share, and grows while the pool has room, so leave it unset unless the task is known to need more than the default ceiling. With a fixed context ledger, context_length is the agent's own fixed window: it is held from the agent's first call until it ends, other sessions cannot use it, the agent's harness compacts its history at about 85% of it, and a window larger than the pool is refused; take it from the task type's row in broker://guidance/levels rather than estimating tokens. Set reasoning_level to off, low, medium, or xhigh; default is medium, high and max are aliases for xhigh. off disables thinking; low, medium and xhigh select the model's low, high and xhigh reasoning effort (the broker does not cap thinking length). temperature (0 to 2) overrides sampling for every model call of the agent when set. All seats are shared: up to max_concurrency requests (gpu_status) decode at once, the rest wait, so independent agents can run in parallel. Prefix task with [ask] for a read-only answer. Use idempotency_key for safe retries; poll or cancel by job_id."""
     if not task.strip() or len(task) > 30000:
         raise HTTPException(422, "task must contain 1 to 30000 characters")
     return await broker.start_agent("Codex", task, workspace, context_length, files, test_command, idempotency_key, reasoning_level, context_mode, temperature=temperature, model=model)
@@ -4593,7 +4610,7 @@ async def cloud_agent_start(task: str, workspace: str, files: list[str] | None =
 
 @mcp.tool()
 async def gpu_agents_start(tasks: list[dict], workspace: str | None = None, reasoning_level: str | None = None, context_lengths: list[int] | None = None, temperature: float | None = None, model: str | None = None):
-    """Start coding agents with atomic group context grants on one model (default: the alias local). Omit context_lengths for the default window (one seat's share of the pool) each, or provide one length per agent (2048 up to the model's context_length in gpu_status). With the context ledger every agent holds its own window until it ends, and the group may mix sizes, for example one of 300000 or thirty of 32768, as long as the pool has room. Each task may set task, workspace, files, and test_command. reasoning_level (off, low, medium, xhigh; default medium) and optional temperature (0 to 2) apply to all of them. All seats are shared: up to max_concurrency decode at once, the rest wait their turn."""
+    """Start coding agents with atomic group context grants on one model (default: the alias local). Omit context_lengths for the default window (one seat's share of the pool) each, or provide one length per agent (2048 up to the model's context_length in gpu_status). With the context ledger every agent holds its own window until it ends, and the group may mix sizes, for example one of 300000 or thirty of 32768, as long as the pool has room. When the broker grows windows, each length is only that agent's ceiling and the guarantees decide how many run at once; the rest wait their turn. Each task may set task, workspace, files, and test_command. reasoning_level (off, low, medium, xhigh; default medium) and optional temperature (0 to 2) apply to all of them. All seats are shared: up to max_concurrency decode at once, the rest wait their turn."""
     return await broker.start_agents("Codex", tasks, workspace, reasoning_level, context_lengths, temperature, model)
 
 

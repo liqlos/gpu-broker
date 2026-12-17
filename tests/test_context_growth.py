@@ -1,0 +1,301 @@
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+import pi_agent
+from app import HTTPException
+from test_broker_direct_runtime import TokenClient
+import test_context_ledger as ledger
+from test_context_ledger import BODY, K
+
+POOL = 1290240
+
+
+class GrowthTests(unittest.IsolatedAsyncioTestCase):
+    make = ledger.LedgerTests.make
+    lease = ledger.LedgerTests.lease
+    call = ledger.LedgerTests.call
+    refused = ledger.LedgerTests.refused
+
+    def grow_broker(self, pool=POOL, prompt=10 * K, **knobs):
+        broker = self.make(pool=pool, prompt=prompt)
+        broker.config["context_growth"] = True
+        broker.config.update(knobs)
+        return broker
+
+    def agent(self, broker, name, ceiling=None, estimate=10 * K, pool=POOL):
+        lease_id = self.lease(broker, name, ceiling)
+        broker.agent_leases[f"job-{name}"] = lease_id
+        broker.agent_growth[lease_id] = broker.growth_profile(ceiling, broker.ledger_largest(1048576, pool), estimate)
+        return lease_id
+
+    async def turn(self, broker, lease_id, prompt):
+        broker.client = TokenClient(prompt)
+        return await self.call(broker, lease_id)
+
+    async def turn_refused(self, broker, lease_id, prompt, leave=True):
+        broker.client = TokenClient(prompt)
+        return await self.refused(broker, lease_id, leave=leave)
+
+    async def test_the_hard_guarantee_admits_nine_agents_and_queues_the_tenth(self):
+        broker = self.grow_broker()
+        for index in range(9):
+            await self.turn(broker, self.agent(broker, f"a{index}"), 10 * K)
+        self.assertEqual(len(broker.seats), 9)
+        self.assertEqual(broker.ledger_guaranteed(), 9 * 128 * K)
+        exc = await self.turn_refused(broker, self.agent(broker, "a9"), 10 * K)
+        self.assertEqual(exc.status_code, 409)
+        self.assertEqual(exc.detail["limiting_factor"], "context_guarantee")
+        self.assertEqual(broker.ledger_committed(), 9 * 74 * K)
+
+    async def test_an_agent_is_admitted_with_its_start_window_not_its_ceiling(self):
+        broker = self.grow_broker()
+        lease_id = self.agent(broker, "a", ceiling=400 * K)
+        counted = await self.turn(broker, lease_id, 10 * K)
+        seat = broker.seats[lease_id]
+        self.assertEqual(seat["window"], 74 * K)
+        self.assertEqual(seat["guarantee"], 128 * K)
+        self.assertEqual(seat["ceiling"], 400 * K)
+        self.assertEqual(counted["window"], 74 * K)
+
+    async def test_a_ceiling_below_the_guarantee_is_raised_to_the_guarantee(self):
+        broker = self.grow_broker()
+        lease_id = self.agent(broker, "a", ceiling=64 * K)
+        await self.turn(broker, lease_id, 10 * K)
+        self.assertEqual(broker.seats[lease_id]["ceiling"], 128 * K)
+
+    async def test_the_window_grows_with_the_context_and_stops_at_the_ceiling(self):
+        broker = self.grow_broker()
+        lease_id = self.agent(broker, "a", ceiling=300 * K)
+        await self.turn(broker, lease_id, 10 * K)
+        counted = await self.turn(broker, lease_id, 20 * K)
+        self.assertEqual(broker.seats[lease_id]["window"], 138 * K)
+        self.assertEqual(counted["context_headers"], {"X-Context-Window": str(138 * K)})
+        await self.turn(broker, lease_id, 80 * K)
+        self.assertEqual(broker.seats[lease_id]["window"], 202 * K)
+        await self.turn(broker, lease_id, 150 * K)
+        self.assertEqual(broker.seats[lease_id]["window"], 266 * K)
+        await self.turn(broker, lease_id, 220 * K)
+        self.assertEqual(broker.seats[lease_id]["window"], 300 * K)
+        exc = await self.turn_refused(broker, lease_id, 300 * K)
+        self.assertEqual(exc.status_code, 400)
+        self.assertIn(f"maximum context length is {300 * K} tokens", exc.detail["error"]["message"])
+        self.assertEqual(exc.headers, {"X-Context-Window": str(300 * K)})
+
+    async def test_a_large_tool_output_grows_the_window_in_one_step(self):
+        broker = self.grow_broker()
+        lease_id = self.agent(broker, "a")
+        await self.turn(broker, lease_id, 10 * K)
+        await self.turn(broker, lease_id, 200 * K)
+        self.assertEqual(broker.seats[lease_id]["window"], 264 * K)
+
+    async def test_growth_above_the_guarantee_keeps_a_start_window_free(self):
+        broker = self.grow_broker(pool=400 * K)
+        lease_id = self.agent(broker, "a", pool=400 * K)
+        await self.turn(broker, lease_id, 10 * K)
+        await self.turn(broker, lease_id, 150 * K)
+        self.assertEqual(broker.seats[lease_id]["window"], 214 * K)
+        await self.turn(broker, lease_id, 200 * K)
+        self.assertEqual(broker.seats[lease_id]["window"], 278 * K)
+        await self.turn(broker, lease_id, 250 * K)
+        self.assertEqual(broker.seats[lease_id]["window"], 278 * K)
+        self.assertGreaterEqual(400 * K - broker.ledger_committed(), 80 * K)
+
+    async def test_only_an_admissible_head_short_of_room_freezes_growth(self):
+        broker = self.grow_broker(pool=600 * K)
+        first = self.agent(broker, "a", pool=600 * K)
+        await self.turn(broker, first, 10 * K)
+        await self.turn(broker, first, 300 * K)
+        self.assertEqual(broker.seats[first]["window"], 364 * K)
+        broker.seats[first]["inflight"] = 1
+        second = self.agent(broker, "b", pool=600 * K)
+        await self.turn(broker, second, 10 * K)
+        head = self.agent(broker, "c", pool=600 * K, estimate=100 * K)
+        exc = await self.turn_refused(broker, head, 100 * K, leave=False)
+        self.assertEqual(exc.detail["limiting_factor"], "context_pool")
+        self.assertTrue(broker.growth_frozen("qwen3.8-27b", 600 * K, 32))
+        await self.turn(broker, second, 60 * K)
+        self.assertEqual(broker.seats[second]["window"], 128 * K)
+        await self.turn(broker, second, 80 * K)
+        self.assertEqual(broker.seats[second]["window"], 128 * K)
+
+    async def test_a_head_beyond_the_guarantee_budget_does_not_freeze_growth(self):
+        broker = self.grow_broker(pool=400 * K)
+        lease_id = self.agent(broker, "a", pool=400 * K)
+        await self.turn(broker, lease_id, 10 * K)
+        other = self.agent(broker, "b", pool=400 * K)
+        await self.turn(broker, other, 10 * K)
+        late = self.agent(broker, "c", pool=400 * K)
+        exc = await self.turn_refused(broker, late, 10 * K, leave=False)
+        self.assertEqual(exc.detail["limiting_factor"], "context_guarantee")
+        self.assertFalse(broker.growth_frozen("qwen3.8-27b", 400 * K, 32))
+
+    async def test_room_for_the_head_comes_from_trimming_idle_headroom_but_never_below_the_guarantee(self):
+        broker = self.grow_broker(pool=650 * K)
+        first = self.agent(broker, "a", pool=650 * K)
+        await self.turn(broker, first, 10 * K)
+        await self.turn(broker, first, 290 * K)
+        self.assertEqual(broker.seats[first]["window"], 354 * K)
+        broker.seats[first]["used"] = 40 * K
+        small = self.agent(broker, "b", pool=650 * K)
+        await self.turn(broker, small, 10 * K)
+        broker.seats[small]["used"] = 10 * K
+        head = self.agent(broker, "c", pool=650 * K)
+        broker.client = TokenClient(200 * K)
+        await self.call(broker, head)
+        self.assertEqual(broker.seats[first]["window"], 128 * K)
+        self.assertEqual(broker.seats[small]["window"], 74 * K)
+        self.assertEqual(broker.seats[head]["window"], 264 * K)
+
+    async def test_a_session_above_its_guarantee_gets_a_target_and_meets_it_by_compacting(self):
+        broker = self.grow_broker(pool=700 * K)
+        first = self.agent(broker, "a", pool=700 * K)
+        await self.turn(broker, first, 10 * K)
+        await self.turn(broker, first, 300 * K)
+        self.assertEqual(broker.seats[first]["window"], 364 * K)
+        broker.seats[first]["inflight"] = 1
+        head = self.agent(broker, "b", pool=700 * K)
+        exc = await self.turn_refused(broker, head, 300 * K, leave=False)
+        self.assertEqual(exc.detail["limiting_factor"], "context_pool")
+        target = broker.seats[first]["target"]
+        self.assertGreaterEqual(target, 128 * K)
+        self.assertLessEqual(target, 364 * K - 64 * K)
+        broker.seats[first]["inflight"] = 0
+        exc = await self.turn_refused(broker, first, 300 * K)
+        self.assertEqual(exc.status_code, 400)
+        self.assertIn(f"maximum context length is {target} tokens", exc.detail["error"]["message"])
+        self.assertEqual(exc.headers["X-Context-Target"], str(target))
+        await self.turn(broker, first, 40 * K)
+        self.assertEqual(broker.seats[first]["window"], 104 * K)
+        self.assertIsNone(broker.seats[first]["target"])
+        self.assertEqual(broker.seats[first]["reclaims"], 1)
+        await self.turn(broker, head, 300 * K)
+        self.assertIn(head, broker.seats)
+
+    async def test_no_target_is_set_when_the_freed_room_would_not_be_enough(self):
+        broker = self.grow_broker(pool=700 * K)
+        first = self.agent(broker, "a", pool=700 * K)
+        await self.turn(broker, first, 10 * K)
+        await self.turn(broker, first, 300 * K)
+        broker.seats[first]["inflight"] = 1
+        broker.reclaim_room("qwen3.8-27b", 400 * K, time.monotonic())
+        self.assertIsNone(broker.seats[first]["target"])
+
+    async def test_a_session_reclaimed_three_times_is_protected(self):
+        broker = self.grow_broker(pool=700 * K)
+        first = self.agent(broker, "a", pool=700 * K)
+        await self.turn(broker, first, 10 * K)
+        await self.turn(broker, first, 300 * K)
+        broker.seats[first].update(inflight=1, reclaims=3)
+        broker.reclaim_room("qwen3.8-27b", 100 * K, time.monotonic())
+        self.assertIsNone(broker.seats[first]["target"])
+        broker.seats[first].update(reclaims=1, reclaimed_at=time.monotonic())
+        broker.reclaim_room("qwen3.8-27b", 100 * K, time.monotonic())
+        self.assertIsNone(broker.seats[first]["target"])
+
+    async def test_a_window_shrinks_back_after_the_agent_compacts(self):
+        broker = self.grow_broker()
+        lease_id = self.agent(broker, "a")
+        await self.turn(broker, lease_id, 10 * K)
+        await self.turn(broker, lease_id, 200 * K)
+        self.assertEqual(broker.seats[lease_id]["window"], 264 * K)
+        await self.turn(broker, lease_id, 30 * K)
+        self.assertEqual(broker.seats[lease_id]["window"], 94 * K)
+
+    async def test_growth_inside_the_guarantee_waits_then_compacts_after_the_deadline(self):
+        broker = self.grow_broker(pool=400 * K)
+        first = self.agent(broker, "a", pool=400 * K)
+        await self.turn(broker, first, 10 * K)
+        second = self.agent(broker, "b", pool=400 * K)
+        await self.turn(broker, second, 10 * K)
+        broker.seats[first]["inflight"] = 1
+        filler = "fill"
+        broker.seats[filler] = {"inflight": 1, "last": time.monotonic(), "since": time.monotonic(), "model": "qwen3.8-27b", "lease_id": "x", "window": 400 * K - 148 * K, "committed": 400 * K - 148 * K}
+        exc = await self.turn_refused(broker, second, 100 * K)
+        self.assertEqual(exc.status_code, 409)
+        self.assertEqual(exc.detail["limiting_factor"], "guarantee_growth")
+        broker.seats[second]["waiting_since"] -= 31
+        exc = await self.turn_refused(broker, second, 100 * K)
+        self.assertEqual(exc.status_code, 400)
+        self.assertEqual(broker.seats[second]["guarantee_misses"], 1)
+
+    async def test_agent_windows_survive_a_broker_restart(self):
+        broker = self.grow_broker()
+        lease_id = self.agent(broker, "a")
+        await self.turn(broker, lease_id, 10 * K)
+        await self.turn(broker, lease_id, 200 * K)
+        restarted = self.grow_broker()
+        restarted.db = broker.db
+        restarted.restore_seats({lease_id})
+        seat = restarted.seats[lease_id]
+        self.assertEqual(seat["window"], 264 * K)
+        self.assertEqual(seat["guarantee"], 128 * K)
+        self.assertTrue(seat["pinned"])
+        self.assertEqual(restarted.agent_growth[lease_id]["ceiling"], 400 * K)
+        restarted.restore_seats(set())
+        self.assertEqual(restarted.db.execute("SELECT COUNT(*) FROM seat_windows").fetchone()[0], 0)
+
+    async def test_a_dropped_seat_is_forgotten(self):
+        broker = self.grow_broker()
+        lease_id = self.agent(broker, "a")
+        await self.turn(broker, lease_id, 10 * K)
+        broker.seat_drop(lease_id)
+        self.assertEqual(broker.db.execute("SELECT COUNT(*) FROM seat_windows").fetchone()[0], 0)
+
+    async def test_without_the_flag_agents_keep_fixed_windows(self):
+        broker = self.make(prompt=10 * K)
+        lease_id = self.lease(broker, "a", 200 * K)
+        broker.agent_leases["job"] = lease_id
+        await self.call(broker, lease_id)
+        self.assertEqual(broker.seats[lease_id]["window"], 200 * K)
+        self.assertNotIn("guarantee", broker.seats[lease_id])
+        self.assertEqual(broker.default_agent_context("qwen3.8-27b"), broker.ledger_floor(POOL // 32))
+
+
+class GrowthTextTests(unittest.TestCase):
+    def test_growth_instructions_name_the_ceiling_and_no_agent_count(self):
+        import app
+        hardware = {"machine": "m", "model": "x", "label": "x", "backend": "b", "where": "all cards", "seats": 32, "context": 1048576, "agent_window": 409600, "ledger": True, "growth": True, "guarantee": 131072, "start_extra": 65536}
+        text = app._mcp_instructions(hardware)
+        self.assertIn("context_length is only that ceiling (default 409600)", text)
+        self.assertIn("do not plan around an agent count", text)
+        self.assertNotIn("task type's row", text)
+        hardware["growth"] = False
+        self.assertIn("task type's row", app._mcp_instructions(hardware))
+
+    def test_levels_drop_the_window_column_when_windows_grow(self):
+        import guidance
+        data = {"status": "s", "levels": {"rule": {"title": "t", "reasoning_level": "low", "context_length": 98304}}}
+        self.assertNotIn("98304", guidance.levels_text(data, True))
+        self.assertIn("98304", guidance.levels_text(data))
+
+
+class PiGrowthConfigTests(unittest.TestCase):
+    def test_a_growing_agent_gets_a_32k_reserve_its_start_window_and_the_extension(self):
+        with tempfile.TemporaryDirectory() as root:
+            agent_dir = pi_agent.write_agent_dir(Path(root) / "agent", [], "http://x/v1", "m", 74 * K, 32 * K, reserve_tokens=32 * K)
+            settings = json.loads((agent_dir / "settings.json").read_text())
+            models = json.loads((agent_dir / "models.json").read_text())
+            self.assertEqual(settings["compaction"]["reserveTokens"], 32 * K)
+            self.assertEqual(models["providers"][pi_agent.PROVIDER]["models"][0]["contextWindow"], 74 * K)
+            self.assertEqual((agent_dir / pi_agent.EXTENSION_NAME).read_text(), pi_agent.EXTENSION_SOURCE.read_text())
+            args = pi_agent.agent_args("pi", agent_dir, "m", "p", "go", False, extension=agent_dir / pi_agent.EXTENSION_NAME)
+            self.assertEqual(args[args.index("--extension") + 1], str(agent_dir / pi_agent.EXTENSION_NAME))
+
+    def test_a_fixed_agent_gets_no_extension(self):
+        with tempfile.TemporaryDirectory() as root:
+            agent_dir = pi_agent.write_agent_dir(Path(root) / "agent", [], "http://x/v1", "m", 200 * K, 32 * K)
+            self.assertFalse((agent_dir / pi_agent.EXTENSION_NAME).exists())
+            self.assertNotIn("--extension", pi_agent.agent_args("pi", agent_dir, "m", "p", "go", False))
+
+    def test_the_prompt_estimate_counts_texts_and_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "AGENTS.md"
+            path.write_text("x" * 3000)
+            self.assertEqual(pi_agent.prompt_estimate("a" * 300, "b" * 300, [path, Path(root) / "missing"]), pi_agent.BASE_PROMPT_TOKENS + 1200)
+
+
+if __name__ == "__main__":
+    unittest.main()
