@@ -1,3 +1,4 @@
+import asyncio
 import json
 import tempfile
 import time
@@ -73,6 +74,83 @@ class GrowthTests(unittest.IsolatedAsyncioTestCase):
         await self.turn_refused(broker, self.agent(broker, "fourth"), 10 * K)
         broker.seat_drop(next(iter(broker.seats)))
         self.assertTrue(broker.seat_blocked("large", "large", 3, time.monotonic(), tokens=1100*K, pool=POOL, model=name, budget=64*K, growing=True))
+
+    async def test_resident_growth_preserves_other_windows_and_the_batch_reserve(self):
+        name = "qwen3.8-27b"
+        broker = self.grow_broker(agent_guarantee_tokens=160 * K)
+        broker.container_spec(name).update(resident_only=True, max_concurrency=8)
+        agents = [self.agent(broker, str(i)) for i in range(7)]
+        for key in agents:
+            await self.turn(broker, key, 10 * K)
+        for prompt in (120, 180, 220):
+            await self.turn(broker, agents[0], prompt * K)
+        self.assertLessEqual(broker.seats[agents[0]]["window"], POOL - (6 * 160 + 64) * K)
+        broker.client = TokenClient(1024)
+        for lease in (self.owner_lease(broker, "owner"), self.lease(broker, "direct")):
+            await self.refused(broker, lease, window=80 * K)
+        await self.refused(broker, "direct", body={"messages": BODY["messages"], "max_tokens": 70 * K})
+        await self.call(broker, "direct", body={"messages": BODY["messages"], "max_tokens": 63 * K})
+        for key in agents[1:]:
+            await self.turn(broker, key, 150 * K)
+        self.assertLessEqual(broker.ledger_committed(), POOL - 64 * K)
+        self.assertFalse(any(seat.get("target") for seat in broker.seats.values()))
+        broker.seat_drop(agents[-1])
+        await self.turn(broker, agents[0], 270 * K)
+        self.assertGreater(broker.seats[agents[0]]["window"], 270 * K)
+
+    async def test_resident_queue_wakes_on_release_and_rechecks_placement(self):
+        name = "qwen3.8-27b"
+        broker = self.grow_broker(agent_seat_poll_seconds=60)
+        broker.container_spec(name).update(resident_only=True, max_concurrency=1)
+        first = self.agent(broker, "first")
+        second = self.agent(broker, "second")
+        await self.turn(broker, first, 10 * K)
+        queued = asyncio.Event()
+        broker.update_agent_job = MagicMock(side_effect=lambda *args, **kwargs: queued.set())
+        task = asyncio.create_task(broker.wait_agent_seat("job-second", second, name, 300, growth=broker.agent_growth[second]))
+        await asyncio.wait_for(queued.wait(), 1)
+        self.assertNotIn(second, broker.seats)
+        broker.kv_capacity_tokens.side_effect = HTTPException(503, {"code": "qengine_resident_limits_mismatch", "retryable": False})
+        broker.seat_drop(first)
+        with self.assertRaises(HTTPException):
+            await asyncio.wait_for(task, 1)
+        self.assertNotIn(second, broker.seats)
+        self.assertFalse(broker.seat_queue)
+
+    async def test_resident_queue_uses_a_smaller_opening_without_starving_a_large_start(self):
+        name = "qwen3.8-27b"
+        broker = self.grow_broker(agent_guarantee_tokens=160 * K)
+        broker.container_spec(name).update(resident_only=True, max_concurrency=8)
+        for key in ("a", "b"):
+            await self.call(broker, self.lease(broker, key, 500 * K))
+        large = self.agent(broker, "large", estimate=170 * K)
+        blocked = await self.turn_refused(broker, large, 170 * K, leave=False)
+        self.assertEqual(blocked.detail["limiting_factor"], "context_guarantee")
+        small = self.agent(broker, "small")
+        await self.turn(broker, small, 10 * K)
+        broker.seat_drop(small)
+        next(iter(broker.seat_queue.values()))["since"] -= 121
+        await self.turn_refused(broker, small, 10 * K)
+        broker.seat_drop("a")
+        await self.turn(broker, large, 170 * K)
+        self.assertEqual(broker.seats[large]["used"], 170 * K)
+
+    async def test_resident_http_status_reports_live_slots_and_stops_on_missing_evidence(self):
+        name = "qwen3.8-27b"
+        broker = self.grow_broker(agent_guarantee_tokens=160 * K)
+        broker.container_spec(name).update(resident_only=True, max_concurrency=8, container_name="model")
+        del broker.status
+        broker.gpu_memory_snapshot = AsyncMock(return_value=None)
+        broker.instances = AsyncMock(return_value=[])
+        broker.artifact_report = AsyncMock(return_value={})
+        await self.turn(broker, self.agent(broker, "first"), 10 * K)
+        grants = (await broker.status())["context_grants"]
+        self.assertEqual(grants["physical_kv_tokens"], POOL)
+        self.assertEqual(grants["additional_agent_slots"], 6)
+        broker.kv_capacity_tokens.side_effect = HTTPException(503, {"code": "qengine_weights_offloaded"})
+        status = await broker.status()
+        self.assertEqual(status["backend_load_error"]["code"], "qengine_weights_offloaded")
+        self.assertEqual(status["context_grants"]["additional_agent_slots"], 0)
 
     async def test_the_hard_guarantee_admits_nine_agents_and_queues_the_tenth(self):
         broker = self.grow_broker()

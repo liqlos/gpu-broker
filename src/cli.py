@@ -58,7 +58,7 @@ def busy_reasons(status):
 
 def cmd_status(args):
     status = call("/v1/status")
-    show({key: status.get(key) for key in ("model_state", "runtime", "admission", "leases", "agents", "queue", "inference")})
+    show({key: status.get(key) for key in ("model_state", "runtime", "admission", "leases", "agents", "queue", "inference", "context_grants", "backend_load_error")})
 
 
 def cmd_raw(args):

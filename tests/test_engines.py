@@ -136,7 +136,13 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                 await capacity()
         stats["parallel"]["vram"] = cards
         self.assertEqual(await capacity(), 28500)
-        broker._resident_check = None
+        model["kv_pool_tokens_now"] = 20000
+        self.assertEqual(await capacity(), 19000)
+        model["kv_pool_tokens_now"] = 0
+        with self.assertRaises(HTTPException):
+            await capacity()
+        del model["kv_pool_tokens_now"]
+        self.assertEqual(await capacity(), 28500)
         for card in cards:
             for field in ("host_backed_mb", "static_cold_mb", "fx_given_back_mb"):
                 card[field] = 1

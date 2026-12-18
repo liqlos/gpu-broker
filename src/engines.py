@@ -320,11 +320,8 @@ class QEngineEngine(Engine):
         key = (model.get("container") or {}).get("Id") or model["name"]
         cached = broker.kv_capacity_by_instance.get(key)
         if spec.get("resident_only"):
-            last = broker.__dict__.get("_resident_check")
-            if not cached or not last or last[0] != key or time.monotonic() - last[1] >= 5:
-                await self.check_residency(broker, spec)
-                broker._resident_check = (key, time.monotonic())
-        if cached:
+            await self.check_residency(broker, spec)
+        elif cached:
             return cached
         route = await broker.route(model["name"])
         served_id = spec.get("served_model_id", model["name"])
@@ -334,7 +331,7 @@ class QEngineEngine(Engine):
             entry = next(item for item in response.json().get("data") or [] if item.get("id") == served_id)
             max_context = int(entry["max_model_len"])
             max_concurrency = int(entry.get("max_num_seqs") or spec["max_concurrency"])
-            pool = int(entry.get("kv_pool_tokens_now") or entry.get("kv_pool_tokens") or 0)
+            pool = int(entry.get("kv_pool_tokens_now", entry.get("kv_pool_tokens") or 0))
         except (httpx.HTTPError, StopIteration, KeyError, TypeError, ValueError) as exc:
             raise HTTPException(503, {"code": "kv_measurement_unavailable", "requested": {"model": model["name"]}, "available": {}, "limiting_factor": "qengine_models_api", "retryable": True, "alternatives": [{"action": "retry"}]}) from exc
         if spec.get("resident_only") and (entry.get("kv_cache") != "vram" or pool < 1 or entry.get("max_num_seqs") != int(spec["max_concurrency"])):

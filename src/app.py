@@ -1869,7 +1869,10 @@ class Broker:
                             self.ready_container_id = container.get("Id")
                             self.model_state = "ready"
                             return await self.model(model_name)
-                except (httpx.HTTPError, ValueError, HTTPException):
+                except HTTPException as exc:
+                    if isinstance(exc.detail, dict) and exc.detail.get("retryable") is False:
+                        raise
+                except (httpx.HTTPError, ValueError):
                     pass
             if not ready and not container:
                 await self.wait_gpu_release(model_name)
@@ -2013,6 +2016,15 @@ class Broker:
         if memory and external.get("available"):
             budget = gpu_memory_budget(memory["total_bytes"], memory["used_bytes"], external.get("external_memory_bytes"), self.config.get("external_reserve_fraction", 0.3))
             capacity.append({"gpu": memory["name"], "total_bytes": memory["total_bytes"], "driver_used_bytes": memory["used_bytes"], "external_process_bytes": int(external.get("external_memory_bytes") or 0), "external_reserve_bytes": budget["external_reserve_bytes"], "target_llm_budget_bytes": budget["target_llm_bytes"], "available_llm_budget_bytes": budget["available_llm_bytes"], "llm_and_system_used_bytes": budget["llm_and_system_used_bytes"], "external_reserve_satisfied": budget["target_llm_bytes"] >= budget["llm_and_system_used_bytes"], "measurement": "measured", "sample_age_seconds": age})
+        primary = next((item for item in models if item["name"] == model_name), None)
+        kv_capacity = None
+        if primary and primary.get("ready_replicas"):
+            try:
+                kv_capacity = await self.kv_capacity_tokens(primary)
+            except HTTPException as exc:
+                backend_load_error = exc.detail
+        artifacts = await self.artifact_report()
+        self.seat_purge(time.monotonic())
         calls = list(self.inference_reservations.values())
         rows = [dict(row) for row in self.db.execute("SELECT id,owner,workspace,lease_id,state,progress,error,context_length,task_summary,created,updated FROM agent_jobs WHERE state NOT IN ('completed','succeeded','failed','cancelled','preempted','interrupted') ORDER BY created").fetchall()]
         agents = []
@@ -2020,11 +2032,9 @@ class Broker:
             requests = [item for item in calls if item["lease_id"] == row["lease_id"]]
             agents.append({"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": self.public_job_state(row["state"]), "context_tokens": row["context_length"], "updated": row["updated"], "workspace": row["workspace"], "progress": row["progress"], "error": row["error"], "cpu_state": "running" if row["state"] in ("starting", "running", "acquiring") else row["state"], "active_inference_requests": len(requests), "inference_state": "active" if requests else "idle", "seat": self.seat_state(row["lease_id"])})
         backend = self.container_spec(model_name).get("backend", "vllm") if model_name else None
-        load_capacity = (backend_load or {}).get("capacity") or {}
-        grants = self.context_grant_snapshot(model_name, load_capacity.get("kv_capacity_tokens"), load_capacity.get("kv_page_tokens")) if model_name else {}
+        grants = self.context_grant_snapshot(model_name, kv_capacity) if model_name else {}
         photo = self._active_photo_reservation()
         maintenance = self._active_runtime_maintenance()
-        artifacts = await self.artifact_report()
         return {"artifacts": artifacts, "runtime": {"kind": self.config.get("runtime_backend", "docker"), "backend": backend, "distribution": self.config["container_runtime"].get("distribution", "native"), "available": self.docker_available, "error": self.runtime_error}, "backend_load": backend_load, "backend_load_error": backend_load_error, "backend_recovery": {"state": getattr(self, "backend_recovery_state", "idle"), "attempt": getattr(self, "backend_recovery_attempt", 0), "retry_after_monotonic": getattr(self, "backend_recovery_after", 0.0)}, "context_grants": grants, "models": models, "instances": instances, "leases": self.active_leases(), "windows_gpu": external, "managed_container_names": self._managed_container_names(), "admission": {"draining": bool(self.draining), "drain_owner_kind": "runtime_maintenance" if str(self.drain_owner or "").startswith("runtime-maintenance:") else ("photo_gpu_reservation" if self.drain_owner and self.drain_owner != "unload" else ("unload" if self.drain_owner == "unload" else None)), "photo_gpu_reservation": {"active": bool(photo), "owner": photo["owner"] if photo else None, "expires_at": photo["expires"] if photo else None, "gpus": photo["gpus"] if photo else None}, "gpu_reservations": [self._reservation_public(item) for item in self._active_photo_reservations()], "runtime_maintenance": {"active": bool(maintenance), "owner": maintenance["owner"] if maintenance else None, "expires_at": maintenance["expires"] if maintenance else None}, "active_batches": self._active_batch_ids()}, "cards": self.card_states(models), "capacity_estimate": capacity, "runtime_gpu_observation_error": getattr(self, "runtime_gpu_error", None), "external_growth_pressure": {"active": self.external_pressure_active, "affected_lease_ids": sorted(self.external_pressure_leases)}, "budget_revision": getattr(self, "budget_revision", 0), "model_state": self.model_state, "requires_profile_change": False, "seats": self.seat_summary(), "agents": agents, "queue": [{"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": self.public_job_state(row["state"]), "context_tokens": row["context_length"], "created": row["created"]} for row in rows if row["state"] in ("queued", "acquiring")], "inference": {"active_requests": len(calls), "active_sequences": sum(int(item["choices"]) for item in calls), "reserved_tokens": sum(int(item["reserved_tokens"]) for item in calls)}}
 
     def backend_limits(self, model):
@@ -2063,10 +2073,10 @@ class Broker:
                 snapshot["guarantee_limit_tokens"] = None if kv_capacity is None else int(kv_capacity) - self.growth_knob("batch_reserve_tokens")
                 snapshot["agent_guarantee_tokens"] = self.growth_knob("agent_guarantee_tokens")
                 snapshot["agent_ceiling_tokens"] = self.growth_knob("agent_ceiling_tokens")
-                if model.get("resident_only") and kv_capacity is not None:
-                    room = self.growing_room(kv_capacity, model_name)
+                if model.get("resident_only"):
+                    room = self.growing_room(kv_capacity or 0, model_name)
                     seats = min(self.seat_cap(engine_for(model).limits(model)), int(model["max_concurrency"]))
-                    minimum = self.growth_profile(None, self.ledger_largest(model["max_context_tokens"], kv_capacity), pool=kv_capacity)["guarantee"]
+                    minimum = self.growth_profile(None, self.ledger_largest(model["max_context_tokens"], kv_capacity or 0), pool=kv_capacity or 0)["guarantee"]
                     snapshot["agent_admission_tokens"] = room
                     snapshot["additional_agent_slots"] = min(max(0, seats - len(self.seats)), room // minimum)
                 now = time.monotonic()
@@ -2137,6 +2147,11 @@ class Broker:
     def seat_budget(self, seat):
         return int(seat["guarantee"]) if seat.get("guarantee") else int(seat.get("committed") or 0)
 
+    def admission_budget(self, model, tokens, guarantee):
+        if guarantee is None:
+            return int(tokens)
+        return max(int(tokens), int(guarantee)) if self.resident_only(model) else int(guarantee)
+
     def ledger_guaranteed(self, model_name=None):
         return sum(self.seat_budget(seat) for seat in self.seats.values() if model_name is None or seat.get("model") == model_name)
 
@@ -2144,7 +2159,7 @@ class Broker:
         if pool is None or not budget or not self.growth_on():
             return False
         if not growing:
-            return self.ledger_guaranteed(model_name) + int(budget) > int(pool)
+            return sum(self.ledger_split(model_name)) + int(budget) > int(pool)
         return int(budget) > self.growing_room(pool, model_name)
 
     def resident_only(self, model_name):
@@ -2299,6 +2314,9 @@ class Broker:
         want = min(ceiling, max(window + max(step_min, window // 4), self.ledger_round(prompt_tokens + 2 * headroom)))
         model_name = seat["model"]
         free = int(pool) - self.ledger_committed(model_name)
+        if self.resident_only(model_name):
+            limit = max(window, guarantee) + self.ledger_floor(self.growing_room(pool, model_name))
+            want = min(self.ledger_round(want), limit)
         if want > guarantee and free - (want - window) >= self.growth_knob("growth_free_buffer_tokens") and not self.growth_frozen(model_name, pool, cap):
             seat.pop("waiting_since", None)
             seat.pop("needs_room", None)
@@ -2504,13 +2522,13 @@ class Broker:
         if key in self.seats:
             self.seat_queue.pop(ticket, None)
             return False
-        budget = int(tokens) if budget is None else int(budget)
-        if self.resident_only(model):
+        budget = self.admission_budget(model, tokens, budget)
+        resident = self.resident_only(model)
+        if resident:
             cap = min(cap, int(self.container_spec(model)["max_concurrency"]))
-            if growing:
-                budget = max(budget, int(tokens))
+        short = (resident or not front) and self.guarantee_short(budget, pool, model, growing)
         if not queue:
-            return len(self.seats) >= cap or bool(self.seat_queue) or self.seat_short(tokens, pool, model) or (not front and self.guarantee_short(budget, pool, model, growing))
+            return len(self.seats) >= cap or bool(self.seat_queue) or self.seat_short(tokens, pool, model) or short
         if ticket not in self.seat_queue:
             returning = self.seat_returning.pop(key, None) is not None
             self.seat_queue[ticket] = {"key": key, "seen": now, "rank": 0 if front else 1 if returning else 2, "window": int(tokens) if pool is not None else None, "model": model, "budget": budget, "growing": growing, "oneshot": oneshot, "since": now, "pool": pool}
@@ -2519,11 +2537,11 @@ class Broker:
             self.seat_queue.update(ordered)
         self.seat_queue[ticket]["seen"] = now
         head = next(iter(self.seat_queue))
-        if not growing and self.growth_on():
+        if (not growing or resident) and self.growth_on():
             passable = self.growth_knob("guarantee_pass_seconds")
             in_reserve = oneshot and self.ledger_split(model)[1] + budget <= self.growth_knob("batch_reserve_tokens")
             head = next((name for name, item in self.seat_queue.items() if not (item.get("growing") and (in_reserve or now - item.get("since", now) < passable) and self.guarantee_short(item.get("budget"), pool, item.get("model"), True))), ticket)
-        if len(self.seats) >= cap or head != ticket or (self.seat_queue[ticket]["rank"] != 0 and self.guarantee_short(budget, pool, model, growing)):
+        if len(self.seats) >= cap or head != ticket or short:
             return True
         if self.seat_short(tokens, pool, model):
             if not oneshot:
@@ -2709,7 +2727,7 @@ class Broker:
                 limiting_factor = "lease_sequence_limit"
             elif active_sequences + choices > max_sequences or (not interactive and other_sequences + choices > max_sequences - reserved_seats):
                 limiting_factor = "max_num_seqs"
-            elif seat_blocked and fresh_growth is not None and seat not in self.seats and len(self.seats) < self.seat_cap(limits) and self.guarantee_short(fresh_growth["guarantee"], seat_pool, lease["model_name"], True):
+            elif seat_blocked and fresh_growth is not None and seat not in self.seats and len(self.seats) < self.seat_cap(limits) and self.guarantee_short(self.admission_budget(lease["model_name"], seat_tokens, fresh_growth["guarantee"]), seat_pool, lease["model_name"], True):
                 limiting_factor = "context_guarantee"
             elif seat_blocked:
                 limiting_factor = "context_pool" if seat not in self.seats and len(self.seats) < self.seat_cap(limits) and self.seat_short(seat_tokens, seat_pool, lease["model_name"]) else "conversation_seats"
@@ -3861,20 +3879,24 @@ class Broker:
         cap_checked = 0.0
         shown = None
         ledger = self.ledger_on()
+        resident = self.resident_only(model_name)
         window = None
         pool = None
         while True:
-            if cap is None or time.monotonic() - cap_checked >= 30:
+            refreshed = cap is None or time.monotonic() - cap_checked >= 30 or (resident and next(iter(self.seat_queue), ticket) == ticket)
+            if refreshed:
                 model = await self.model(model_name)
                 limits = self.backend_limits(model)
                 if ledger:
                     try:
                         measured = await self.kv_capacity_tokens(model)
                     except HTTPException as exc:
-                        if exc.status_code != 503:
+                        if exc.status_code != 503 or (isinstance(exc.detail, dict) and exc.detail.get("retryable") is False):
+                            self.seat_queue.pop(ticket, None)
+                            self.revise_budget()
                             raise
                         measured = None
-                    if measured is None and self.resident_only(model_name):
+                    if measured is None and resident:
                         pool = None
                     if measured is None and pool is None:
                         if shown != "waiting for the engine to report its KV pool":
@@ -3892,10 +3914,15 @@ class Broker:
                 cap_checked = time.monotonic()
             async with self.lock:
                 now = time.monotonic()
+                changed = self.capacity_changed
                 tokens = self.ledger_round(window) if ledger else 0
                 if not self.seat_blocked(lease_id, ticket, cap, now, tokens=tokens, pool=pool, model=model_name, budget=growth["guarantee"] if growth else None, growing=bool(growth)):
+                    if resident and not refreshed:
+                        cap = None
+                        continue
                     self.seat_take(lease_id, ticket, model_name, lease_id, now, window=window, pinned=ledger, growth=growth)
                     self.seat_finished(lease_id)
+                    self.revise_budget()
                     break
                 ahead = list(self.seat_queue).index(ticket) if ticket in self.seat_queue else 0
                 committed = self.ledger_committed(model_name)
@@ -3906,7 +3933,8 @@ class Broker:
             if time.monotonic() - last_renew >= renew_interval:
                 await self.renew(lease_id, lease_ttl)
                 last_renew = time.monotonic()
-            await asyncio.sleep(poll)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(changed.wait(), timeout=poll)
         if shown is not None:
             self.update_agent_job(agent_id, state="starting", progress="LLM seat granted, starting the agent")
 
@@ -4703,13 +4731,9 @@ async def gpu_status():
     active = list(broker.inference_reservations.values())
     reserved_tokens = sum(int(item["reserved_tokens"]) for item in active)
     active_sequences = sum(int(item["choices"]) for item in active)
-    kv_capacity = None
-    kv_error = None
-    if model and model.get("ready_replicas"):
-        try:
-            kv_capacity = await broker.kv_capacity_tokens(model)
-        except HTTPException as exc:
-            kv_error = exc.detail
+    grants = status["context_grants"]
+    kv_capacity = grants.get("physical_kv_tokens")
+    kv_error = status.get("backend_load_error")
     jobs = [dict(row) for row in broker.db.execute("SELECT id,owner,workspace,lease_id,state,progress,error,context_length,context_mode,task_summary,created,updated FROM agent_jobs WHERE state NOT IN ('completed','succeeded','failed','cancelled','preempted','interrupted') ORDER BY created").fetchall()]
     capacity = status["capacity_estimate"][0] if status["capacity_estimate"] else None
     model_state = status.get("model_state", "unknown")
@@ -4721,7 +4745,6 @@ async def gpu_status():
     for row in jobs:
         requests = [item for item in active if item["lease_id"] == row["lease_id"]]
         agents.append({"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": broker.public_job_state(row["state"]), "context_tokens": row["context_length"], "context_mode": row["context_mode"], "updated": row["updated"], "workspace": row["workspace"], "progress": row["progress"], "error": row["error"], "cpu_state": "running" if row["state"] in ("starting", "running", "acquiring") else row["state"], "active_inference_requests": len(requests), "inference_state": "active" if requests else "idle", "seat": broker.seat_state(row["lease_id"])})
-    grants = broker.context_grant_snapshot(name, kv_capacity, int((getattr(broker, "backend_snapshots", {}).get(((model or {}).get("container") or {}).get("Id") or name, {}).get("capacity") or {}).get("kv_page_tokens") or 1)) if name else {}
     return {
         "service_state": "draining" if broker.draining else model_state,
         "mcp": {"available": True, "path": "/mcp"},
