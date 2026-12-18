@@ -114,6 +114,38 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["tools"][0]["name"], "f")
         self.assertEqual(payload["reasoning_effort"], "low")
 
+    async def test_resident_qengine_checks_both_cards_and_engine_layout(self):
+        broker = MagicMock(config={}, kv_capacity_by_instance={}, kv_capacity_by_model={})
+        broker.route = AsyncMock(return_value={"base_url": "http://x"})
+        cards = [dict(card=i, static_cold_mb=0, host_backed_mb=0, fx_given_back_mb=0) for i in range(2)]
+        model = dict(id="m", max_model_len=10000, max_num_seqs=4, kv_pool_tokens=30000, kv_cache="vram")
+        stats = {"parallel": {"vram": cards}}
+        broker.client.get = AsyncMock(side_effect=lambda url, **kw: Response(stats if url == "stats" else {"data": [model]}))
+        spec = dict(backend="qengine", resident_only=True, stats_url="stats", requires={"gpus": 2}, max_context_tokens=10000, max_concurrency=4)
+        async def capacity():
+            return await engine_for(spec).kv_capacity(broker, {"name": "m"}, spec)
+        for key, value in (("kv_cache", "ram"), ("max_num_seqs", 32), ("kv_pool_tokens", 0)):
+            old = model[key]
+            model[key] = value
+            with self.assertRaises(HTTPException):
+                await capacity()
+            model[key] = old
+        for bad in (cards[:1], cards[:1]*2, [cards[0], {"card": 1}]):
+            stats["parallel"]["vram"] = bad
+            with self.assertRaises(HTTPException):
+                await capacity()
+        stats["parallel"]["vram"] = cards
+        self.assertEqual(await capacity(), 28500)
+        broker._resident_check = None
+        for card in cards:
+            for field in ("host_backed_mb", "static_cold_mb", "fx_given_back_mb"):
+                card[field] = 1
+                with self.assertRaises(HTTPException) as ctx:
+                    await capacity()
+                self.assertEqual(ctx.exception.detail["code"], "qengine_weights_offloaded")
+                card[field] = 0
+        self.assertEqual(await capacity(), 28500)
+
     async def test_qengine_capacity_is_pool_minus_reserve_and_cached(self):
         broker = MagicMock()
         broker.config = {}

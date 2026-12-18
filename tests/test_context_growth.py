@@ -42,6 +42,38 @@ class GrowthTests(unittest.IsolatedAsyncioTestCase):
         broker.client = TokenClient(prompt)
         return await self.refused(broker, lease_id, leave=leave)
 
+    async def test_resident_slots_follow_live_windows_and_reopen_after_release(self):
+        name = "qwen3.8-27b"
+        broker = self.grow_broker(agent_guarantee_tokens=160 * K)
+        broker.container_spec(name).update(resident_only=True, max_concurrency=8)
+        def slots():
+            return broker.context_grant_snapshot(name, POOL)["additional_agent_slots"]
+        self.assertEqual(slots(), 7)
+        agents = [self.agent(broker, str(i)) for i in range(7)]
+        for key in agents[:5]:
+            await self.turn(broker, key, 10 * K)
+        self.assertEqual(slots(), 2)
+        await self.turn(broker, agents[0], 300 * K)
+        self.assertEqual(slots(), 1)
+        await self.turn(broker, agents[6], 10 * K)
+        self.assertEqual(slots(), 0)
+        await self.turn_refused(broker, agents[5], 10 * K)
+        broker.seat_drop(agents[0])
+        self.assertEqual(slots(), 2)
+        await self.turn(broker, agents[5], 10 * K)
+        self.assertEqual(slots(), 1)
+
+    async def test_resident_limit_counts_actual_start_and_engine_seats(self):
+        name = "qwen3.8-27b"
+        broker = self.grow_broker(agent_guarantee_tokens=64 * K)
+        broker.container_spec(name).update(resident_only=True, max_concurrency=3)
+        for i in range(3):
+            await self.turn(broker, self.agent(broker, str(i)), 10 * K)
+        self.assertEqual(broker.context_grant_snapshot(name, POOL)["additional_agent_slots"], 0)
+        await self.turn_refused(broker, self.agent(broker, "fourth"), 10 * K)
+        broker.seat_drop(next(iter(broker.seats)))
+        self.assertTrue(broker.seat_blocked("large", "large", 3, time.monotonic(), tokens=1100*K, pool=POOL, model=name, budget=64*K, growing=True))
+
     async def test_the_hard_guarantee_admits_nine_agents_and_queues_the_tenth(self):
         broker = self.grow_broker()
         for index in range(9):

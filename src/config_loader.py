@@ -186,6 +186,13 @@ def validate(config):
         if backend not in ENGINES:
             problems.append(f"model {name}: backend {backend!r} is not one of {sorted(ENGINES)}")
             continue
+        if not isinstance(spec.get("resident_only", False), bool):
+            problems.append(f"model {name}: resident_only must be a boolean")
+        elif spec.get("resident_only"):
+            if backend != "qengine" or not spec.get("stats_url") or not isinstance(spec.get("requires"), dict) or not spec["requires"].get("gpus"):
+                problems.append(f"model {name}: resident_only requires qengine, stats_url and requires.gpus")
+            if str((spec.get("environment") or {}).get("FLASH_MAX_SEQS")) != str(spec.get("max_concurrency")):
+                problems.append(f"model {name}: resident_only needs FLASH_MAX_SEQS equal to max_concurrency")
         for key in ("container_name", "image", "host_port", "container_port"):
             if key not in spec:
                 problems.append(f"model {name}: {key} is required")

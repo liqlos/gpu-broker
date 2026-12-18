@@ -319,6 +319,11 @@ class QEngineEngine(Engine):
     async def kv_capacity(self, broker, model, spec):
         key = (model.get("container") or {}).get("Id") or model["name"]
         cached = broker.kv_capacity_by_instance.get(key)
+        if spec.get("resident_only"):
+            last = broker.__dict__.get("_resident_check")
+            if not cached or not last or last[0] != key or time.monotonic() - last[1] >= 5:
+                await self.check_residency(broker, spec)
+                broker._resident_check = (key, time.monotonic())
         if cached:
             return cached
         route = await broker.route(model["name"])
@@ -332,6 +337,8 @@ class QEngineEngine(Engine):
             pool = int(entry.get("kv_pool_tokens_now") or entry.get("kv_pool_tokens") or 0)
         except (httpx.HTTPError, StopIteration, KeyError, TypeError, ValueError) as exc:
             raise HTTPException(503, {"code": "kv_measurement_unavailable", "requested": {"model": model["name"]}, "available": {}, "limiting_factor": "qengine_models_api", "retryable": True, "alternatives": [{"action": "retry"}]}) from exc
+        if spec.get("resident_only") and (entry.get("kv_cache") != "vram" or pool < 1 or entry.get("max_num_seqs") != int(spec["max_concurrency"])):
+            raise HTTPException(503, {"code": "qengine_resident_limits_mismatch", "retryable": False})
         if max_context < 1 or max_concurrency < 1:
             raise HTTPException(503, {"code": "kv_measurement_invalid", "requested": {"model": model["name"]}, "available": {"model": entry}, "limiting_factor": "qengine_models_api", "retryable": False, "alternatives": []})
         capacity = min(max_context, int(spec["max_context_tokens"])) * min(max_concurrency, int(spec["max_concurrency"]))
@@ -340,6 +347,26 @@ class QEngineEngine(Engine):
         broker.kv_capacity_by_instance[key] = capacity
         broker.kv_capacity_by_model[model["name"]] = capacity
         return capacity
+
+    async def check_residency(self, broker, spec):
+        try:
+            response = await broker.client.get(spec["stats_url"], timeout=2)
+            response.raise_for_status()
+            cards = response.json()["parallel"]["vram"]
+            count = spec["requires"]["gpus"]
+            if not isinstance(cards, list) or len(cards) != count or not count:
+                raise ValueError
+            if any(type(card["card"]) is not int for card in cards) or sorted(card["card"] for card in cards) != list(range(count)):
+                raise ValueError
+            for card in cards:
+                for field in ("static_cold_mb", "host_backed_mb", "fx_given_back_mb"):
+                    value = card[field]
+                    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                        raise ValueError
+                    if value:
+                        raise HTTPException(503, {"code": "qengine_weights_offloaded", "card": card["card"], "field": field, "mb": value, "retryable": True})
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+            raise HTTPException(503, {"code": "qengine_residency_unknown", "retryable": True}) from exc
 
     def tokenize_request(self, route, lease, body, api):
         require_messages(body)

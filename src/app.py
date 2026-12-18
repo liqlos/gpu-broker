@@ -2063,6 +2063,12 @@ class Broker:
                 snapshot["guarantee_limit_tokens"] = None if kv_capacity is None else int(kv_capacity) - self.growth_knob("batch_reserve_tokens")
                 snapshot["agent_guarantee_tokens"] = self.growth_knob("agent_guarantee_tokens")
                 snapshot["agent_ceiling_tokens"] = self.growth_knob("agent_ceiling_tokens")
+                if model.get("resident_only") and kv_capacity is not None:
+                    room = self.growing_room(kv_capacity, model_name)
+                    seats = min(self.seat_cap(engine_for(model).limits(model)), int(model["max_concurrency"]))
+                    minimum = self.growth_profile(None, self.ledger_largest(model["max_context_tokens"], kv_capacity), pool=kv_capacity)["guarantee"]
+                    snapshot["agent_admission_tokens"] = room
+                    snapshot["additional_agent_slots"] = min(max(0, seats - len(self.seats)), room // minimum)
                 now = time.monotonic()
                 agent_keys = set(getattr(self, "agent_leases", {}).values())
                 running = sum(1 for key, seat in self.seats.items() if seat.get("model") == model_name and seat.get("guarantee") and key in agent_keys)
@@ -2139,19 +2145,25 @@ class Broker:
             return False
         if not growing:
             return self.ledger_guaranteed(model_name) + int(budget) > int(pool)
-        reserve = self.growth_knob("batch_reserve_tokens")
+        return int(budget) > self.growing_room(pool, model_name)
+
+    def resident_only(self, model_name):
+        return self.config.get("container_runtime", {}).get("models", {}).get(model_name, {}).get("resident_only", False)
+
+    def growing_room(self, pool, model_name):
         held, batches = self.ledger_split(model_name)
-        return held + max(0, batches - reserve) + int(budget) > int(pool) - reserve
+        return max(0, int(pool) - held - max(batches, self.growth_knob("batch_reserve_tokens")))
 
     def ledger_split(self, model_name=None):
         held = batches = 0
+        resident = self.resident_only(model_name)
         for seat in self.seats.values():
             if model_name is not None and seat.get("model") != model_name:
                 continue
             if seat.get("oneshot"):
                 batches += self.seat_budget(seat)
             else:
-                held += self.seat_budget(seat)
+                held += max(self.seat_budget(seat), int(seat.get("committed") or 0) if resident else 0)
         return held, batches
 
     def growth_frozen(self, model_name, pool, cap):
@@ -2493,6 +2505,10 @@ class Broker:
             self.seat_queue.pop(ticket, None)
             return False
         budget = int(tokens) if budget is None else int(budget)
+        if self.resident_only(model):
+            cap = min(cap, int(self.container_spec(model)["max_concurrency"]))
+            if growing:
+                budget = max(budget, int(tokens))
         if not queue:
             return len(self.seats) >= cap or bool(self.seat_queue) or self.seat_short(tokens, pool, model) or (not front and self.guarantee_short(budget, pool, model, growing))
         if ticket not in self.seat_queue:
@@ -3858,6 +3874,8 @@ class Broker:
                         if exc.status_code != 503:
                             raise
                         measured = None
+                    if measured is None and self.resident_only(model_name):
+                        pool = None
                     if measured is None and pool is None:
                         if shown != "waiting for the engine to report its KV pool":
                             shown = "waiting for the engine to report its KV pool"
