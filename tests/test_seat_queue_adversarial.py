@@ -2,6 +2,7 @@ import asyncio
 import random
 import time
 import unittest
+from unittest.mock import AsyncMock, MagicMock
 
 from app import HTTPException
 import test_conversation_seats as seats_module
@@ -45,6 +46,17 @@ class AdversarialSeatTests(unittest.IsolatedAsyncioTestCase):
         broker.seat_blocked("r", "seat:r", 0, now)
         order = list(broker.seat_queue)
         self.assertEqual(order[:3], ["seat:o1", "seat:o2", "seat:r"])
+
+    async def test_disconnected_client_unblocks_the_next_waiter(self):
+        broker = self.make(wait=3600)
+        await self.fill(broker)
+        request = MagicMock(headers={})
+        request.is_disconnected = AsyncMock(return_value=True)
+        with self.assertRaises(HTTPException) as caught:
+            await broker.proxy("lease-5", dict(BODY), request)
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertFalse(broker.seat_queue)
+        self.assertFalse(broker.seat_waiters)
 
     async def test_second_request_of_a_session_keeps_the_place_when_the_first_leaves(self):
         broker = self.make(wait=3600)

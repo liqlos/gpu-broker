@@ -317,6 +317,39 @@ class BatchLeaseReuseTests(unittest.IsolatedAsyncioTestCase):
             broker.gate.set()
             broker.db.close()
 
+    async def test_short_item_can_reach_resident_admission_behind_a_full_wave_of_waiters(self):
+        broker = RunningBroker()
+        broker.ledger_on = lambda: True
+        broker.container_spec = lambda name: {"resident_only": True}
+        broker.seats = {}
+        small = asyncio.Event()
+        finish = asyncio.Event()
+        async def proxy(lease_id, body, request, seat_key):
+            if body["max_tokens"] > 128:
+                await finish.wait()
+            else:
+                broker.seats[seat_key] = {}
+                small.set()
+                await finish.wait()
+            return await RunningBroker.proxy(broker, lease_id, body, request)
+        broker.proxy = proxy
+        manager = BatchManager(broker, SimpleNamespace)
+        try:
+            items = [{"item_id": str(i), "prompt": "Test", "max_tokens": n} for i, n in enumerate([2048] * 4 + [128])]
+            batch = await manager.submit("Codex", items)
+            task = manager.tasks[batch["batch_id"]]
+            try:
+                await asyncio.wait_for(small.wait(), 1)
+                states = [item["state"] for item in manager.snapshot(batch["batch_id"])["items"]]
+                self.assertEqual(states, ["queued"] * 4 + ["running"])
+            finally:
+                finish.set()
+                await task
+            self.assertEqual(broker.acquired, [("1", 4)])
+            self.assertEqual(manager.snapshot(batch["batch_id"])["state"], "succeeded")
+        finally:
+            broker.db.close()
+
     async def test_free_lane_takes_next_queued_item(self):
         broker = RunningBroker()
         broker.client = OneSlowClient()

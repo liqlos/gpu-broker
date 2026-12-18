@@ -16,6 +16,7 @@ class BatchManager:
         self.broker = broker
         self.lease_request_type = lease_request_type
         self.tasks = {}
+        self.resident_leases = {}
         self.lock = asyncio.Lock()
         if not hasattr(self.broker, "lock"):
             self.broker.lock = asyncio.Lock()
@@ -93,6 +94,11 @@ class BatchManager:
             raise HTTPException(404, {"code": "batch_not_found", "batch_id": batch_id})
         rows = self.broker.db.execute("SELECT item_id,max_tokens,state,result,error,attempts,updated,reasoning_level,model FROM inference_batch_items WHERE batch_id=? ORDER BY rowid", (batch_id,)).fetchall()
         items = [{"item_id": row["item_id"], "max_tokens": row["max_tokens"], "state": row["state"], "result": json.loads(row["result"]) if row["result"] else None, "error": json.loads(row["error"]) if row["error"] else None, "attempts": row["attempts"], "updated": row["updated"], "reasoning_level": row["reasoning_level"], "model": row["model"] or self.default_model()} for row in rows]
+        lease_id = self.resident_leases.get(batch_id)
+        if lease_id:
+            for item in items:
+                if item["state"] == "running" and f"{lease_id}:{item['item_id']}" not in self.broker.seats:
+                    item["state"] = "queued"
         return {"batch_id": batch_id, "owner": batch["owner"], "state": batch["state"], "created": batch["created"], "updated": batch["updated"], "items": items}
 
     async def submit(self, owner, items, idempotency_key=None):
@@ -171,10 +177,14 @@ class BatchManager:
                             raise
                         await asyncio.sleep(1)
                 heartbeat_task = asyncio.create_task(self.lease_heartbeat(lease_id))
-                pending = asyncio.Queue()
-                for item_id in item_ids:
-                    pending.put_nowait(item_id)
-                lane_tasks = [asyncio.create_task(self.run_lane(batch_id, pending, lease_id, model_name)) for _ in range(lane_count)]
+                if self.broker.ledger_on() and self.broker.container_spec(model_name).get("resident_only"):
+                    self.resident_leases[batch_id] = lease_id
+                    lane_tasks = [asyncio.create_task(self.run_item(batch_id, item_id, lease_id, model_name)) for item_id in item_ids]
+                else:
+                    pending = asyncio.Queue()
+                    for item_id in item_ids:
+                        pending.put_nowait(item_id)
+                    lane_tasks = [asyncio.create_task(self.run_lane(batch_id, pending, lease_id, model_name)) for _ in range(lane_count)]
                 try:
                     lane_group = asyncio.gather(*lane_tasks)
                     done, _ = await asyncio.wait((lane_group, heartbeat_task), return_when=asyncio.FIRST_COMPLETED)
@@ -189,6 +199,8 @@ class BatchManager:
                     if lane_group is not None:
                         await asyncio.gather(lane_group, return_exceptions=True)
                     raise
+                finally:
+                    self.resident_leases.pop(batch_id, None)
                 if len(groups) > 1:
                     heartbeat_task.cancel()
                     await asyncio.gather(heartbeat_task, return_exceptions=True)

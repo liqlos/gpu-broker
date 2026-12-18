@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 import json
 import tempfile
 import time
@@ -63,6 +64,170 @@ class GrowthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(slots(), 2)
         await self.turn(broker, agents[5], 10 * K)
         self.assertEqual(slots(), 1)
+
+    async def test_growing_group_queues_more_jobs_than_hardware_seats_without_reserving_ceilings(self):
+        broker = self.grow_broker(conversation_seats=2)
+        broker.container_spec("qwen3.8-27b").update(resident_only=True, max_concurrency=2)
+        broker.require_agent_runner = MagicMock(return_value="pi")
+        broker.start_agent = AsyncMock(side_effect=[{"agent_id": str(i), "state": "queued"} for i in range(4)])
+        broker.release_shared_lease_after_agents = AsyncMock()
+        tasks = [{"task": str(i)} for i in range(4)]
+        result = await broker.start_agents("Codex", tasks)
+        self.assertEqual(len(result["agents"]), 4)
+        self.assertEqual(len(broker.active_leases("agent")), 4)
+        self.assertEqual(result["committed_context_tokens"], 0)
+        self.assertEqual(broker.seats, {})
+        broker.max_agent_leases = 6
+        with self.assertRaises(HTTPException) as caught:
+            await broker.start_agents("Codex", tasks)
+        self.assertEqual(caught.exception.detail["code"], "agent_queue_full")
+        self.assertEqual(len(broker.active_leases("agent")), 4)
+
+    async def test_mixed_agent_ceilings_reuse_the_same_pool_without_reducing_normal_guarantees(self):
+        name = "qwen3.8-27b"
+        pool = 1408 * K
+        broker = self.grow_broker(pool=pool, agent_guarantee_tokens=160 * K, agent_min_context_tokens=96 * K)
+        broker.container_spec(name).update(resident_only=True, max_concurrency=16)
+        def openings():
+            info = broker.context_grant_snapshot(name, pool)
+            return info["additional_agent_slots"], info["additional_compact_agent_slots"], info["additional_request_slots"]
+        self.assertEqual(openings(), (8, 14, 16))
+        normal = self.agent(broker, "normal", pool=pool)
+        await self.turn(broker, normal, 5 * K)
+        self.assertEqual(broker.seats[normal]["guarantee"], 160 * K)
+        self.assertEqual(openings(), (7, 12, 15))
+        for i in range(12):
+            short = self.agent(broker, f"short{i}", ceiling=(64 if i == 0 else 96) * K, pool=pool)
+            await self.turn(broker, short, 5 * K)
+            self.assertEqual(broker.seats[short]["ceiling"], 96 * K)
+        self.assertEqual(openings(), (0, 0, 3))
+        await self.turn_refused(broker, self.agent(broker, "waiting", ceiling=96 * K, pool=pool), 5 * K)
+        broker.seat_drop(normal)
+        self.assertEqual(openings(), (1, 2, 4))
+        await self.turn(broker, "waiting", 5 * K)
+        self.assertEqual(openings(), (0, 1, 3))
+
+    async def test_resident_partial_wave_starts_three_waits_one_and_refills(self):
+        name = "qwen3.8-27b"
+        broker = self.grow_broker(agent_guarantee_tokens=160 * K, agent_seat_poll_seconds=60)
+        broker.container_spec(name).update(resident_only=True, max_concurrency=16)
+        for key, window in (("a", 204800), ("b", 204288), ("c", 163840)):
+            await self.call(broker, self.lease(broker, key, window))
+        def snapshot():
+            return broker.context_grant_snapshot(name, POOL)
+        self.assertEqual(snapshot()["agent_admission_tokens"], 651776)
+        self.assertEqual(snapshot()["additional_agent_slots"], 3)
+        self.assertEqual(snapshot()["additional_request_slots"], 13)
+        waiting = asyncio.Event()
+        broker.update_agent_job = MagicMock(side_effect=lambda *args, **kwargs: waiting.set())
+        jobs = [self.agent(broker, str(i)) for i in range(4)]
+        tasks = [asyncio.create_task(broker.wait_agent_seat("job-" + key, key, name, 300, growth=broker.agent_growth[key])) for key in jobs]
+        await asyncio.wait_for(waiting.wait(), 1)
+        self.assertEqual(sum(key in broker.seats for key in jobs), 3)
+        self.assertEqual(snapshot()["additional_agent_slots"], 0)
+        self.assertEqual(snapshot()["additional_request_slots"], 10)
+        self.assertEqual(snapshot()["agents_waiting"], 1)
+        self.assertEqual(snapshot()["waiting"][0]["admission_tokens"], 163840)
+        self.assertEqual(snapshot()["waiting"][0]["shortfall_tokens"], 3584)
+        broker.seat_drop("b")
+        await asyncio.wait_for(asyncio.gather(*tasks), 1)
+        self.assertEqual(snapshot()["agents_running"], 4)
+        self.assertEqual(snapshot()["agents_waiting"], 0)
+
+    async def test_cancelled_agent_releases_its_queue_position_before_ticket_expiry(self):
+        name = "qwen3.8-27b"
+        broker = self.grow_broker(agent_seat_poll_seconds=60)
+        broker.container_spec(name).update(resident_only=True, max_concurrency=1)
+        await self.turn(broker, self.agent(broker, "first"), 10 * K)
+        waiting = asyncio.Event()
+        broker.update_agent_job = MagicMock(side_effect=lambda *args, **kwargs: waiting.set())
+        key = self.agent(broker, "cancel")
+        task = asyncio.create_task(broker.wait_agent_seat("job-cancel", key, name, 300, growth=broker.agent_growth[key]))
+        await asyncio.wait_for(waiting.wait(), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        await broker.release(key)
+        broker.seat_drop("first")
+        await self.turn(broker, self.agent(broker, "next"), 10 * K)
+        self.assertEqual(list(broker.seats), ["next"])
+        self.assertFalse(broker.seat_queue)
+
+    async def test_resident_batch_backfills_a_gap_until_the_larger_request_ages(self):
+        name = "qwen3.8-27b"
+        broker = self.grow_broker(pool=64 * K, prompt=K, agent_guarantee_tokens=32 * K, batch_reserve_tokens=0)
+        broker.container_spec(name).update(resident_only=True, max_concurrency=16)
+        await self.call(broker, self.lease(broker, "held", 57 * K))
+        def snapshot():
+            return broker.context_grant_snapshot(name, 64 * K)
+        def body(n):
+            return {"messages": BODY["messages"], "max_tokens": n}
+        await self.refused(broker, self.lease(broker, "large"), body=body(10 * K), leave=False)
+        self.assertEqual(snapshot()["additional_request_slots"], 3)
+        call = await broker.reserve_inference(self.lease(broker, "small"), body(2 * K + 1), "chat/completions", counted={})
+        self.assertEqual(snapshot()["request_admission_tokens"], 3584)
+        self.assertEqual(snapshot()["additional_request_slots"], 1)
+        broker.release_inference_reservation(call[0])
+        self.assertEqual(snapshot()["additional_request_slots"], 3)
+        next(iter(broker.seat_queue.values()))["since"] -= 121
+        await self.refused(broker, "small", body=body(2 * K))
+        broker.seat_drop("held")
+        await self.call(broker, "large", body=body(10 * K))
+
+    async def test_resident_agent_session_and_batch_interleavings(self):
+        model = "qwen3.8-27b"
+        pool = 400 * K
+        broker = self.grow_broker(pool=pool, agent_guarantee_tokens=160 * K)
+        broker.container_spec(model).update(resident_only=True, max_concurrency=4)
+        agent = self.agent(broker, "agent", pool=pool)
+        session = self.lease(broker, "session", 135 * K)
+        batch = self.lease(broker, "batch")
+        events = ("start", "grow", "compact", "finish", "connect", "disconnect", "submit", "complete")
+        for order in itertools.permutations(events):
+            if not (order.index("start") < order.index("grow") < order.index("compact") < order.index("finish")
+                    and order.index("connect") < order.index("disconnect") and order.index("submit") < order.index("complete")):
+                continue
+            call = None
+            for i, action in enumerate(order):
+                trace = " -> ".join(order[:i + 1])
+                if action == "start":
+                    await self.turn(broker, agent, 10 * K)
+                elif action == "grow":
+                    if session in broker.seats or batch in broker.seats:
+                        refusal = await self.turn_refused(broker, agent, 220 * K)
+                        self.assertEqual(refusal.status_code, 400, trace)
+                    else:
+                        await self.turn(broker, agent, 220 * K)
+                elif action == "compact":
+                    await self.turn(broker, agent, 10 * K)
+                elif action == "finish":
+                    broker.seat_drop(agent)
+                elif action == "connect":
+                    if agent in broker.seats and broker.seats[agent]["window"] + 135 * K > pool:
+                        refusal = await self.turn_refused(broker, session, 10 * K)
+                        self.assertEqual(refusal.status_code, 409, trace)
+                    else:
+                        await self.turn(broker, session, 10 * K)
+                elif action == "disconnect":
+                    broker.seat_drop(session)
+                elif action == "submit":
+                    body = {"messages": BODY["messages"], "max_tokens": 50 * K}
+                    call = await broker.reserve_inference(batch, body, "chat/completions", counted={"prompt_tokens": 20 * K + 1})
+                elif action == "complete":
+                    broker.release_inference_reservation(call[0])
+                grants = broker.context_grant_snapshot(model, pool)
+                fixed = 135 * K if session in broker.seats else 0
+                live = 70 * K + 512 if batch in broker.seats else 0
+                if agent in broker.seats:
+                    fixed += max(160 * K, broker.seats[agent]["window"])
+                self.assertLessEqual(fixed + live, pool, trace)
+                for count in range(1, 5):
+                    fits = len(broker.seats) + count <= 4
+                    self.assertEqual(grants["additional_agent_slots"] >= count,
+                                     fits and fixed + count * 160 * K + max(live, 64 * K) <= pool, trace)
+                    self.assertEqual(grants["additional_request_slots"] >= count,
+                                     fits and fixed + live + count * 2048 <= pool, trace)
+            self.assertFalse(broker.seats or broker.inference_reservations, trace)
 
     async def test_resident_limit_counts_actual_start_and_engine_seats(self):
         name = "qwen3.8-27b"
@@ -662,6 +827,12 @@ class GrowthTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GrowthTextTests(unittest.TestCase):
+    def test_compact_context_must_cover_headroom_and_stay_within_the_normal_guarantee(self):
+        import config_loader
+        for size, valid in ((0, False), ("98304", False), (65535, False), (98304, True), (163841, False)):
+            issues = config_loader.validate({"agent_min_context_tokens": size})
+            self.assertEqual(any("agent_min_context_tokens" in issue for issue in issues), not valid)
+
     def test_growth_instructions_name_the_ceiling_and_no_agent_count(self):
         import app
         hardware = {"machine": "m", "model": "x", "label": "x", "backend": "b", "where": "all cards", "seats": 32, "context": 1048576, "agent_window": 409600, "ledger": True, "growth": True, "guarantee": 131072, "start_extra": 65536}

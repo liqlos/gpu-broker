@@ -177,6 +177,12 @@ def growth_warnings(config):
 
 def validate(config):
     problems = []
+    if "agent_min_context_tokens" in config:
+        minimum = config["agent_min_context_tokens"]
+        low = max(2048, 2 * int(config.get("context_headroom_tokens", 32768)))
+        high = int(config.get("agent_guarantee_tokens", AGENT_GUARANTEE_TOKENS))
+        if type(minimum) is not int or not low <= minimum <= high:
+            problems.append(f"agent_min_context_tokens must be between {low} and {high}")
     runtime = config.get("container_runtime") or {}
     models = runtime.get("models") or {}
     if not models:
