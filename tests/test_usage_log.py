@@ -38,6 +38,94 @@ class ScannerTests(unittest.TestCase):
         err.close()
         self.assertEqual(err.error_code, "backend_interrupted")
 
+    def test_ordinary_error_content_is_not_an_error(self):
+        data = sse(
+            {"choices": [{"delta": {"content": "error"}}]},
+            {"choices": [{"delta": {"content": " more"}}]},
+            {"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 100, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 80}, "completion_tokens_details": {"reasoning_tokens": 5}}},
+        )
+        scanner = ul.ResponseScanner()
+        for i in range(0, len(data), 7):
+            scanner.feed(data[i:i + 7], now=1.0)
+        scanner.close()
+        self.assertIsNone(scanner.error_code)
+        self.assertEqual(scanner.finish_reason, "tool_calls")
+        self.assertEqual((scanner.prompt_tokens, scanner.cached_tokens, scanner.completion_tokens, scanner.reasoning_tokens), (100, 80, 20, 5))
+        self.assertEqual(scanner.first_chunk, 1.0)
+        rec = ul.build_request_record({"start": 0.0, "sent": 0.5, "stream": True, "status": 200, "model": "m", "client": "agent"}, scanner, end=3.0)
+        self.assertEqual((rec["finish_reason"], rec["error_code"]), ("tool_calls", None))
+
+    def test_genuine_stream_errors_keep_their_codes(self):
+        cases = [
+            (sse({"error": {"code": "backend_interrupted", "message": "detail"}}), "backend_interrupted"),
+            (sse({"type": "error", "code": "rate_limit_exceeded", "message": "detail"}), "rate_limit_exceeded"),
+            (sse({"type": "response.failed", "response": {"id": "resp_1", "error": {"code": "server_error", "message": "detail"}}}), "server_error"),
+            (sse({"type": "error", "error": {"type": "overloaded_error", "code": "engine_busy"}}), "engine_busy"),
+            (sse({"type": "error", "code": 503, "message": "detail"}), "503"),
+            (sse({"error": {"code": 429, "message": "detail"}}), "429"),
+        ]
+        for data, code in cases:
+            scanner = ul.ResponseScanner()
+            scanner.feed(data)
+            scanner.close()
+            self.assertEqual(scanner.error_code, code)
+
+    def test_null_and_nested_error_fields_are_not_errors(self):
+        data = sse(
+            {"error": None, "choices": [{"delta": {"content": "ok"}}]},
+            {"choices": [{"delta": {"tool_calls": [{"function": {"name": "f", "arguments": '{"error": true}'}}]}}]},
+            {"type": "tool_result", "tool": {"error": None}},
+            {"error": "plain message"},
+            {"error": 42},
+            {"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 5, "completion_tokens": 2}},
+        )
+        scanner = ul.ResponseScanner()
+        for i in range(0, len(data), 11):
+            scanner.feed(data[i:i + 11], now=1.0)
+        scanner.close()
+        self.assertIsNone(scanner.error_code)
+        self.assertEqual(scanner.finish_reason, "stop")
+        self.assertEqual((scanner.prompt_tokens, scanner.completion_tokens), (5, 2))
+
+    def test_message_only_error_does_not_leak_content(self):
+        scanner = ul.ResponseScanner()
+        scanner.feed(sse({"error": {"message": "SECRET-DETAIL"}}))
+        scanner.close()
+        self.assertEqual(scanner.error_code, "error")
+        scanner2 = ul.ResponseScanner()
+        scanner2.feed(sse({"type": "error", "message": "SECRET-DETAIL"}))
+        scanner2.close()
+        self.assertEqual(scanner2.error_code, "error")
+        for payload in [
+            {"error": {"code": {"detail": "SECRET-DETAIL"}, "message": "SECRET-DETAIL"}},
+            {"error": {"code": ["SECRET-DETAIL"], "message": "SECRET-DETAIL"}},
+            {"error": {"code": "rate limit exceeded", "message": "SECRET-DETAIL"}},
+            {"error": {"code": True, "message": "SECRET-DETAIL"}},
+            {"error": {"code": "y" * 129, "message": "SECRET-DETAIL"}},
+            {"type": "error", "code": {"detail": "SECRET-DETAIL"}, "message": "SECRET-DETAIL"},
+            {"type": "error", "error": {"code": "engine busy", "message": "SECRET-DETAIL"}},
+        ]:
+            scanner3 = ul.ResponseScanner()
+            scanner3.feed(sse(payload))
+            scanner3.close()
+            self.assertEqual(scanner3.error_code, "error")
+            rec = ul.build_request_record({"start": 0.0, "sent": 1.0, "stream": True, "status": 200}, scanner3, end=3.0)
+            self.assertNotIn("SECRET-DETAIL", json.dumps(rec))
+        rec = ul.build_request_record({"start": 0.0, "sent": 1.0, "stream": True, "status": 200}, scanner, end=3.0)
+        self.assertNotIn("SECRET-DETAIL", json.dumps(rec))
+        self.assertEqual((rec["finish_reason"], rec["error_code"]), ("error", "error"))
+
+    def test_invalid_lines_are_tolerated(self):
+        scanner = ul.ResponseScanner()
+        scanner.feed(b"event: ping\n\n")
+        scanner.feed(b": keep-alive\n\n")
+        scanner.feed(b"data: {not json\n\n")
+        scanner.feed(b'data: {"error": {"code": "x"\n\n')
+        scanner.feed(b"data: [DONE]\n\n")
+        scanner.close()
+        self.assertIsNone(scanner.error_code)
+        self.assertIsNone(scanner.finish_reason)
+
 
 class RecordTests(unittest.TestCase):
     def ctx(self, **extra):

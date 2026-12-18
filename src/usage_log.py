@@ -22,7 +22,7 @@ SNAPSHOT_KEY = re.compile(r"lookup|evict|archive|mem_avail|pool|slots_|draft|cac
 SNAPSHOT_MAX_KEYS = 120
 FINISH_REASONS = ("stop", "tool_calls", "length")
 FINISH = re.compile(rb'"finish_reason"\s*:\s*"([A-Za-z_]+)"')
-ERROR_CODE = re.compile(rb'"code"\s*:\s*"?([A-Za-z0-9_.\-]+)')
+ERROR_CODE = re.compile(r"[A-Za-z0-9_.\-]{1,128}")
 
 
 def session_hash(key):
@@ -162,8 +162,12 @@ class ResponseScanner:
         if not payload or payload == b"[DONE]":
             return
         if b'"error"' in payload and self.error_code is None:
-            match = ERROR_CODE.search(payload[payload.find(b'"error"'):])
-            self.error_code = match.group(1).decode() if match else "error"
+            try:
+                code = error_code_of(json.loads(payload))
+            except ValueError:
+                code = None
+            if code is not None:
+                self.error_code = code
         match = FINISH.search(payload)
         if match:
             self.finish_reason = match.group(1).decode()
@@ -202,13 +206,41 @@ class ResponseScanner:
             choices = obj.get("choices") if isinstance(obj, dict) else None
             if isinstance(choices, list) and choices and isinstance(choices[0], dict):
                 self.finish_reason = choices[0].get("finish_reason") or self.finish_reason
-            if isinstance(obj, dict) and isinstance(obj.get("error"), dict):
-                self.error_code = str(obj["error"].get("code") or "error")
+            code = error_code_of(obj)
+            if code is not None:
+                self.error_code = code
             elif isinstance(obj, dict) and obj.get("status") == "incomplete":
                 self.finish_reason = "length"
         elif self.mode == "sse" and self.pending:
             self.line(self.pending)
             self.pending = b""
+
+
+def error_code_value(value):
+    if isinstance(value, str) and ERROR_CODE.fullmatch(value):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return None
+
+
+def error_code_of(obj):
+    if not isinstance(obj, dict):
+        return None
+    if obj.get("type") == "error":
+        code = error_code_value(obj.get("code"))
+        if code is None:
+            error = obj.get("error")
+            if isinstance(error, dict):
+                code = error_code_value(error.get("code"))
+        return code or "error"
+    error = obj.get("error")
+    if not isinstance(error, dict):
+        response = obj.get("response")
+        error = response.get("error") if isinstance(response, dict) else None
+    if isinstance(error, dict):
+        return error_code_value(error.get("code")) or "error"
+    return None
 
 
 def first_number(*values):
