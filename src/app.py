@@ -741,7 +741,8 @@ class Broker:
                 await self.monitor_backend_recovery()
             with contextlib.suppress(Exception):
                 await self.evaluate_external_pressure()
-            if self.uses_docker() and not self.active_leases() and self.agent_tasks == {} and time.monotonic() - self.last_model_activity >= float(self.model_option(self.primary_model_name(), "idle_unload_seconds", self.config.get("model_idle_unload_seconds", 300))):
+            idle_timeout = float(self.model_option(self.primary_model_name(), "idle_unload_seconds", self.config.get("model_idle_unload_seconds", 300)))
+            if self.uses_docker() and idle_timeout >= 0 and not self.active_leases() and not self.agent_tasks and time.monotonic() - self.last_model_activity >= idle_timeout:
                 with contextlib.suppress(Exception):
                     await self.unload_model(False, timeout=0)
             await asyncio.sleep(interval)

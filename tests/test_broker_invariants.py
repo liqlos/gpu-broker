@@ -20,6 +20,23 @@ class BrokerLifecycleTests(IsolatedAsyncioTestCase):
     def insert_job(self, broker, state="running"):
         broker.db.execute("INSERT INTO agent_jobs(id,owner,workspace,state,created,updated,context_length,task_summary) VALUES(?,?,?,?,?,?,?,?)", ("job-1", "Codex", "/home/test/repo", state, 1, 1, 2048, "small change"))
 
+    async def test_model_can_opt_out_of_idle_unload_with_a_negative_timeout(self):
+        broker = self.make_broker()
+        model = broker.container_spec("qwen3.8-27b")
+        broker.last_model_activity = time.monotonic() - 7200
+        broker.config["model_idle_unload_seconds"] = 3600
+        broker.sample_external = AsyncMock()
+        broker.monitor_backend_recovery = AsyncMock()
+        broker.evaluate_external_pressure = AsyncMock()
+        broker.unload_model = AsyncMock()
+        for seconds, expected in ((-1, 0), (None, 1), (0, 1)):
+            model["idle_unload_seconds"] = seconds
+            broker.unload_model.reset_mock()
+            with patch("app.asyncio.sleep", side_effect=asyncio.CancelledError):
+                with self.assertRaises(asyncio.CancelledError):
+                    await broker.monitor_external()
+            self.assertEqual(broker.unload_model.await_count, expected)
+
     async def test_unload_enters_draining_and_waits_for_active_job(self):
         broker = self.make_broker()
         self.insert_job(broker)
