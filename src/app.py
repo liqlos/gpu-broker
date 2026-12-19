@@ -272,6 +272,8 @@ class Broker:
         self.shared_lease_tasks = {}
         self.agent_processes = {}
         self.agent_leases = {}
+        self.lease_client_models = {}
+        self.offload_restarts = 0
         self.kv_capacity_by_instance = {}
         self.kv_capacity_by_model = {}
         self.model_cache = {}
@@ -377,6 +379,9 @@ class Broker:
 
     def configured_models(self):
         return list(self.config.get("codex_model_names", []))
+
+    def lease_accepts_model(self, lease_id, model_name, requested):
+        return self.canonical_model(requested) in (None, model_name, getattr(self, "lease_client_models", {}).get(lease_id))
 
     def canonical_model(self, name):
         aliases = self.config.get("model_aliases") or {}
@@ -542,15 +547,16 @@ class Broker:
             if limit < 2048:
                 continue
             spec["model_name"] = replacement
+            spec.setdefault("client_model", previous)
             spec["context_length"] = min(int(spec.get("context_length") or limit), limit)
             if spec.get("growth"):
                 growth = spec["growth"]
                 for name in ("ceiling", "largest", "start", "guarantee"):
                     if growth.get(name) is not None:
                         growth[name] = min(int(growth[name]), limit)
-            self.db.execute("UPDATE agent_jobs SET spec=? WHERE id=?", (json.dumps(spec), agent_id))
+            self.db.execute("UPDATE agent_jobs SET spec=?,context_length=MIN(COALESCE(context_length,?),?) WHERE id=?", (json.dumps(spec), limit, limit, agent_id))
             if row["lease_id"]:
-                self.db.execute("UPDATE leases SET model_name=? WHERE id=?", (replacement, row["lease_id"]))
+                self.db.execute("UPDATE leases SET model_name=?,context_length=MIN(COALESCE(context_length,?),?) WHERE id=?", (replacement, limit, limit, row["lease_id"]))
                 self.db.execute("UPDATE seat_windows SET model_name=? WHERE lease_id=?", (replacement, row["lease_id"]))
                 moved[row["lease_id"]] = limit
             self.job_event(agent_id, "running", f"moved from {previous} to {replacement} after the broker restarted")
@@ -592,13 +598,13 @@ class Broker:
         rows = self.db.execute("SELECT id,state,pid,unit,spec,lease_id,workspace,request FROM agent_jobs WHERE state IN ('queued','acquiring','starting','running','cancel_requested')").fetchall()
         adopted = {}
         for row in rows:
-            if row["unit"] and row["spec"] and row["state"] == "running":
+            if row["unit"] and row["spec"] and row["state"] in ("starting", "running"):
                 handle = agent_units.attach_unit(row["id"], self.agent_unit_root())
                 if handle.exit_code() is not None or await handle.active():
                     adopted[row["id"]] = row
         requeued = {}
         for row in rows:
-            if row["id"] in adopted or row["state"] not in ("queued", "acquiring", "starting") or not row["request"] or row["unit"]:
+            if row["id"] in adopted or row["state"] not in ("queued", "acquiring", "starting") or not row["request"]:
                 continue
             if not await agent_units.attach_unit(row["id"], self.agent_unit_root()).active():
                 requeued[row["id"]] = row
@@ -606,6 +612,10 @@ class Broker:
             if row["id"] not in adopted and self.stop_orphan_agent_process(row["pid"], row["id"]):
                 self.job_event(row["id"], "orphan_process_stopped", "broker restarted")
         moved = self.move_adopted_agents(adopted)
+        for row in adopted.values():
+            client_model = json.loads(row["spec"]).get("client_model")
+            if client_model and row["lease_id"]:
+                self.__dict__.setdefault("lease_client_models", {})[row["lease_id"]] = client_model
         keep_agents = (*adopted, *requeued)
         keep_leases = tuple(row["lease_id"] for row in adopted.values() if row["lease_id"])
         lease_filter = f" AND id NOT IN ({','.join('?' for _ in keep_leases)})" if keep_leases else ""
@@ -621,7 +631,7 @@ class Broker:
         self.fit_moved_seats(moved)
         for agent_id, row in requeued.items():
             self.clear_unstarted_agent(agent_id, row["workspace"])
-            self.db.execute("UPDATE agent_jobs SET state='queued',progress='requeued after a broker restart',error=NULL,lease_id=NULL,pid=NULL,worktree_path=NULL,branch=NULL,updated=? WHERE id=?", (now, agent_id))
+            self.db.execute("UPDATE agent_jobs SET state='queued',progress='requeued after a broker restart',error=NULL,lease_id=NULL,pid=NULL,unit=NULL,spec=NULL,worktree_path=NULL,branch=NULL,updated=? WHERE id=?", (now, agent_id))
             self.job_event(agent_id, "queued", "requeued after a broker restart")
         for agent_id, row in adopted.items():
             spec = json.loads(row["spec"])
@@ -674,7 +684,8 @@ class Broker:
 
     async def reconcile_warm_model(self, model_name):
         try:
-            await self.wait_model(model_name, True)
+            async with self.model_start_lock:
+                await self.wait_model(model_name, True)
         except asyncio.CancelledError:
             raise
         except (HTTPException, OSError, TimeoutError, DockerRuntimeError):
@@ -868,10 +879,18 @@ class Broker:
                         else:
                             loaded = await self.probe_model_ready(name, fresh)
                 except (HTTPException, OSError, TimeoutError, DockerRuntimeError) as exc:
-                    self.backend_recovery_state = "recovering"
-                    self.model_state = "recovering"
-                    self.runtime_error = str(exc)[:1000]
-                    self.event(None, "BACKEND_RECOVERY_FAILED", model=name, attempt=self.backend_recovery_attempt, retry_after_seconds=0, error=self.runtime_error)
+                    detail = exc.detail if isinstance(exc, HTTPException) and isinstance(exc.detail, dict) else {}
+                    if detail.get("code") == "model_weights_offloaded" and detail.get("retryable"):
+                        return
+                    self.backend_recovery_attempt += 1
+                    backoffs = self.config.get("backend_recovery_backoff_seconds", [2, 10, 30])
+                    delay = float(backoffs[min(self.backend_recovery_attempt - 1, len(backoffs) - 1)]) if backoffs else 30.0
+                    self.backend_recovery_after = time.monotonic() + max(1.0, delay)
+                    final = isinstance(exc, HTTPException) and isinstance(exc.detail, dict) and exc.detail.get("retryable") is False
+                    self.backend_recovery_state = "error" if final else "recovering"
+                    self.model_state = self.backend_recovery_state
+                    self.runtime_error = str(exc.detail if isinstance(exc, HTTPException) else exc)[:1000]
+                    self.event(None, "BACKEND_RECOVERY_FAILED", model=name, attempt=self.backend_recovery_attempt, retry_after_seconds=delay, error=self.runtime_error)
                     return
                 if loaded is None:
                     return
@@ -1934,6 +1953,7 @@ class Broker:
                 raise HTTPException(503, {"code": "model_start_failed", "requested": {"model": name}, "available": {"container_state": (container.get("State") or {}).get("Status")}, "limiting_factor": "model_startup", "retryable": False, "alternatives": []})
             return await self.model(name)
         self.model_state = "unloading"
+        self.offload_restarts = 0
         self.model_cache.pop(name, None)
         self.kv_capacity_by_instance.clear()
         self.model_ready = False
@@ -1969,7 +1989,17 @@ class Broker:
         self.model_ready = True
         self.ready_container_id = container.get("Id")
         self.model_state = "ready"
+        self.offload_restarts = 0
         return await self.model(model_name)
+
+    def model_gpu_pids(self, gpus, managed_only):
+        selector = ",".join(map(str, gpus)) if gpus else self.gpu_selector
+        managed = self.managed_container_ids() if managed_only else ()
+        result = subprocess.run(["nvidia-smi", "-i", selector, "--query-compute-apps=pid", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=6)
+        if result.returncode != 0:
+            raise OSError((result.stderr or result.stdout).strip()[:300])
+        pids = {int(line.strip()) for line in result.stdout.splitlines() if line.strip().isdigit()}
+        return {pid for pid in pids if self.process_container_id(pid) in managed} if managed_only else pids
 
     async def restart_offloaded_model(self, model_name, container, detail):
         spec = self.container_spec(model_name)
@@ -1977,12 +2007,31 @@ class Broker:
         self.ready_container_id = None
         self.model_cache.pop(model_name, None)
         self.kv_capacity_by_instance.clear()
+        available = {key: detail.get(key) for key in ("card", "field", "mb")}
+        limit = int(self.config.get("offload_restart_max_attempts", 3))
+        if getattr(self, "offload_restarts", 0) >= limit:
+            self.model_state = "error"
+            self.runtime_error = f"the engine came up with part of its weights in host memory {self.offload_restarts} times in a row; it is left running: free the cards, then unload the model (gpu model unload) so the next request starts it again"
+            raise HTTPException(503, {"code": "model_weights_offloaded", "reason": "model_weights_offloaded", "message": self.runtime_error, "available": available, "retryable": False})
+        current = await self.docker.inspect(spec["container_name"])
+        if not current or (container and current.get("Id") != container.get("Id")):
+            raise HTTPException(503, {"code": "model_restarting", "reason": "model_restarting", "message": "the engine is already being restarted", "retryable": True})
+        self.offload_restarts = getattr(self, "offload_restarts", 0) + 1
+        gpus = self.model_gpus(model_name)
+        pids = set() if self.runtime_gpu_baseline.get(model_name) else await asyncio.to_thread(self.model_gpu_pids, gpus, True)
         await self.docker.stop_and_remove(spec["container_name"], timeout=int(spec.get("stop_timeout_seconds") or self.config.get("container_stop_timeout_seconds", 60)))
-        await self.wait_gpu_release(model_name)
+        try:
+            await self.wait_gpu_release(model_name)
+            deadline = time.monotonic() + float(self.config.get("gpu_release_timeout_seconds", 45))
+            while pids and await asyncio.to_thread(self.model_gpu_pids, gpus, False) & pids:
+                if time.monotonic() > deadline:
+                    raise HTTPException(503, "GPU memory of the stopped engine was not released")
+                await asyncio.sleep(1)
+        except HTTPException as exc:
+            raise HTTPException(503, {"code": "gpu_memory_not_released", "reason": "gpu_memory_not_released", "message": str(exc.detail)[:500], "retryable": True}) from exc
         if getattr(self, "active_model", None) == model_name:
             self.active_model = None
         self.model_state = "recovering"
-        available = {key: detail.get(key) for key in ("card", "field", "mb")}
         self.event(None, "MODEL_WEIGHTS_OFFLOADED", model=model_name, container=(container or {}).get("Id"), **available)
         raise HTTPException(503, {"code": "model_weights_offloaded", "reason": "model_weights_offloaded", "message": "the engine started with part of its weights in host memory because a card lacked free memory; the broker stopped it and starts it again once the cards have room", "requested": {"model": model_name}, "available": available, "limiting_factor": "per_card_vram", "retryable": True, "alternatives": [{"action": "retry_after_model_restarts"}]})
 
@@ -3526,7 +3575,7 @@ class Broker:
             await self.ensure_recent_pressure()
             if self.external_pressure_active:
                 raise self.capacity_error("insufficient_vram", {"operation": "inference"}, {"available_llm_bytes": 0}, "llm_vram_budget", True, [{"action": "wait_for_external_memory_to_be_released"}])
-            if self.canonical_model(body.get("model")) not in (None, row["model_name"]):
+            if not self.lease_accepts_model(lease_id, row["model_name"], body.get("model")):
                 raise HTTPException(403, "The requested model does not match the agent lease")
             body["model"] = row["model_name"]
             engine = engine_for(self.container_spec(row["model_name"]))
@@ -3769,7 +3818,7 @@ class Broker:
 
     async def start_agent(self, owner, task_prompt, workspace, context_length=None, files=None, test_command=None, idempotency_key=None, reasoning_level=None, context_mode=None, shared_lease_id=None, temperature=None, model=None, base_ref=None):
         self.require_agent_runner()
-        submitted = {"model": model, "context_length": context_length, "context_mode": context_mode}
+        submitted = {"model": model, "context_length": None if shared_lease_id else context_length, "context_mode": None if shared_lease_id else context_mode}
         self._expire_photo_reservation()
         self._expire_runtime_maintenance()
         model_name = self.resolve_agent_model(model)
@@ -4205,10 +4254,7 @@ class Broker:
             model_name = self.resolve_agent_model(request.get("model"))
             if not model_name or model_name not in self.config.get("managed_models", []):
                 raise HTTPException(503, {"code": "model_unavailable", "requested": {"model": request.get("model")}, "available": {}, "limiting_factor": "model_configuration", "retryable": False, "alternatives": []})
-            if model_name == request.get("model_name") and request.get("planned_context_length"):
-                context_length, context_mode = int(request["planned_context_length"]), request.get("planned_context_mode") or "fixed"
-            else:
-                context_length, context_mode, _ = self.agent_context_plan(model_name, self.backend_limits({"name": model_name}), request.get("context_length"), request.get("context_mode"))
+            context_length, context_mode, _ = self.agent_context_plan(model_name, self.backend_limits({"name": model_name}), request.get("context_length"), request.get("context_mode"))
         except (HTTPException, KeyError, TypeError, ValueError) as exc:
             detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
             self.update_agent_job(agent_id, state="failed", progress="could not requeue this agent after the broker restarted", error=f"The configured models changed and this queued agent no longer fits them: {detail}"[:1000])
@@ -4350,15 +4396,16 @@ class Broker:
                 if spec.get("growth") and lease_id not in self.agent_growth:
                     self.agent_growth[lease_id] = spec["growth"]
                 self.agent_leases[agent_id] = lease_id
-                self.update_agent_job(agent_id, progress=f"{RUNNER_NAMES[runner]} {label} agent adopted after broker restart")
+                self.update_agent_job(agent_id, state="running", progress=f"{RUNNER_NAMES[runner]} {label} agent adopted after broker restart")
             if use_units:
+                detached = True
                 if adopt is None:
+                    self.update_agent_job(agent_id, unit=agent_units.unit_name(agent_id), spec=json.dumps(spec))
                     process = await agent_units.launch_unit(agent_id, self.agent_unit_root(), args, str(worktree_path), agent_env, float(self.config.get("agent_max_runtime_seconds", 21600)))
                     self.update_agent_job(agent_id, pid=process.pid, state="running", progress=f"{RUNNER_NAMES[runner]} {label} agent running", unit=process.unit, spec=json.dumps(spec))
                 else:
                     process = agent_units.attach_unit(agent_id, self.agent_unit_root())
                 self.agent_processes[agent_id] = process
-                detached = True
                 max_runtime = float(self.config.get("agent_max_runtime_seconds", 21600))
                 renew_interval = float(self.config.get("agent_renew_interval_seconds", 120))
                 last_renew = 0.0
@@ -4373,7 +4420,6 @@ class Broker:
                 out_text, err_text = process.output()
                 output_path = [out_text]
                 error_tail[0] = (out_text + err_text)[-4000:]
-                detached = False
                 if not shared_lease_id:
                     self.seat_drop_idle(lease_id)
             else:
@@ -4399,7 +4445,7 @@ class Broker:
             result, event_error = parse_events("".join(output_path))
             row = self.lease(lease_id)
             test_error = None
-            if return_code == 0 and result and not event_error and test_command and row["state"] == "active":
+            if return_code == 0 and result and not event_error and test_command and (row["state"] == "active" or (adopt is not None and row["state"] == "released")):
                 if self.test_slots.locked() and not shared_lease_id:
                     with contextlib.suppress(Exception):
                         await self.release(lease_id)
@@ -4447,9 +4493,12 @@ class Broker:
             raise
         except BaseException as exc:
             await self.terminate_agent_process(process)
-            trace = "".join(traceback.format_exception(exc))
-            print(f"local agent {agent_id} failed:\n{trace}", file=sys.stderr, flush=True)
-            self.update_agent_job(agent_id, state="failed", progress="local agent failed", error=f"{exc}\n\n{trace[-6000:]}"[:10000])
+            if isinstance(exc, HTTPException):
+                self.update_agent_job(agent_id, state="failed", progress="local agent failed", error=str(exc.detail)[:10000])
+            else:
+                trace = "".join(traceback.format_exception(exc))
+                print(f"local agent {agent_id} failed:\n{trace}", file=sys.stderr, flush=True)
+                self.update_agent_job(agent_id, state="failed", progress="local agent failed", error=f"{exc}\n\n{trace[-6000:]}"[:10000])
         finally:
             if detached and getattr(self, "shutting_down", False):
                 self.agent_processes.pop(agent_id, None)
@@ -4469,6 +4518,7 @@ class Broker:
                     getattr(self, "agent_output_limits", {}).pop(lease_id, None)
                 if lease_id:
                     self.agent_growth.pop(lease_id, None)
+                    getattr(self, "lease_client_models", {}).pop(lease_id, None)
                 if lease_id and not shared_lease_id:
                     self.seat_drop_idle(lease_id)
                     with contextlib.suppress(Exception):

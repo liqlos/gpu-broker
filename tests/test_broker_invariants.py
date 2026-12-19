@@ -164,6 +164,7 @@ class BrokerLifecycleTests(IsolatedAsyncioTestCase):
         broker.model = Broker.model.__get__(broker)
         broker.docker = type("Docker", (), {"inspect": AsyncMock(return_value=container), "stop_and_remove": AsyncMock()})()
         broker.wait_gpu_release = AsyncMock()
+        broker.model_gpu_pids = MagicMock(return_value=set())
         broker.kv_capacity_tokens = AsyncMock(side_effect=HTTPException(503, {"code": "qengine_weights_offloaded", "card": 0, "field": "host_backed_mb", "mb": 600.0, "retryable": True}))
         health = MagicMock(status_code=200)
         models = MagicMock()
@@ -216,6 +217,52 @@ class BrokerLifecycleTests(IsolatedAsyncioTestCase):
         await broker.monitor_backend_recovery()
         self.assertEqual([call.args[1] for call in broker.set_replicas.await_args_list], [1])
         self.assertEqual(broker.model_state, "ready")
+
+    async def test_offload_restarts_stop_at_the_limit_and_never_stop_a_replaced_container(self):
+        container = {"Id": "container-1", "State": {"Status": "running", "Running": True}}
+        broker = self.offloaded_broker(container)
+        broker.config["offload_restart_max_attempts"] = 2
+        for _ in range(2):
+            with self.assertRaises(HTTPException) as raised:
+                await broker.probe_model_ready("qwen3.8-27b", container)
+            self.assertEqual(raised.exception.detail["code"], "model_weights_offloaded")
+            self.assertTrue(raised.exception.detail["retryable"])
+        self.assertEqual(broker.docker.stop_and_remove.await_count, 2)
+        with self.assertRaises(HTTPException) as raised:
+            await broker.probe_model_ready("qwen3.8-27b", container)
+        self.assertFalse(raised.exception.detail["retryable"])
+        self.assertEqual((broker.docker.stop_and_remove.await_count, broker.model_state), (2, "error"))
+        broker.offload_restarts = 0
+        with self.assertRaises(HTTPException) as raised:
+            await broker.probe_model_ready("qwen3.8-27b", {"Id": "container-0"})
+        self.assertEqual(raised.exception.detail["code"], "model_restarting")
+        self.assertEqual(broker.docker.stop_and_remove.await_count, 2)
+
+    async def test_offload_restart_of_an_adopted_engine_waits_for_its_processes_to_leave_the_cards(self):
+        container = {"Id": "container-1", "State": {"Status": "running", "Running": True}}
+        broker = self.offloaded_broker(container)
+        broker.runtime_gpu_baseline = {}
+        broker.model_gpu_pids = MagicMock(side_effect=[{123}, {123, 9}, {9}])
+        with self.assertRaises(HTTPException) as raised:
+            await broker.probe_model_ready("qwen3.8-27b", container)
+        self.assertEqual(raised.exception.detail["code"], "model_weights_offloaded")
+        self.assertEqual([call.args[1] for call in broker.model_gpu_pids.call_args_list], [True, False, False])
+        broker.model_gpu_pids = MagicMock(side_effect=lambda gpus, managed: {123})
+        broker.config["gpu_release_timeout_seconds"] = 0
+        with self.assertRaises(HTTPException) as raised:
+            await broker.probe_model_ready("qwen3.8-27b", container)
+        self.assertEqual(raised.exception.detail["code"], "gpu_memory_not_released")
+        self.assertTrue(raised.exception.detail["retryable"])
+
+    async def test_warm_model_reconcile_holds_the_model_start_lock(self):
+        broker = self.make_broker()
+        broker.model_start_lock = asyncio.Lock()
+        held = []
+        async def wait_model(name, ready, timeout=None):
+            held.append(broker.model_start_lock.locked())
+        broker.wait_model = wait_model
+        await broker.reconcile_warm_model("qwen3.8-27b")
+        self.assertEqual(held, [True])
 
     async def test_recovery_leaves_a_starting_engine_to_its_waiter(self):
         container = {"Id": "container-2", "State": {"Status": "running", "Running": True}}
@@ -551,6 +598,8 @@ class AgentUnitTests(IsolatedAsyncioTestCase):
             broker.config["pi_agent_root"] = str(root / "pi")
             run("worktree", "add", "-q", "-b", "codex-agent-job-2", str(root / "worktrees" / "job-2"))
             (root / "pi" / "job-2").mkdir(parents=True)
+            broker.container_spec("qwen3.8-27b").update({"backend_parameters": ["--max-model-len=8192", "--max-num-seqs=4"], "max_concurrency": 4})
+            broker.config["agent_default_context_tokens"] = 2048
             self.insert_waiting(broker, "job-2", self.waiting_request(), lease_id="lease-2")
             broker.db.execute("UPDATE agent_jobs SET workspace=? WHERE id='job-2'", (str(repo),))
             self.insert_waiting(broker, "job-3", None, created=3)
@@ -573,6 +622,45 @@ class AgentUnitTests(IsolatedAsyncioTestCase):
             self.assertFalse((root / "pi" / "job-2").exists())
             branches = subprocess.run(["git", "-C", str(repo), "branch", "--list", "codex-agent-job-2"], capture_output=True, text=True).stdout
             self.assertEqual(branches.strip(), "")
+
+    async def test_restart_requeues_an_agent_whose_unit_was_recorded_but_never_started(self):
+        import agent_units
+        broker = self.make_broker()
+        broker.container_spec("qwen3.8-27b").update({"backend_parameters": ["--max-model-len=8192", "--max-num-seqs=4"], "max_concurrency": 4})
+        broker.config["agent_default_context_tokens"] = 2048
+        self.insert_waiting(broker, "job-2", self.waiting_request(), lease_id="lease-2")
+        broker.db.execute("UPDATE agent_jobs SET unit='gpu-agent-job-2',spec='{}' WHERE id='job-2'")
+        self.prepare_start(broker)
+        broker.run_agent = AsyncMock()
+        handle = type("Handle", (), {"exit_code": lambda self: None, "active": AsyncMock(return_value=False)})()
+        with patch.object(agent_units, "attach_unit", return_value=handle):
+            await broker.start()
+        await broker.startup_probe_task
+        await asyncio.gather(*broker.agent_tasks.values())
+        job = broker.agent_job("job-2")
+        self.assertEqual((job["state"], job["unit"], job["spec"]), ("queued", None, None))
+        broker.run_agent.assert_awaited_once()
+
+    async def test_failed_agent_keeps_a_traceback_only_for_an_unexpected_error(self):
+        import tempfile
+        from pathlib import Path
+        broker = self.make_broker()
+        with tempfile.TemporaryDirectory() as directory:
+            broker.config["agent_report_root"] = str(Path(directory) / "reports")
+            self.insert_waiting(broker, "job-2", self.waiting_request())
+            self.insert_waiting(broker, "job-3", self.waiting_request(), created=3)
+            async def boom(*args, **kwargs):
+                raise RuntimeError("boom")
+            broker.acquire = boom
+            await broker.run_agent("job-2", "do it", "/home/test/repo", "qwen3.8-27b", 2048, [], None, "medium")
+            error = broker.agent_job("job-2")["error"]
+            self.assertIn("boom", error)
+            self.assertIn("Traceback", error)
+            broker.acquire = AsyncMock(side_effect=HTTPException(409, {"code": "context_limit_exceeded", "retryable": False}))
+            await broker.run_agent("job-3", "do it", "/home/test/repo", "qwen3.8-27b", 2048, [], None, "medium")
+            error = broker.agent_job("job-3")["error"]
+            self.assertIn("context_limit_exceeded", error)
+            self.assertNotIn("Traceback", error)
 
     async def test_restart_does_not_requeue_an_agent_whose_unit_is_running(self):
         import agent_units
@@ -635,6 +723,11 @@ class AgentUnitTests(IsolatedAsyncioTestCase):
             self.assertEqual((adopted["model_name"], adopted["context_length"]), ("new-model", 4096))
             self.assertEqual(broker.lease("lease-1")["model_name"], "new-model")
             self.assertEqual(json.loads(broker.agent_job("job-1")["spec"])["model_name"], "new-model")
+            self.assertEqual((broker.lease("lease-1")["context_length"], broker.agent_job("job-1")["context_length"]), (2048, 2048))
+            self.assertTrue(broker.lease_accepts_model("lease-1", "new-model", "qwen3.8-27b"))
+            self.assertTrue(broker.lease_accepts_model("lease-1", "new-model", "new-model"))
+            self.assertFalse(broker.lease_accepts_model("lease-1", "new-model", "other-model"))
+            self.assertFalse(broker.lease_accepts_model("lease-2", "new-model", "qwen3.8-27b"))
 
     async def test_shutdown_keeps_a_waiting_agent_queued_without_a_report(self):
         import json
@@ -695,6 +788,59 @@ class AgentUnitTests(IsolatedAsyncioTestCase):
             self.assertEqual(job["result"], "all done")
             self.assertTrue((root / "reports" / "job-1.json").exists())
             broker.release.assert_awaited_once()
+
+    async def test_shutdown_while_a_finished_agent_waits_for_its_test_keeps_it_for_adoption(self):
+        import json
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        broker = self.make_broker()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            repo.mkdir()
+            run = lambda *args: subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+            run("init", "-q")
+            run("config", "user.email", "a@b")
+            run("config", "user.name", "a")
+            (repo / "a.txt").write_text("one\n")
+            run("add", "-A")
+            run("commit", "-qm", "base")
+            run("worktree", "add", "-q", "-b", "codex-agent-job-1", str(root / "wt"))
+            spec = self.insert_adoptable(broker, root)
+            broker.config["agent_unit_root"] = str(root / "units")
+            broker.config["agent_report_root"] = str(root / "reports")
+            unit_dir = root / "units" / "job-1"
+            unit_dir.mkdir(parents=True)
+            (unit_dir / "out").write_text(json.dumps({"type": "text", "part": {"text": "all done"}}) + "\n" + json.dumps({"type": "step_finish", "part": {"reason": "stop"}}) + "\n")
+            (unit_dir / "err").write_text("")
+            (unit_dir / "exit").write_text("0\n")
+            broker.renew = AsyncMock()
+            broker.release = AsyncMock()
+            broker.__dict__["_test_slots"] = asyncio.Semaphore(1)
+            await broker.test_slots.acquire()
+            task = asyncio.create_task(broker.run_agent("job-1", "", str(repo), "qwen3.8-27b", 2048, [], None, "medium", adopt={**spec, "repo_root": str(repo), "test_command": "true"}))
+            for _ in range(200):
+                await asyncio.sleep(0.01)
+                if broker.test_slots._waiters:
+                    break
+            self.assertTrue(broker.test_slots._waiters)
+            broker.shutting_down = True
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            job = broker.agent_job("job-1")
+            self.assertEqual((job["state"], job["unit"]), ("running", "gpu-agent-job-1"))
+            self.assertFalse((root / "reports" / "job-1.json").exists())
+            self.assertTrue((root / "wt").is_dir())
+            broker.release.assert_awaited_once()
+            broker.db.execute("UPDATE leases SET state='released' WHERE id='lease-1'")
+            broker.test_slots.release()
+            broker.shutting_down = False
+            await broker.run_agent("job-1", "", str(repo), "qwen3.8-27b", 2048, [], None, "medium", adopt={**spec, "repo_root": str(repo), "test_command": "true"})
+            job = broker.agent_job("job-1")
+            self.assertEqual(job["state"], "completed")
+            self.assertIn("Final test: passed", job["result"])
+            self.assertTrue((root / "reports" / "job-1.json").exists())
 
     async def finish_adopted_agent(self, inflight=0, shared=None, seat_key="lease-1"):
         import json
