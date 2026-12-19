@@ -18,6 +18,7 @@ import shutil
 import sys
 import threading
 import time
+import traceback
 import uuid
 from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
@@ -4345,7 +4346,9 @@ class Broker:
             raise
         except BaseException as exc:
             await self.terminate_agent_process(process)
-            self.update_agent_job(agent_id, state="failed", progress="local agent failed", error=str(exc)[:10000])
+            trace = "".join(traceback.format_exception(exc))
+            print(f"local agent {agent_id} failed:\n{trace}", file=sys.stderr, flush=True)
+            self.update_agent_job(agent_id, state="failed", progress="local agent failed", error=f"{exc}\n\n{trace[-6000:]}"[:10000])
         finally:
             if detached and getattr(self, "shutting_down", False):
                 self.agent_processes.pop(agent_id, None)
