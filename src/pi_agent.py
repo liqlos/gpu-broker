@@ -76,6 +76,7 @@ def agent_mcp(entries=(), timeout_seconds=1800):
 THINKING_LEVELS = {"off": "none", "minimal": None, "low": "low", "medium": "medium", "high": None, "xhigh": "xhigh", "max": None}
 THINKING_ALIASES = {"high": "xhigh", "max": "xhigh"}
 HTTP_IDLE_TIMEOUT_MS = 21660000
+RETRY = {"enabled": True, "maxRetries": 10, "baseDelayMs": 2000, "maxAgentDelayMs": 30000}
 KEEP_RECENT_TOKENS = 20000
 COMPACTION_THRESHOLD = 0.85
 MIN_COMPACTION_ROOM = 8192
@@ -121,7 +122,7 @@ def agent_settings(context_length, output_limit, reasoning_level=None, compactio
     else:
         plan = compaction_plan(context_length, output_limit, compaction_threshold)
         reserve, keep = plan["reserve_tokens"], plan["keep_recent_tokens"]
-    return {"compaction": {"enabled": True, "reserveTokens": reserve, "keepRecentTokens": keep}, "defaultThinkingLevel": thinking_level(reasoning_level), "httpIdleTimeoutMs": HTTP_IDLE_TIMEOUT_MS, "cacheWarming": "off", "quietStartup": True}
+    return {"compaction": {"enabled": True, "reserveTokens": reserve, "keepRecentTokens": keep}, "defaultThinkingLevel": thinking_level(reasoning_level), "httpIdleTimeoutMs": HTTP_IDLE_TIMEOUT_MS, "cacheWarming": "off", "quietStartup": True, "retry": dict(RETRY)}
 
 
 def context_files(worktree_path):

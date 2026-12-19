@@ -145,6 +145,10 @@ class PiAgentDirTests(TestCase):
         self.assertEqual(settings["httpIdleTimeoutMs"], 21660000)
         self.assertEqual(settings["cacheWarming"], "off")
         self.assertEqual(settings["defaultThinkingLevel"], "xhigh")
+        retry = settings["retry"]
+        waits = [min(retry["baseDelayMs"] * 2 ** (attempt - 1), retry["maxAgentDelayMs"]) for attempt in range(1, retry["maxRetries"] + 1)]
+        self.assertTrue(retry["enabled"])
+        self.assertGreaterEqual(sum(waits), 180000)
         self.assertEqual(pi_agent.agent_settings(131072, 32768, "off")["defaultThinkingLevel"], "off")
         self.assertEqual(pi_agent.agent_settings(131072, 32768)["defaultThinkingLevel"], "medium")
         model = pi_agent.agent_models("http://b", "local", 131072, 32768)["providers"]["local-broker"]["models"][0]

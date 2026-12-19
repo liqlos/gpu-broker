@@ -460,6 +460,13 @@ class RestartBusyTests(IsolatedAsyncioTestCase):
         self.assertEqual(busy({"agents": [], "inference": {"active_requests": 0}, "admission": {"active_batches": []}}), [])
         self.assertEqual(len(busy({"agents": [{"status": "running"}, {"status": "completed"}], "inference": {"active_requests": 2}, "admission": {"active_batches": ["b"]}})), 3)
 
+    def test_busy_reasons_ignore_agents_that_survive_a_restart(self):
+        from cli import busy_reasons as busy
+        survive = {"active_requests": 3, "agent_requests": 3, "agents_survive_restart": True}
+        self.assertEqual(busy({"agents": [{"status": "running", "owner": "Codex"}, {"status": "queued", "owner": "Codex"}], "inference": survive, "admission": {"active_batches": []}}), [])
+        self.assertEqual(busy({"agents": [{"status": "running", "owner": "Codex cloud"}], "inference": {**survive, "active_requests": 4}, "admission": {"active_batches": []}}), ["1 agent(s) running", "1 model request(s) in flight"])
+        self.assertEqual(len(busy({"agents": [{"status": "running", "owner": "Codex"}], "inference": {**survive, "agents_survive_restart": False}, "admission": {"active_batches": []}})), 2)
+
 
 class AgentUnitTests(IsolatedAsyncioTestCase):
     def make_broker(self):
@@ -513,6 +520,146 @@ class AgentUnitTests(IsolatedAsyncioTestCase):
             self.assertEqual(broker.lease("lease-1")["state"], "interrupted")
             self.assertEqual(broker.agent_job("job-1")["state"], "interrupted")
             broker.run_agent.assert_not_awaited()
+
+    def insert_waiting(self, broker, job_id, request, lease_id=None, created=2):
+        import json
+        if lease_id:
+            broker.db.execute("INSERT INTO leases(id,owner,kind,model_name,requested_agents,context_length,expires,state,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?)", (lease_id, "Codex", "agent", "qwen3.8-27b", 1, 2048, 9999999999, "active", 1, 1))
+        broker.db.execute("INSERT INTO agent_jobs(id,owner,workspace,lease_id,state,created,updated,context_length,task_summary,request) VALUES(?,?,?,?,?,?,?,?,?,?)", (job_id, "Codex", "/home/test/repo", lease_id, "starting" if lease_id else "queued", created, created, 2048, "t", json.dumps(request) if request else None))
+
+    def waiting_request(self, **changes):
+        return {"model": None, "context_length": None, "context_mode": None, "model_name": "qwen3.8-27b", "planned_context_length": 2048, "planned_context_mode": "fixed", "task_prompt": "do it", "files": ["a.txt"], "test_command": None, "reasoning_level": "medium", "temperature": None, "base_ref": "abc123", **changes}
+
+    async def test_restart_requeues_agents_that_had_not_started_and_clears_their_worktree(self):
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        import agent_units
+        broker = self.make_broker()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            repo.mkdir()
+            run = lambda *args: subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+            run("init", "-q")
+            run("config", "user.email", "a@b")
+            run("config", "user.name", "a")
+            (repo / "a.txt").write_text("one\n")
+            run("add", "-A")
+            run("commit", "-qm", "base")
+            broker.config["agent_worktree_root"] = str(root / "worktrees")
+            broker.config["pi_agent_root"] = str(root / "pi")
+            run("worktree", "add", "-q", "-b", "codex-agent-job-2", str(root / "worktrees" / "job-2"))
+            (root / "pi" / "job-2").mkdir(parents=True)
+            self.insert_waiting(broker, "job-2", self.waiting_request(), lease_id="lease-2")
+            broker.db.execute("UPDATE agent_jobs SET workspace=? WHERE id='job-2'", (str(repo),))
+            self.insert_waiting(broker, "job-3", None, created=3)
+            self.prepare_start(broker)
+            broker.run_agent = AsyncMock()
+            handle = type("Handle", (), {"exit_code": lambda self: None, "active": AsyncMock(return_value=False)})()
+            with patch.object(agent_units, "attach_unit", return_value=handle):
+                await broker.start()
+            await broker.startup_probe_task
+            await asyncio.gather(*broker.agent_tasks.values())
+            job = broker.agent_job("job-2")
+            self.assertEqual((job["state"], job["lease_id"], job["worktree_path"]), ("queued", None, None))
+            self.assertEqual(broker.lease("lease-2")["state"], "interrupted")
+            self.assertEqual(broker.agent_job("job-3")["state"], "interrupted")
+            broker.run_agent.assert_awaited_once()
+            args = broker.run_agent.await_args
+            self.assertEqual(args.args, ("job-2", "do it", str(repo), "qwen3.8-27b", 2048, ["a.txt"], None, "medium", "fixed", None, None))
+            self.assertEqual(args.kwargs, {"base_ref": "abc123"})
+            self.assertFalse((root / "worktrees" / "job-2").exists())
+            self.assertFalse((root / "pi" / "job-2").exists())
+            branches = subprocess.run(["git", "-C", str(repo), "branch", "--list", "codex-agent-job-2"], capture_output=True, text=True).stdout
+            self.assertEqual(branches.strip(), "")
+
+    async def test_restart_does_not_requeue_an_agent_whose_unit_is_running(self):
+        import agent_units
+        broker = self.make_broker()
+        self.insert_waiting(broker, "job-2", self.waiting_request(), lease_id="lease-2")
+        self.prepare_start(broker)
+        broker.run_agent = AsyncMock()
+        handle = type("Handle", (), {"exit_code": lambda self: None, "active": AsyncMock(return_value=True)})()
+        with patch.object(agent_units, "attach_unit", return_value=handle):
+            await broker.start()
+        await broker.startup_probe_task
+        self.assertEqual(broker.agent_job("job-2")["state"], "interrupted")
+        broker.run_agent.assert_not_awaited()
+
+    async def test_requeued_agent_follows_a_model_change_or_fails_when_its_model_is_gone(self):
+        import json
+        import agent_units
+        broker = self.make_broker()
+        broker.container_spec("qwen3.8-27b").update({"backend_parameters": ["--max-model-len=8192", "--max-num-seqs=4"], "max_concurrency": 4})
+        broker.config["agent_default_context_tokens"] = 4096
+        broker.config["agent_report_root"] = "/nonexistent/reports"
+        self.insert_waiting(broker, "job-2", self.waiting_request(model_name="old-model", planned_context_length=65536))
+        self.insert_waiting(broker, "job-3", self.waiting_request(model="old-model", model_name="old-model"), created=3)
+        self.prepare_start(broker)
+        broker.run_agent = AsyncMock()
+        handle = type("Handle", (), {"exit_code": lambda self: None, "active": AsyncMock(return_value=False)})()
+        with patch.object(agent_units, "attach_unit", return_value=handle):
+            await broker.start()
+        await broker.startup_probe_task
+        await asyncio.gather(*broker.agent_tasks.values())
+        broker.run_agent.assert_awaited_once()
+        args = broker.run_agent.await_args.args
+        self.assertEqual((args[0], args[3], args[4], args[8]), ("job-2", "qwen3.8-27b", 4096, "fixed"))
+        self.assertEqual(broker.agent_job("job-2")["context_length"], 4096)
+        failed = broker.agent_job("job-3")
+        self.assertEqual(failed["state"], "failed")
+        self.assertIn("no longer fits", failed["error"])
+        self.assertIn("old-model", json.dumps(failed["error"]))
+
+    async def test_restart_moves_a_running_agent_to_the_model_that_replaced_its_own(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        import agent_units
+        broker = self.make_broker()
+        with tempfile.TemporaryDirectory() as directory:
+            spec = self.insert_adoptable(broker, Path(directory))
+            broker.db.execute("UPDATE agent_jobs SET spec=? WHERE id='job-1'", (json.dumps({**spec, "context_length": 8192}),))
+            broker.config["container_runtime"]["models"]["new-model"] = {"container_name": "gpu-broker-new", "image": "new:prod", "host_port": 8901, "max_context_tokens": 4096}
+            broker.config["codex_model_names"] = ["new-model"]
+            broker.config["managed_models"] = ["new-model"]
+            self.prepare_start(broker)
+            broker.run_agent = AsyncMock()
+            handle = type("Handle", (), {"exit_code": lambda self: None, "active": AsyncMock(return_value=True)})()
+            with patch.object(agent_units, "attach_unit", return_value=handle):
+                await broker.start()
+            await broker.startup_probe_task
+            await asyncio.gather(*broker.agent_tasks.values())
+            adopted = broker.run_agent.await_args.kwargs["adopt"]
+            self.assertEqual((adopted["model_name"], adopted["context_length"]), ("new-model", 4096))
+            self.assertEqual(broker.lease("lease-1")["model_name"], "new-model")
+            self.assertEqual(json.loads(broker.agent_job("job-1")["spec"])["model_name"], "new-model")
+
+    async def test_shutdown_keeps_a_waiting_agent_queued_without_a_report(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        broker = self.make_broker()
+        with tempfile.TemporaryDirectory() as directory:
+            broker.config["agent_report_root"] = str(Path(directory) / "reports")
+            broker.config["agent_runtime"] = "systemd"
+            self.insert_waiting(broker, "job-2", self.waiting_request())
+            self.insert_waiting(broker, "job-3", None, created=3)
+            async def wait_forever(*args, **kwargs):
+                await asyncio.sleep(3600)
+            broker.acquire = wait_forever
+            tasks = [asyncio.create_task(broker.run_agent(job, "do it", "/home/test/repo", "qwen3.8-27b", 2048, [], None, "medium")) for job in ("job-2", "job-3")]
+            for _ in range(20):
+                await asyncio.sleep(0)
+            broker.shutting_down = True
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self.assertEqual(broker.agent_job("job-2")["state"], "queued")
+            self.assertEqual(broker.agent_job("job-3")["state"], "cancelled")
+            self.assertFalse((Path(directory) / "reports" / "job-2.json").exists())
+            self.assertTrue((Path(directory) / "reports" / "job-3.json").exists())
 
     async def test_adopted_agent_that_already_exited_is_finished(self):
         import json

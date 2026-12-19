@@ -44,10 +44,12 @@ def show(data):
 
 def busy_reasons(status):
     reasons = []
-    agents = [agent for agent in status.get("agents") or [] if agent.get("status") in BUSY_AGENT_STATES]
+    inference = status.get("inference") or {}
+    survive = inference.get("agents_survive_restart", False)
+    agents = [agent for agent in status.get("agents") or [] if agent.get("status") in BUSY_AGENT_STATES and not (survive and agent.get("owner") != "Codex cloud")]
     if agents:
         reasons.append(f"{len(agents)} agent(s) running")
-    active = (status.get("inference") or {}).get("active_requests") or 0
+    active = (inference.get("active_requests") or 0) - (inference.get("agent_requests") or 0 if survive else 0)
     if active:
         reasons.append(f"{active} model request(s) in flight")
     batches = (status.get("admission") or {}).get("active_batches") or []

@@ -77,7 +77,7 @@ class DirectRuntimeTests(unittest.IsolatedAsyncioTestCase):
         broker.db.executescript("""
             CREATE TABLE leases(id TEXT PRIMARY KEY,owner TEXT,kind TEXT,model_name TEXT,requested_agents INTEGER,context_length INTEGER,expires REAL,state TEXT,created REAL,updated REAL,context_mode TEXT NOT NULL DEFAULT 'fixed',context_grant INTEGER,grant_page_tokens INTEGER);
             CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT,lease_id TEXT,event TEXT,payload TEXT,created REAL);
-            CREATE TABLE agent_jobs(id TEXT PRIMARY KEY,owner TEXT,workspace TEXT,lease_id TEXT,pid INTEGER,state TEXT,progress TEXT,result TEXT,error TEXT,worktree_path TEXT,branch TEXT,created REAL,updated REAL,idempotency_key TEXT,request_hash TEXT,context_length INTEGER,task_summary TEXT,context_mode TEXT NOT NULL DEFAULT 'fixed',unit TEXT,spec TEXT);
+            CREATE TABLE agent_jobs(id TEXT PRIMARY KEY,owner TEXT,workspace TEXT,lease_id TEXT,pid INTEGER,state TEXT,progress TEXT,result TEXT,error TEXT,worktree_path TEXT,branch TEXT,created REAL,updated REAL,idempotency_key TEXT,request_hash TEXT,context_length INTEGER,task_summary TEXT,context_mode TEXT NOT NULL DEFAULT 'fixed',unit TEXT,spec TEXT,request TEXT);
             CREATE TABLE photo_gpu_reservations(id TEXT PRIMARY KEY,owner TEXT NOT NULL,expires REAL NOT NULL,state TEXT NOT NULL,created REAL NOT NULL,updated REAL NOT NULL);
             CREATE UNIQUE INDEX active_photo_gpu_reservation ON photo_gpu_reservations(state) WHERE state IN ('starting','active');
             CREATE TABLE runtime_maintenance_reservations(id TEXT PRIMARY KEY,owner TEXT NOT NULL,expires REAL NOT NULL,state TEXT NOT NULL,created REAL NOT NULL,updated REAL NOT NULL);

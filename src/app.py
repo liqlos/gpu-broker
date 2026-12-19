@@ -249,7 +249,7 @@ class Broker:
             CREATE UNIQUE INDEX IF NOT EXISTS active_runtime_maintenance_reservation ON runtime_maintenance_reservations(state) WHERE state='active';
         """)
         columns = {row["name"] for row in self.db.execute("PRAGMA table_info(agent_jobs)").fetchall()}
-        for name in ("worktree_path", "branch", "unit", "spec"):
+        for name in ("worktree_path", "branch", "unit", "spec", "request"):
             if name not in columns:
                 self.db.execute(f"ALTER TABLE agent_jobs ADD COLUMN {name} TEXT")
         for name, data_type in (("idempotency_key", "TEXT"), ("request_hash", "TEXT"), ("context_length", "INTEGER"), ("task_summary", "TEXT"), ("context_mode", "TEXT NOT NULL DEFAULT 'fixed'")):
@@ -529,22 +529,84 @@ class Broker:
         if snapshot["used_bytes"] > baseline["used_bytes"] + extra_external + allowance:
             raise HTTPException(504, f"Managed container stopped but GPU memory did not return to its baseline: {snapshot['used_bytes']} bytes used")
 
+    def move_adopted_agents(self, adopted):
+        managed = self.config.get("managed_models", [])
+        replacement = self.resolve_agent_model(None)
+        moved = {}
+        for agent_id, row in list(adopted.items()):
+            spec = json.loads(row["spec"])
+            previous = spec.get("model_name")
+            if previous in managed or not replacement or replacement not in managed:
+                continue
+            limit = int(self.container_spec(replacement).get("max_context_tokens") or self.backend_limits({"name": replacement}).get("max-model-len") or 0)
+            if limit < 2048:
+                continue
+            spec["model_name"] = replacement
+            spec["context_length"] = min(int(spec.get("context_length") or limit), limit)
+            if spec.get("growth"):
+                growth = spec["growth"]
+                for name in ("ceiling", "largest", "start", "guarantee"):
+                    if growth.get(name) is not None:
+                        growth[name] = min(int(growth[name]), limit)
+            self.db.execute("UPDATE agent_jobs SET spec=? WHERE id=?", (json.dumps(spec), agent_id))
+            if row["lease_id"]:
+                self.db.execute("UPDATE leases SET model_name=? WHERE id=?", (replacement, row["lease_id"]))
+                self.db.execute("UPDATE seat_windows SET model_name=? WHERE lease_id=?", (replacement, row["lease_id"]))
+                moved[row["lease_id"]] = limit
+            self.job_event(agent_id, "running", f"moved from {previous} to {replacement} after the broker restarted")
+            adopted[agent_id] = {**dict(row), "spec": json.dumps(spec)}
+        return moved
+
+    def fit_moved_seats(self, moved):
+        for key, seat in self.seats.items():
+            limit = moved.get(seat.get("lease_id"))
+            if limit is None:
+                continue
+            seat["window"] = min(int(seat["window"]), limit)
+            seat["committed"] = self.ledger_round(seat["window"])
+            for name in ("ceiling", "largest", "start", "guarantee"):
+                if seat.get(name) is not None:
+                    seat[name] = min(int(seat[name]), limit)
+            if seat.get("target") is not None:
+                seat["target"] = min(int(seat["target"]), seat["window"])
+            growth = self.agent_growth.get(seat.get("lease_id"))
+            if growth:
+                growth.update({name: seat[name] for name in ("ceiling", "largest", "start", "guarantee") if seat.get(name) is not None})
+            self.seat_save(key, seat)
+
+    def clear_unstarted_agent(self, agent_id, repo_root):
+        worktree_path = Path(self.config.get("agent_worktree_root") or ROOT / "var" / "agents" / "worktrees") / agent_id
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            if worktree_path.exists():
+                subprocess.run(["git", "-C", repo_root, "worktree", "remove", "--force", str(worktree_path)], capture_output=True, timeout=60)
+                shutil.rmtree(worktree_path, ignore_errors=True)
+            subprocess.run(["git", "-C", repo_root, "worktree", "prune"], capture_output=True, timeout=60)
+            subprocess.run(["git", "-C", repo_root, "branch", "-D", f"codex-agent-{agent_id}"], capture_output=True, timeout=10)
+        shutil.rmtree(self.pi_agent_dir(agent_id), ignore_errors=True)
+
     async def start(self):
         self.model_ready = False
         self.ready_container_id = None
         now = time.time()
         self.shutting_down = False
-        rows = self.db.execute("SELECT id,state,pid,unit,spec,lease_id,workspace FROM agent_jobs WHERE state IN ('queued','acquiring','starting','running','cancel_requested')").fetchall()
+        rows = self.db.execute("SELECT id,state,pid,unit,spec,lease_id,workspace,request FROM agent_jobs WHERE state IN ('queued','acquiring','starting','running','cancel_requested')").fetchall()
         adopted = {}
         for row in rows:
             if row["unit"] and row["spec"] and row["state"] == "running":
                 handle = agent_units.attach_unit(row["id"], self.agent_unit_root())
                 if handle.exit_code() is not None or await handle.active():
                     adopted[row["id"]] = row
+        requeued = {}
+        for row in rows:
+            if row["id"] in adopted or row["state"] not in ("queued", "acquiring", "starting") or not row["request"] or row["unit"]:
+                continue
+            if not await agent_units.attach_unit(row["id"], self.agent_unit_root()).active():
+                requeued[row["id"]] = row
         for row in rows:
             if row["id"] not in adopted and self.stop_orphan_agent_process(row["pid"], row["id"]):
                 self.job_event(row["id"], "orphan_process_stopped", "broker restarted")
-        keep_agents = tuple(adopted)
+        moved = self.move_adopted_agents(adopted)
+        keep_agents = (*adopted, *requeued)
         keep_leases = tuple(row["lease_id"] for row in adopted.values() if row["lease_id"])
         lease_filter = f" AND id NOT IN ({','.join('?' for _ in keep_leases)})" if keep_leases else ""
         agent_filter = f" AND id NOT IN ({','.join('?' for _ in keep_agents)})" if keep_agents else ""
@@ -553,13 +615,20 @@ class Broker:
             self.db.execute(f"UPDATE leases SET state='active',expires=?,updated=? WHERE id IN ({','.join('?' for _ in keep_leases)})", (now + float(self.config.get("agent_lease_ttl_seconds", 900)), now, *keep_leases))
         self.db.execute("UPDATE agent_jobs SET state='interrupted',progress='broker restarted',error='Broker restarted; saved worktree retained',updated=? WHERE state IN ('queued','acquiring','starting','running','cancel_requested')" + agent_filter, (now, *keep_agents))
         for row in rows:
-            if row["id"] not in adopted:
+            if row["id"] not in adopted and row["id"] not in requeued:
                 self.job_event(row["id"], "interrupted", "broker restarted")
         self.restore_seats(set(keep_leases))
+        self.fit_moved_seats(moved)
+        for agent_id, row in requeued.items():
+            self.clear_unstarted_agent(agent_id, row["workspace"])
+            self.db.execute("UPDATE agent_jobs SET state='queued',progress='requeued after a broker restart',error=NULL,lease_id=NULL,pid=NULL,worktree_path=NULL,branch=NULL,updated=? WHERE id=?", (now, agent_id))
+            self.job_event(agent_id, "queued", "requeued after a broker restart")
         for agent_id, row in adopted.items():
             spec = json.loads(row["spec"])
             self.job_event(agent_id, "adopted", "broker restarted; agent unit still running")
             self.agent_tasks[agent_id] = asyncio.create_task(self.run_agent(agent_id, "", row["workspace"], spec.get("model_name"), spec.get("context_length"), [], spec.get("test_command"), spec.get("reasoning_level"), adopt=spec))
+        for agent_id, row in requeued.items():
+            self.agent_tasks[agent_id] = asyncio.create_task(self.resume_agent(agent_id, row["workspace"], json.loads(row["request"])))
         shared = {}
         for agent_id, row in adopted.items():
             held_id = json.loads(row["spec"]).get("shared_lease_id")
@@ -2089,7 +2158,7 @@ class Broker:
         grants = self.context_grant_snapshot(model_name, kv_capacity) if model_name else {}
         photo = self._active_photo_reservation()
         maintenance = self._active_runtime_maintenance()
-        return {"artifacts": artifacts, "runtime": {"kind": self.config.get("runtime_backend", "docker"), "backend": backend, "distribution": self.config["container_runtime"].get("distribution", "native"), "available": self.docker_available, "error": self.runtime_error}, "backend_load": backend_load, "backend_load_error": backend_load_error, "backend_recovery": {"state": getattr(self, "backend_recovery_state", "idle"), "attempt": getattr(self, "backend_recovery_attempt", 0), "retry_after_monotonic": getattr(self, "backend_recovery_after", 0.0)}, "context_grants": grants, "models": models, "instances": instances, "leases": self.active_leases(), "windows_gpu": external, "managed_container_names": self._managed_container_names(), "admission": {"draining": bool(self.draining), "drain_owner_kind": "runtime_maintenance" if str(self.drain_owner or "").startswith("runtime-maintenance:") else ("photo_gpu_reservation" if self.drain_owner and self.drain_owner != "unload" else ("unload" if self.drain_owner == "unload" else None)), "photo_gpu_reservation": {"active": bool(photo), "owner": photo["owner"] if photo else None, "expires_at": photo["expires"] if photo else None, "gpus": photo["gpus"] if photo else None}, "gpu_reservations": [self._reservation_public(item) for item in self._active_photo_reservations()], "runtime_maintenance": {"active": bool(maintenance), "owner": maintenance["owner"] if maintenance else None, "expires_at": maintenance["expires"] if maintenance else None}, "active_batches": self._active_batch_ids()}, "cards": self.card_states(models), "capacity_estimate": capacity, "runtime_gpu_observation_error": getattr(self, "runtime_gpu_error", None), "external_growth_pressure": {"active": self.external_pressure_active, "affected_lease_ids": sorted(self.external_pressure_leases)}, "budget_revision": getattr(self, "budget_revision", 0), "model_state": self.model_state, "requires_profile_change": False, "seats": self.seat_summary(), "agents": agents, "queue": [{"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": self.public_job_state(row["state"]), "context_tokens": row["context_length"], "created": row["created"]} for row in rows if row["state"] in ("queued", "acquiring")], "inference": {"active_requests": len(calls), "active_sequences": sum(int(item["choices"]) for item in calls), "reserved_tokens": sum(int(item["reserved_tokens"]) for item in calls)}}
+        return {"artifacts": artifacts, "runtime": {"kind": self.config.get("runtime_backend", "docker"), "backend": backend, "distribution": self.config["container_runtime"].get("distribution", "native"), "available": self.docker_available, "error": self.runtime_error}, "backend_load": backend_load, "backend_load_error": backend_load_error, "backend_recovery": {"state": getattr(self, "backend_recovery_state", "idle"), "attempt": getattr(self, "backend_recovery_attempt", 0), "retry_after_monotonic": getattr(self, "backend_recovery_after", 0.0)}, "context_grants": grants, "models": models, "instances": instances, "leases": self.active_leases(), "windows_gpu": external, "managed_container_names": self._managed_container_names(), "admission": {"draining": bool(self.draining), "drain_owner_kind": "runtime_maintenance" if str(self.drain_owner or "").startswith("runtime-maintenance:") else ("photo_gpu_reservation" if self.drain_owner and self.drain_owner != "unload" else ("unload" if self.drain_owner == "unload" else None)), "photo_gpu_reservation": {"active": bool(photo), "owner": photo["owner"] if photo else None, "expires_at": photo["expires"] if photo else None, "gpus": photo["gpus"] if photo else None}, "gpu_reservations": [self._reservation_public(item) for item in self._active_photo_reservations()], "runtime_maintenance": {"active": bool(maintenance), "owner": maintenance["owner"] if maintenance else None, "expires_at": maintenance["expires"] if maintenance else None}, "active_batches": self._active_batch_ids()}, "cards": self.card_states(models), "capacity_estimate": capacity, "runtime_gpu_observation_error": getattr(self, "runtime_gpu_error", None), "external_growth_pressure": {"active": self.external_pressure_active, "affected_lease_ids": sorted(self.external_pressure_leases)}, "budget_revision": getattr(self, "budget_revision", 0), "model_state": self.model_state, "requires_profile_change": False, "seats": self.seat_summary(), "agents": agents, "queue": [{"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": self.public_job_state(row["state"]), "context_tokens": row["context_length"], "created": row["created"]} for row in rows if row["state"] in ("queued", "acquiring")], "inference": {"active_requests": len(calls), "agent_requests": sum(1 for item in calls if item.get("lease_id") in set(self.agent_leases.values())), "agents_survive_restart": self.config.get("agent_runtime") == "systemd", "active_sequences": sum(int(item["choices"]) for item in calls), "reserved_tokens": sum(int(item["reserved_tokens"]) for item in calls)}}
 
     def backend_limits(self, model):
         models = (getattr(self, "config", {}).get("container_runtime") or {}).get("models") or {}
@@ -3673,20 +3742,7 @@ class Broker:
             if (max_count and len(kept) >= max_count) or (max_bytes and total >= max_bytes):
                 raise self.capacity_error("dirty_worktree_limit", {"kept": len(kept), "kept_bytes": total}, {"max_count": max_count, "max_bytes": max_bytes, "oldest": kept[:5]}, "worktree_storage", False, [])
 
-    async def start_agent(self, owner, task_prompt, workspace, context_length=None, files=None, test_command=None, idempotency_key=None, reasoning_level=None, context_mode=None, shared_lease_id=None, temperature=None, model=None, base_ref=None):
-        self.require_agent_runner()
-        self._expire_photo_reservation()
-        self._expire_runtime_maintenance()
-        model_name = self.resolve_agent_model(model)
-        self._llm_wants(model_name)
-        if getattr(self, "draining", False):
-            raise self.capacity_error("service_draining", {"operation": "agent_start"}, {"service_state": "draining"}, "service_state", True, [{"action": "retry_after_drain"}])
-        if self.model_reservation_conflicts(model_name):
-            raise self.admission_error("agent_start", model_name)
-        if not model_name or model_name not in self.config.get("managed_models", []):
-            raise HTTPException(503, {"code": "model_unavailable", "requested": {"model": model_name}, "available": {}, "limiting_factor": "model_configuration", "retryable": False, "alternatives": []})
-        model = await self.model(model_name)
-        limits = self.backend_limits(model)
+    def agent_context_plan(self, model_name, limits, context_length, context_mode):
         model_context_limit = limits.get("max-model-len")
         if not model_context_limit:
             raise HTTPException(503, {"code": "model_limit_unknown", "requested": {"model": model_name}, "available": {}, "limiting_factor": "max_model_len", "retryable": False, "alternatives": []})
@@ -3709,6 +3765,25 @@ class Broker:
                 context_length = min(context_length, largest)
             if context_length > largest:
                 raise self.capacity_error("context_window_unavailable", {"context_tokens": context_length}, {"max_context_tokens": largest, "kv_pool_tokens": int(pool)}, "context_pool_size", False, [{"max_context_tokens": largest}])
+        return context_length, context_mode, requested_context_length
+
+    async def start_agent(self, owner, task_prompt, workspace, context_length=None, files=None, test_command=None, idempotency_key=None, reasoning_level=None, context_mode=None, shared_lease_id=None, temperature=None, model=None, base_ref=None):
+        self.require_agent_runner()
+        submitted = {"model": model, "context_length": context_length, "context_mode": context_mode}
+        self._expire_photo_reservation()
+        self._expire_runtime_maintenance()
+        model_name = self.resolve_agent_model(model)
+        self._llm_wants(model_name)
+        if getattr(self, "draining", False):
+            raise self.capacity_error("service_draining", {"operation": "agent_start"}, {"service_state": "draining"}, "service_state", True, [{"action": "retry_after_drain"}])
+        if self.model_reservation_conflicts(model_name):
+            raise self.admission_error("agent_start", model_name)
+        if not model_name or model_name not in self.config.get("managed_models", []):
+            raise HTTPException(503, {"code": "model_unavailable", "requested": {"model": model_name}, "available": {}, "limiting_factor": "model_configuration", "retryable": False, "alternatives": []})
+        model = await self.model(model_name)
+        limits = self.backend_limits(model)
+        model_context_limit = limits.get("max-model-len")
+        context_length, context_mode, requested_context_length = self.agent_context_plan(model_name, limits, context_length, context_mode)
         reasoning_level = normalize_reasoning_level(reasoning_level, self.config.get("default_reasoning_level", "medium"))
         temperature = normalize_temperature(temperature)
         if test_command is not None and (not test_command.strip() or len(test_command) > 500 or "\n" in test_command or "\r" in test_command):
@@ -3772,7 +3847,8 @@ class Broker:
                     raise HTTPException(409, {"code": "idempotency_key_reused", "requested": {"idempotency_key": idempotency_key}, "available": {"job_id": row["id"]}, "limiting_factor": "idempotency_key", "retryable": False, "alternatives": [{"action": "use_a_new_idempotency_key"}]})
                 return {"agent_id": row["id"], "job_id": row["id"], "state": self.public_job_state(row["state"]), "idempotency_key": idempotency_key, "deduplicated": True, "model": model_name, "context_length": row.get("context_length"), "context_mode": row.get("context_mode"), "model_context_limit": model_context_limit}
             agent_id = uuid.uuid4().hex
-            self.db.execute("INSERT INTO agent_jobs(id,owner,workspace,state,created,updated,idempotency_key,request_hash,context_length,task_summary,context_mode) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (agent_id, owner, repo_root, "queued", now, now, idempotency_key, request_hash, context_length, task_prompt.strip()[:240], context_mode))
+            request = json.dumps({**submitted, "model_name": model_name, "planned_context_length": context_length, "planned_context_mode": context_mode, "task_prompt": task_prompt.strip(), "files": selected_files, "test_command": test_command.strip() if test_command else None, "reasoning_level": reasoning_level, "temperature": temperature, "base_ref": base_commit})
+            self.db.execute("INSERT INTO agent_jobs(id,owner,workspace,state,created,updated,idempotency_key,request_hash,context_length,task_summary,context_mode,request) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (agent_id, owner, repo_root, "queued", now, now, idempotency_key, request_hash, context_length, task_prompt.strip()[:240], context_mode, request))
             self.__dict__.setdefault("agent_models", {})[agent_id] = model_name
         self.agent_tasks[agent_id] = asyncio.create_task(self.run_agent(agent_id, task_prompt.strip(), repo_root, model_name, context_length, selected_files, test_command.strip() if test_command else None, reasoning_level, context_mode, shared_lease_id, temperature, base_ref=base_commit))
         self.job_event(agent_id, "queued", "accepted")
@@ -4124,6 +4200,26 @@ class Broker:
         except (OSError, ValueError):
             return False
 
+    async def resume_agent(self, agent_id, workspace, request):
+        try:
+            model_name = self.resolve_agent_model(request.get("model"))
+            if not model_name or model_name not in self.config.get("managed_models", []):
+                raise HTTPException(503, {"code": "model_unavailable", "requested": {"model": request.get("model")}, "available": {}, "limiting_factor": "model_configuration", "retryable": False, "alternatives": []})
+            if model_name == request.get("model_name") and request.get("planned_context_length"):
+                context_length, context_mode = int(request["planned_context_length"]), request.get("planned_context_mode") or "fixed"
+            else:
+                context_length, context_mode, _ = self.agent_context_plan(model_name, self.backend_limits({"name": model_name}), request.get("context_length"), request.get("context_mode"))
+        except (HTTPException, KeyError, TypeError, ValueError) as exc:
+            detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+            self.update_agent_job(agent_id, state="failed", progress="could not requeue this agent after the broker restarted", error=f"The configured models changed and this queued agent no longer fits them: {detail}"[:1000])
+            with contextlib.suppress(Exception):
+                self.write_agent_report(agent_id, None, workspace, None, request.get("files") or [])
+            self.agent_tasks.pop(agent_id, None)
+            return
+        self.__dict__.setdefault("agent_models", {})[agent_id] = model_name
+        self.update_agent_job(agent_id, context_length=context_length, context_mode=context_mode)
+        await self.run_agent(agent_id, request["task_prompt"], workspace, model_name, context_length, request.get("files") or [], request.get("test_command"), request.get("reasoning_level"), context_mode, None, request.get("temperature"), base_ref=request.get("base_ref"))
+
     async def run_agent(self, agent_id, task_prompt, repo_root, model_name, context_length, selected_files, test_command, reasoning_level, context_mode="fixed", shared_lease_id=None, temperature=None, adopt=None, base_ref=None):
         lease_id = None
         detached = False
@@ -4134,6 +4230,7 @@ class Broker:
         error_tail = [""]
         lease_ttl = int(self.config.get("agent_lease_ttl_seconds", 300))
         queued_at = time.monotonic()
+        held = False
         try:
             use_units = adopt is not None or self.config.get("agent_runtime") == "systemd"
             if adopt is None:
@@ -4338,6 +4435,10 @@ class Broker:
         except asyncio.CancelledError:
             if detached and getattr(self, "shutting_down", False):
                 raise
+            if getattr(self, "shutting_down", False) and process is None and self.agent_job(agent_id).get("request") and self.agent_job(agent_id)["state"] != "cancel_requested":
+                held = True
+                self.update_agent_job(agent_id, state="queued", progress="waiting for the broker to restart")
+                raise
             await self.terminate_agent_process(process)
             row = self.lease(lease_id) if lease_id else None
             state = "preempted" if row and row["state"] in ("evicting", "evicted") else "failed" if row and row["state"] in ("expiring", "expired") else "cancelled"
@@ -4374,8 +4475,9 @@ class Broker:
                         row = self.lease(lease_id)
                         if row["state"] in ("active", "starting"):
                             await self.release(lease_id)
-                with contextlib.suppress(Exception):
-                    self.write_agent_report(agent_id, worktree_path, repo_root, branch, selected_files)
+                if not held:
+                    with contextlib.suppress(Exception):
+                        self.write_agent_report(agent_id, worktree_path, repo_root, branch, selected_files)
                 if worktree_path and worktree_path.is_dir() and branch:
                     with contextlib.suppress(Exception):
                         status = subprocess.run(["git", "-C", str(worktree_path), "status", "--porcelain"], capture_output=True, text=True, timeout=30)
