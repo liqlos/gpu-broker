@@ -104,6 +104,8 @@ def probe_path(path):
         probe = os.path.dirname(probe)
     found = run(["findmnt", "-T", probe, "-no", "SOURCE,FSTYPE,TARGET"])
     source, fstype, target = ((found or "").split() + [None, None, None])[:3]
+    if source and "[" in source:
+        source = source.split("[", 1)[0]
     tree = None
     if source and source.startswith("/dev/"):
         raw = run(["lsblk", "-sJo", "NAME,ROTA,TRAN,TYPE", source])

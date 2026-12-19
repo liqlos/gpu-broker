@@ -64,3 +64,18 @@ class RequirementTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_btrfs_subvolume_source_is_classified_by_its_device(monkeypatch):
+    import inventory
+    calls = []
+    def fake_run(argv):
+        calls.append(argv)
+        if argv[0] == "findmnt":
+            return "/dev/nvme0n1p2[/@home] btrfs /home"
+        if argv[0] == "lsblk":
+            assert argv[-1] == "/dev/nvme0n1p2"
+            return '{"blockdevices": [{"name": "nvme0n1p2", "rota": false, "tran": null, "type": "part", "children": [{"name": "nvme0n1", "rota": false, "tran": "nvme", "type": "disk"}]}]}'
+        return None
+    monkeypatch.setattr(inventory, "run", fake_run)
+    assert inventory.probe_path("/home")["kind"] == "nvme"
