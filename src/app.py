@@ -786,6 +786,31 @@ class Broker:
                     return
                 self.backend_recovery_state = "recovering"
                 self.model_state = "recovering"
+                if self.model_start_lock.locked():
+                    return
+                try:
+                    async with self.model_start_lock:
+                        fresh = await self.docker.inspect(spec["container_name"])
+                        if not fresh or (fresh.get("State") or {}).get("Status") != "running":
+                            return
+                        if self.model_ready and fresh.get("Id") == self.ready_container_id:
+                            loaded = True
+                        else:
+                            loaded = await self.probe_model_ready(name, fresh)
+                except (HTTPException, OSError, TimeoutError, DockerRuntimeError) as exc:
+                    self.backend_recovery_state = "recovering"
+                    self.model_state = "recovering"
+                    self.runtime_error = str(exc)[:1000]
+                    self.event(None, "BACKEND_RECOVERY_FAILED", model=name, attempt=self.backend_recovery_attempt, retry_after_seconds=0, error=self.runtime_error)
+                    return
+                if loaded is None:
+                    return
+                self.backend_recovery_attempt = 0
+                self.backend_recovery_after = 0.0
+                self.backend_recovery_state = "ready"
+                self.model_state = "ready"
+                self.runtime_error = None
+                self.event(None, "BACKEND_RECOVERED", model=name)
                 return
             if container:
                 labels = (container.get("Config") or {}).get("Labels") or {}
@@ -1849,32 +1874,59 @@ class Broker:
         self.model_state = "idle"
         return {**model, "replicas": 0, "ready_replicas": 0, "stop_result": result}
 
+    async def probe_model_ready(self, model_name, container):
+        spec = self.container_spec(model_name)
+        served_id = spec.get("served_model_id", model_name)
+        base = f"http://127.0.0.1:{int(spec['host_port'])}"
+        try:
+            response = await self.client.get(base + "/health", timeout=3)
+            if response.status_code != 200:
+                return None
+            models_response = await self.client.get(base + "/v1/models", timeout=3)
+            models_response.raise_for_status()
+            if not any(item.get("id") == served_id for item in models_response.json().get("data") or []):
+                return None
+            await self.kv_capacity_tokens(await self.model(model_name))
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            if detail.get("code") == "qengine_weights_offloaded":
+                await self.restart_offloaded_model(model_name, container, detail)
+            if detail.get("retryable") is False:
+                raise
+            return None
+        except (httpx.HTTPError, ValueError):
+            return None
+        self.model_ready = True
+        self.ready_container_id = container.get("Id")
+        self.model_state = "ready"
+        return await self.model(model_name)
+
+    async def restart_offloaded_model(self, model_name, container, detail):
+        spec = self.container_spec(model_name)
+        self.model_ready = False
+        self.ready_container_id = None
+        self.model_cache.pop(model_name, None)
+        self.kv_capacity_by_instance.clear()
+        await self.docker.stop_and_remove(spec["container_name"], timeout=int(spec.get("stop_timeout_seconds") or self.config.get("container_stop_timeout_seconds", 60)))
+        await self.wait_gpu_release(model_name)
+        if getattr(self, "active_model", None) == model_name:
+            self.active_model = None
+        self.model_state = "recovering"
+        available = {key: detail.get(key) for key in ("card", "field", "mb")}
+        self.event(None, "MODEL_WEIGHTS_OFFLOADED", model=model_name, container=(container or {}).get("Id"), **available)
+        raise HTTPException(503, {"code": "model_weights_offloaded", "reason": "model_weights_offloaded", "message": "the engine started with part of its weights in host memory because a card lacked free memory; the broker stopped it and starts it again once the cards have room", "requested": {"model": model_name}, "available": available, "limiting_factor": "per_card_vram", "retryable": True, "alternatives": [{"action": "retry_after_model_restarts"}]})
+
     async def wait_model(self, model_name, ready, timeout=None):
         spec = self.container_spec(model_name)
         deadline = time.monotonic() + (timeout or float(spec.get("start_timeout_seconds") or self.timeout))
-        served_id = spec.get("served_model_id", model_name)
-        url = f"http://127.0.0.1:{int(spec['host_port'])}/health"
         while time.monotonic() < deadline:
             container = await self.docker.inspect(spec["container_name"])
             self.model_cache.pop(model_name, None)
             running = bool(container and (container.get("State") or {}).get("Status") == "running")
             if ready and running:
-                try:
-                    response = await self.client.get(url, timeout=3)
-                    if response.status_code == 200:
-                        models_response = await self.client.get(f"http://127.0.0.1:{int(spec['host_port'])}/v1/models", timeout=3)
-                        models_response.raise_for_status()
-                        if any(item.get("id") == served_id for item in models_response.json().get("data") or []):
-                            await self.kv_capacity_tokens(await self.model(model_name))
-                            self.model_ready = True
-                            self.ready_container_id = container.get("Id")
-                            self.model_state = "ready"
-                            return await self.model(model_name)
-                except HTTPException as exc:
-                    if isinstance(exc.detail, dict) and exc.detail.get("retryable") is False:
-                        raise
-                except (httpx.HTTPError, ValueError):
-                    pass
+                loaded = await self.probe_model_ready(model_name, container)
+                if loaded is not None:
+                    return loaded
             if not ready and not container:
                 await self.wait_gpu_release(model_name)
                 self.model_state = "idle"

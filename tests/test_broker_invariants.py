@@ -150,6 +150,84 @@ class BrokerLifecycleTests(IsolatedAsyncioTestCase):
         container["Id"] = "container-2"
         self.assertEqual((await broker.model("qwen3.8-27b"))["ready_replicas"], 0)
 
+    def offloaded_broker(self, container):
+        from app import Broker
+        broker = self.make_broker()
+        broker.config["runtime_backend"] = "docker"
+        broker.container_spec("qwen3.8-27b").update(backend="llamacpp", max_context_tokens=2048, max_concurrency=4)
+        broker.model_ready = False
+        broker.backend_recovery_after = 0.0
+        broker.backend_recovery_attempt = 0
+        broker.backend_recovery_lock = asyncio.Lock()
+        broker.model_start_lock = asyncio.Lock()
+        broker.external_pressure_active = False
+        broker.model = Broker.model.__get__(broker)
+        broker.docker = type("Docker", (), {"inspect": AsyncMock(return_value=container), "stop_and_remove": AsyncMock()})()
+        broker.wait_gpu_release = AsyncMock()
+        broker.kv_capacity_tokens = AsyncMock(side_effect=HTTPException(503, {"code": "qengine_weights_offloaded", "card": 0, "field": "host_backed_mb", "mb": 600.0, "retryable": True}))
+        health = MagicMock(status_code=200)
+        models = MagicMock()
+        models.json.return_value = {"data": [{"id": "qwen3.8-27b"}]}
+        broker.client = type("Client", (), {"get": AsyncMock(side_effect=lambda url, **kwargs: health if url.endswith("/health") else models)})()
+        return broker
+
+    async def test_start_with_offloaded_weights_stops_the_engine_for_a_clean_restart(self):
+        container = {"Id": "container-1", "State": {"Status": "running", "Running": True}}
+        broker = self.offloaded_broker(container)
+        await broker.model("qwen3.8-27b")
+        with self.assertRaises(HTTPException) as raised:
+            await broker.wait_model("qwen3.8-27b", True, timeout=30)
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertEqual(raised.exception.detail["code"], "model_weights_offloaded")
+        self.assertTrue(raised.exception.detail["retryable"])
+        self.assertEqual(raised.exception.detail["available"], {"card": 0, "field": "host_backed_mb", "mb": 600.0})
+        broker.docker.stop_and_remove.assert_awaited_once()
+        broker.wait_gpu_release.assert_awaited_once_with("qwen3.8-27b")
+        self.assertEqual(broker.model_state, "recovering")
+        self.assertFalse(broker.model_ready)
+
+    def insert_demand(self, broker):
+        broker.db.execute("INSERT INTO leases(id,owner,kind,model_name,requested_agents,context_length,expires,state,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?)", ("lease-1", "Codex", "agent", "qwen3.8-27b", 1, 2048, time.time() + 600, "active", 1, 1))
+
+    async def test_recovery_adopts_a_running_engine_that_became_ready_without_a_waiter(self):
+        container = {"Id": "container-2", "State": {"Status": "running", "Running": True}, "Config": {"Labels": {"io.codex.gpu-broker.managed": "true"}}}
+        broker = self.offloaded_broker(container)
+        broker.kv_capacity_tokens = AsyncMock(return_value=1290240)
+        broker.ready_container_id = "container-1"
+        self.insert_demand(broker)
+        self.assertEqual((await broker.model("qwen3.8-27b"))["ready_replicas"], 0)
+        await broker.monitor_backend_recovery()
+        self.assertEqual(broker.model_state, "ready")
+        self.assertEqual(broker.backend_recovery_state, "ready")
+        self.assertEqual((await broker.model("qwen3.8-27b"))["ready_replicas"], 1)
+        broker.docker.stop_and_remove.assert_not_awaited()
+
+    async def test_recovery_restarts_a_running_engine_whose_weights_were_offloaded(self):
+        container = {"Id": "container-2", "State": {"Status": "running", "Running": True}, "Config": {"Labels": {"io.codex.gpu-broker.managed": "true"}}}
+        broker = self.offloaded_broker(container)
+        self.insert_demand(broker)
+        await broker.model("qwen3.8-27b")
+        await broker.monitor_backend_recovery()
+        broker.docker.stop_and_remove.assert_awaited_once()
+        self.assertEqual(broker.model_state, "recovering")
+        broker.docker.inspect = AsyncMock(return_value=None)
+        broker.set_replicas = AsyncMock()
+        broker.wait_model = AsyncMock()
+        await broker.monitor_backend_recovery()
+        self.assertEqual([call.args[1] for call in broker.set_replicas.await_args_list], [1])
+        self.assertEqual(broker.model_state, "ready")
+
+    async def test_recovery_leaves_a_starting_engine_to_its_waiter(self):
+        container = {"Id": "container-2", "State": {"Status": "running", "Running": True}}
+        broker = self.offloaded_broker(container)
+        self.insert_demand(broker)
+        await broker.model("qwen3.8-27b")
+        async with broker.model_start_lock:
+            await broker.monitor_backend_recovery()
+        broker.kv_capacity_tokens.assert_not_awaited()
+        broker.docker.stop_and_remove.assert_not_awaited()
+        self.assertEqual(broker.model_state, "recovering")
+
     async def test_failed_start_removes_only_its_managed_container(self):
         from app import LeaseRequest
         broker = self.make_broker()
