@@ -68,6 +68,24 @@ class MetricsTests(unittest.TestCase):
         self.assertIsNone(first)
         rate, _ = metrics.generated_token_rate("llamacpp:tokens_generated_total 300\n", "new", previous, 115)
         self.assertEqual(rate, 0)
+
+    def test_agent_rates_share_an_interval_and_exclude_unlabelled_requests(self):
+        first, second = "a" * 32, "b" * 32
+        prefix = "# TYPE llamacpp:broker_agent_tokens_total counter\n"
+        before = prefix + f'llamacpp:broker_agent_tokens_total{{agent="{first}"}} 100\n'
+        rates, previous = metrics.agent_token_rates(before, "engine", None, 10)
+        self.assertIsNone(rates)
+        after = prefix + (
+            f'llamacpp:broker_agent_tokens_total{{agent="{first}"}} 130\n'
+            f'llamacpp:broker_agent_tokens_total{{agent="{second}"}} 60\n'
+            'llamacpp:tokens_generated_total 1000\n'
+        )
+        rates, previous = metrics.agent_token_rates(after, "engine", previous, 13)
+        self.assertEqual(rates, {first: 10, second: 20})
+        rates, _ = metrics.agent_token_rates(after, "engine", previous, 16)
+        self.assertEqual(rates, {first: 0, second: 0})
+        rates, _ = metrics.agent_token_rates(after, "other engine", previous, 16)
+        self.assertIsNone(rates)
         self.assertEqual(metrics.count_cache_failures(""), 0)
 
 

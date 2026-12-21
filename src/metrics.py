@@ -118,3 +118,20 @@ def generated_token_rate(text, source, previous, now):
     if source != old_source or total < old_total or now <= old_time:
         return None, current
     return (total - old_total) / (now - old_time), current
+
+
+def agent_token_rates(text, source, previous, now):
+    if "# TYPE llamacpp:broker_agent_tokens_total counter" not in text:
+        return None, None
+    counters = {agent: int(count) for agent, count in re.findall(
+        r'^llamacpp:broker_agent_tokens_total\{agent="([0-9a-f]{32})"\} ([0-9]+)$', text, re.M,
+    )}
+    current = (source, counters, now)
+    if previous is None or previous[0] != source or now <= previous[2]:
+        return None, current
+    _, old_counters, old_time = previous
+    span = now - old_time
+    return {
+        agent: round(max(0, count - old_counters.get(agent, 0)) / span)
+        for agent, count in counters.items()
+    }, current

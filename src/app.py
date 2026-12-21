@@ -285,6 +285,7 @@ class Broker:
         self.metrics = metrics_module.MetricsStore(self.db)
         self.metric_slot_previous = {}
         self.metric_generation_previous = None
+        self.metric_agent_previous = None
         self.lock = asyncio.Lock()
         self.model_start_lock = asyncio.Lock()
         self.calls = {}
@@ -753,6 +754,7 @@ class Broker:
 
     async def sample_metrics_once(self, now=None):
         now = time.time() if now is None else now
+        agent_rates = None
         active = list(self.inference_reservations.values())
         values = {
             "requests_active": len(active),
@@ -778,11 +780,16 @@ class Broker:
                     stats = await self.client.get(route["base_url"] + "/metrics", timeout=2)
                     stats.raise_for_status()
                     source = (name, route["base_url"], stats.headers.get("Process-Start-Time-Unix"))
+                    sampled_at = time.monotonic()
                     values["generation_tps"], self.metric_generation_previous = metrics_module.generated_token_rate(
-                        stats.text, source, self.metric_generation_previous, time.monotonic(),
+                        stats.text, source, self.metric_generation_previous, sampled_at,
+                    )
+                    agent_rates, self.metric_agent_previous = metrics_module.agent_token_rates(
+                        stats.text, source, self.metric_agent_previous, sampled_at,
                     )
             else:
                 self.metric_generation_previous = None
+                self.metric_agent_previous = None
             if now - getattr(self, "metric_last_log_scan", 0) >= 60:
                 since = now - getattr(self, "metric_last_log_scan", now - 60)
                 self.metric_last_log_scan = now
@@ -796,7 +803,7 @@ class Broker:
                     match = re.search(r"^qengine_decode_tokens_per_second ([0-9.eE+-]+)$", stats.text, re.M)
                     if match:
                         values["generation_tps"] = float(match.group(1))
-        self.widget_sample = (name, now, values.get("generation_tps"))
+        self.widget_sample = (name, now, values.get("generation_tps"), agent_rates)
         self.metrics.record(values, now)
         return values
 
@@ -3695,6 +3702,11 @@ class Broker:
         upstream = None
         try:
             endpoint = await self.route(row["model_name"])
+            body.pop("_broker_agent_id", None)
+            if self.container_spec(row["model_name"]).get("live_generation_counter"):
+                matching_agents = [agent for agent, lease in self.agent_leases.items() if lease == lease_id]
+                if len(matching_agents) == 1:
+                    body["_broker_agent_id"] = matching_agents[0]
             if api == "chat/completions" and body.get("stream") and lease_id in self.agent_leases.values():
                 body["stream_options"] = dict(body.get("stream_options") or {}, include_usage=True)
             suffix = "/v1/responses" if api == "responses" else "/v1/chat/completions"
@@ -5334,13 +5346,24 @@ async def status():
     name = broker.primary_model_name()
     model = next((item for item in data["models"] if item["name"] == name), {})
     spec = broker.container_spec(name) if name else {}
-    sampled_model, sampled_at, tps = getattr(broker, "widget_sample", (None, 0, None))
+    sampled_model, sampled_at, tps, agent_rates = getattr(broker, "widget_sample", (None, 0, None, None))
+    interval = float(CONFIG.get("metrics_interval_seconds", 5))
+    age = time.time() - sampled_at
+    same_model = sampled_model == name
+    agent_tps = None
+    if same_model and age <= 2 * interval and agent_rates is not None:
+        agent_tps = 0
+        for agent in data["agents"]:
+            if agent["owner"] != "Codex cloud":
+                agent["current_tps"] = agent_rates.get(agent["id"], 0)
+                agent_tps += agent["current_tps"]
     data["display"] = {
         "model": name,
         "label": spec.get("display_name") or name,
         "slot_limit": spec.get("max_concurrency"),
         "loaded": bool(model.get("ready_replicas")),
-        "generation_tps": tps if sampled_model == name and time.time() - sampled_at <= 3 * float(CONFIG.get("metrics_interval_seconds", 5)) else None,
+        "generation_tps": tps if same_model and age <= 3 * interval else None,
+        "agent_tps": agent_tps,
     }
     data.update({"code_version": SOURCE_VERSION, "config_path": str(CONFIG_PATH.resolve()), "pid": os.getpid()})
     return data
