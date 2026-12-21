@@ -104,3 +104,17 @@ def slot_numbers(slots, previous, now):
 
 def count_cache_failures(log_text):
     return len(CACHE_FAILURE.findall(log_text or ""))
+
+
+def generated_token_rate(text, source, previous, now):
+    match = re.search(r"^llamacpp:tokens_generated_total ([0-9]+)$", text, re.M)
+    if match is None:
+        return None, None
+    total = int(match[1])
+    current = (source, total, now)
+    if previous is None:
+        return None, current
+    old_source, old_total, old_time = previous
+    if source != old_source or total < old_total or now <= old_time:
+        return None, current
+    return (total - old_total) / (now - old_time), current

@@ -58,6 +58,16 @@ class MetricsTests(unittest.TestCase):
     def test_cache_failure_count(self):
         text = "x failed to find 165000 available cells in kv cache\nok\nfailed to restore kv cache\n"
         self.assertEqual(metrics.count_cache_failures(text), 2)
+
+    def test_generated_rate_counts_requests_between_samples_and_resets_on_restart(self):
+        first, previous = metrics.generated_token_rate("llamacpp:tokens_generated_total 100\n", "old", None, 100)
+        self.assertIsNone(first)
+        rate, previous = metrics.generated_token_rate("llamacpp:tokens_generated_total 240\n", "old", previous, 105)
+        self.assertEqual(rate, 28)
+        first, previous = metrics.generated_token_rate("llamacpp:tokens_generated_total 300\n", "new", previous, 110)
+        self.assertIsNone(first)
+        rate, _ = metrics.generated_token_rate("llamacpp:tokens_generated_total 300\n", "new", previous, 115)
+        self.assertEqual(rate, 0)
         self.assertEqual(metrics.count_cache_failures(""), 0)
 
 

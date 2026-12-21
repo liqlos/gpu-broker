@@ -284,6 +284,7 @@ class Broker:
         storage.stamp_schema_version(self.db)
         self.metrics = metrics_module.MetricsStore(self.db)
         self.metric_slot_previous = {}
+        self.metric_generation_previous = None
         self.lock = asyncio.Lock()
         self.model_start_lock = asyncio.Lock()
         self.calls = {}
@@ -770,6 +771,18 @@ class Broker:
                     response.raise_for_status()
                     slot_values, self.metric_slot_previous = metrics_module.slot_numbers(response.json(), self.metric_slot_previous, now)
                     values.update(slot_values)
+            if spec.get("live_generation_counter") and self.client:
+                values["generation_tps"] = None
+                with contextlib.suppress(httpx.HTTPError, ValueError):
+                    route = await self.route(name)
+                    stats = await self.client.get(route["base_url"] + "/metrics", timeout=2)
+                    stats.raise_for_status()
+                    source = (name, route["base_url"], stats.headers.get("Process-Start-Time-Unix"))
+                    values["generation_tps"], self.metric_generation_previous = metrics_module.generated_token_rate(
+                        stats.text, source, self.metric_generation_previous, time.monotonic(),
+                    )
+            else:
+                self.metric_generation_previous = None
             if now - getattr(self, "metric_last_log_scan", 0) >= 60:
                 since = now - getattr(self, "metric_last_log_scan", now - 60)
                 self.metric_last_log_scan = now

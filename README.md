@@ -11,7 +11,7 @@ Service `gpu-broker`, default port 8096, MCP at `/mcp`, CLI `gpu` and `gpuq`. Th
 
 MCP agent submission requires `task_summary` for each local or cloud agent, including each item in a group. Use `Project: Short action`, for example `High Steel: Check build queue`. Use up to 20 characters for the project or managing session and up to 64 for the whole title. Keep it on one line, omit secrets and put the full instructions in `task`.
 
-The `display` object in `GET /v1/status` provides the current model, configured slot limit, loaded state and the latest aggregate throughput sample from the broker. A missing speed means the backend has no fresh measurement. Each agent row can include `last_turn_tps` from its last measured response through the broker. Cloud agents and shared leases without individual measurements have no speed value.
+The `display` object in `GET /v1/status` provides the current model, configured slot limit, loaded state and the latest aggregate throughput sample from the broker. Engines configured with `live_generation_counter` use the difference of consecutive cumulative token counts over the elapsed sampling interval, including gaps between requests. A missing speed means the backend has no fresh measurement. Each agent row can include `last_turn_tps` from its last measured response through the broker. Cloud agents and shared leases without individual measurements have no speed value.
 
 ## Requirements
 
