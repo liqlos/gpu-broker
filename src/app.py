@@ -1,5 +1,5 @@
 import asyncio
-from typing import Literal
+from typing import Annotated, Literal, NotRequired, TypedDict
 import codecs
 import collections
 import contextlib
@@ -53,6 +53,27 @@ import metrics as metrics_module
 import usage_log as usage_module
 from engines import count_image_parts, engine_for, engine_named, llamacpp_template_body
 from reasoning import default_output_tokens, normalize_reasoning_level, normalize_temperature
+
+TASK_SUMMARY_DESCRIPTION = "Widget title in 'Project: Short action' format, e.g. 'High Steel: Check build queue'. Use the project or managing session's short name (up to 20 characters), followed by a specific action. One line, up to 64 characters total. Omit secrets and the full prompt."
+
+
+class MCPAgentTask(TypedDict):
+    task: str
+    task_summary: Annotated[str, Field(description=TASK_SUMMARY_DESCRIPTION)]
+    workspace: NotRequired[str]
+    files: NotRequired[list[str]]
+    test_command: NotRequired[str]
+
+
+def checked_task_summary(value):
+    if isinstance(value, str) and len(value.splitlines()) == 1:
+        project, separator, action = value.partition(":")
+        project, action = project.strip(), action.strip()
+        title = f"{project}: {action}"
+        if separator and 1 <= len(project) <= 20 and action and len(title) <= 64:
+            return title
+    raise HTTPException(422, {"code": "invalid_task_summary", "message": TASK_SUMMARY_DESCRIPTION})
+
 
 ENGINE_BUSY_CODES = ("engine_busy_protected", "engine_no_room")
 
@@ -755,6 +776,14 @@ class Broker:
                 with contextlib.suppress(Exception):
                     text = await self.docker.run("logs", "--since", f"{int(since) + 5}s", spec["container_name"], check=False)
                     values["cache_restore_failures"] = metrics_module.count_cache_failures(text)
+            elif engine.name == "qengine" and spec.get("stats_url") and self.client:
+                with contextlib.suppress(httpx.HTTPError, ValueError):
+                    stats = await self.client.get(spec["stats_url"].rsplit("/", 2)[0] + "/metrics", timeout=2)
+                    stats.raise_for_status()
+                    match = re.search(r"^qengine_decode_tokens_per_second ([0-9.eE+-]+)$", stats.text, re.M)
+                    if match:
+                        values["generation_tps"] = float(match.group(1))
+        self.widget_sample = (name, now, values.get("generation_tps"))
         self.metrics.record(values, now)
         return values
 
@@ -1802,6 +1831,7 @@ class Broker:
                     task.cancel()
             for lease_key in ids:
                 self.seat_drop(lease_key)
+                getattr(self, "agent_turn_rates", {}).pop(lease_key, None)
             jobs = self.db.execute("SELECT id,lease_id FROM agent_jobs WHERE lease_id IN ({}) AND state IN ('queued','acquiring','starting','running','cancel_requested')".format(",".join("?" for _ in ids) or "NULL"), tuple(ids)).fetchall() if ids else []
         tasks = []
         for job in jobs:
@@ -2200,9 +2230,11 @@ class Broker:
         calls = list(self.inference_reservations.values())
         rows = [dict(row) for row in self.db.execute("SELECT id,owner,workspace,lease_id,state,progress,error,context_length,task_summary,created,updated FROM agent_jobs WHERE state NOT IN ('completed','succeeded','failed','cancelled','preempted','interrupted') ORDER BY created").fetchall()]
         agents = []
+        speed = getattr(self, "agent_turn_rates", {})
+        lease_counts = collections.Counter(row["lease_id"] for row in rows)
         for row in rows:
             requests = [item for item in calls if item["lease_id"] == row["lease_id"]]
-            agents.append({"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": self.public_job_state(row["state"]), "context_tokens": row["context_length"], "updated": row["updated"], "workspace": row["workspace"], "progress": row["progress"], "error": row["error"], "cpu_state": "running" if row["state"] in ("starting", "running", "acquiring") else row["state"], "active_inference_requests": len(requests), "inference_state": "active" if requests else "idle", "seat": self.seat_state(row["lease_id"])})
+            agents.append({"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "last_turn_tps": speed.get(row["lease_id"]) if lease_counts[row["lease_id"]] == 1 else None, "status": self.public_job_state(row["state"]), "context_tokens": row["context_length"], "updated": row["updated"], "workspace": row["workspace"], "progress": row["progress"], "error": row["error"], "cpu_state": "running" if row["state"] in ("starting", "running", "acquiring") else row["state"], "active_inference_requests": len(requests), "inference_state": "active" if requests else "idle", "seat": self.seat_state(row["lease_id"])})
         backend = self.container_spec(model_name).get("backend", "vllm") if model_name else None
         grants = self.context_grant_snapshot(model_name, kv_capacity) if model_name else {}
         photo = self._active_photo_reservation()
@@ -3251,6 +3283,7 @@ class Broker:
             self.db.execute("UPDATE leases SET state='released',updated=? WHERE id=?", (time.time(), lease_id))
             self.event(lease_id, "LEASE_RELEASED")
             self.seat_drop(lease_id)
+            getattr(self, "agent_turn_rates", {}).pop(lease_id, None)
             if not self.active_leases():
                 self.last_model_activity = time.monotonic()
             self.revise_budget()
@@ -3521,7 +3554,10 @@ class Broker:
         with contextlib.suppress(Exception):
             if scanner is not None:
                 scanner.close()
-            self.usage_emit("requests", usage_module.build_request_record(ctx, scanner))
+            record = usage_module.build_request_record(ctx, scanner)
+            if record["decode_tps"] is not None and not record["error_code"] and record["finish_reason"] not in ("error", "cancelled", "client_gone") and ctx["lease_id"] in self.agent_leases.values():
+                self.__dict__.setdefault("agent_turn_rates", {})[ctx["lease_id"]] = record["decode_tps"]
+            self.usage_emit("requests", record)
 
     def usage_failure(self, ctx, exc):
         if isinstance(exc, HTTPException):
@@ -3646,6 +3682,8 @@ class Broker:
         upstream = None
         try:
             endpoint = await self.route(row["model_name"])
+            if api == "chat/completions" and body.get("stream") and lease_id in self.agent_leases.values():
+                body["stream_options"] = dict(body.get("stream_options") or {}, include_usage=True)
             suffix = "/v1/responses" if api == "responses" else "/v1/chat/completions"
             client_request = self.client.build_request("POST", endpoint["base_url"] + suffix, json=body, timeout=httpx.Timeout(1800, connect=5))
             with contextlib.suppress(AttributeError, TypeError):
@@ -3816,7 +3854,7 @@ class Broker:
                 raise self.capacity_error("context_window_unavailable", {"context_tokens": context_length}, {"max_context_tokens": largest, "kv_pool_tokens": int(pool)}, "context_pool_size", False, [{"max_context_tokens": largest}])
         return context_length, context_mode, requested_context_length
 
-    async def start_agent(self, owner, task_prompt, workspace, context_length=None, files=None, test_command=None, idempotency_key=None, reasoning_level=None, context_mode=None, shared_lease_id=None, temperature=None, model=None, base_ref=None):
+    async def start_agent(self, owner, task_prompt, workspace, context_length=None, files=None, test_command=None, idempotency_key=None, reasoning_level=None, context_mode=None, shared_lease_id=None, temperature=None, model=None, base_ref=None, task_summary=None):
         self.require_agent_runner()
         submitted = {"model": model, "context_length": None if shared_lease_id else context_length, "context_mode": None if shared_lease_id else context_mode}
         self._expire_photo_reservation()
@@ -3897,7 +3935,7 @@ class Broker:
                 return {"agent_id": row["id"], "job_id": row["id"], "state": self.public_job_state(row["state"]), "idempotency_key": idempotency_key, "deduplicated": True, "model": model_name, "context_length": row.get("context_length"), "context_mode": row.get("context_mode"), "model_context_limit": model_context_limit}
             agent_id = uuid.uuid4().hex
             request = json.dumps({**submitted, "model_name": model_name, "planned_context_length": context_length, "planned_context_mode": context_mode, "task_prompt": task_prompt.strip(), "files": selected_files, "test_command": test_command.strip() if test_command else None, "reasoning_level": reasoning_level, "temperature": temperature, "base_ref": base_commit})
-            self.db.execute("INSERT INTO agent_jobs(id,owner,workspace,state,created,updated,idempotency_key,request_hash,context_length,task_summary,context_mode,request) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (agent_id, owner, repo_root, "queued", now, now, idempotency_key, request_hash, context_length, task_prompt.strip()[:240], context_mode, request))
+            self.db.execute("INSERT INTO agent_jobs(id,owner,workspace,state,created,updated,idempotency_key,request_hash,context_length,task_summary,context_mode,request) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (agent_id, owner, repo_root, "queued", now, now, idempotency_key, request_hash, context_length, task_summary or task_prompt.strip()[:240], context_mode, request))
             self.__dict__.setdefault("agent_models", {})[agent_id] = model_name
         self.agent_tasks[agent_id] = asyncio.create_task(self.run_agent(agent_id, task_prompt.strip(), repo_root, model_name, context_length, selected_files, test_command.strip() if test_command else None, reasoning_level, context_mode, shared_lease_id, temperature, base_ref=base_commit))
         self.job_event(agent_id, "queued", "accepted")
@@ -4007,7 +4045,7 @@ class Broker:
             for index, item in enumerate(tasks):
                 if not isinstance(item, dict) or not isinstance(item.get("task"), str) or not item["task"].strip():
                     raise HTTPException(422, {"code": "invalid_agent_task", "index": index})
-                result = await self.start_agent(owner, item["task"], item.get("workspace") or workspace or "", grants[index], item.get("files"), item.get("test_command"), None, reasoning_level, "fixed", lease_ids[index], temperature=temperature, model=model_name if model is not None else None)
+                result = await self.start_agent(owner, item["task"], item.get("workspace") or workspace or "", grants[index], item.get("files"), item.get("test_command"), None, reasoning_level, "fixed", lease_ids[index], temperature=temperature, model=model_name if model is not None else None, task_summary=item.get("task_summary"))
                 results.append(result)
             if not hasattr(self, "shared_lease_tasks"):
                 self.shared_lease_tasks = {}
@@ -4554,7 +4592,7 @@ class Broker:
                 return entry["value"]["key"]
         raise HTTPException(503, "Cloud agent API key is unavailable")
 
-    async def start_cloud_agent(self, owner, task_prompt, workspace, files=None, test_command=None, idempotency_key=None, worktree=False):
+    async def start_cloud_agent(self, owner, task_prompt, workspace, files=None, test_command=None, idempotency_key=None, worktree=False, task_summary=None):
         cloud = self.cloud_settings()
         self.cloud_api_key(cloud)
         if test_command is not None and (not test_command.strip() or len(test_command) > 500 or "\n" in test_command or "\r" in test_command):
@@ -4601,7 +4639,7 @@ class Broker:
                 return {"agent_id": row["id"], "job_id": row["id"], "state": self.public_job_state(row["state"]), "idempotency_key": idempotency_key, "deduplicated": True, "backend": "cloud", "model": cloud["model"]}
             agent_id = uuid.uuid4().hex
             context = int(cloud.get("context_tokens", 1048576))
-            self.db.execute("INSERT INTO agent_jobs(id,owner,workspace,state,created,updated,idempotency_key,request_hash,context_length,task_summary,context_mode,progress) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (agent_id, owner, repo_root, "queued", now, now, idempotency_key, request_hash, context, "[cloud] " + task_prompt.strip()[:232], "fixed", "waiting for cloud slot"))
+            self.db.execute("INSERT INTO agent_jobs(id,owner,workspace,state,created,updated,idempotency_key,request_hash,context_length,task_summary,context_mode,progress) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (agent_id, owner, repo_root, "queued", now, now, idempotency_key, request_hash, context, task_summary or "[cloud] " + task_prompt.strip()[:232], "fixed", "waiting for cloud slot"))
         if not hasattr(self, "cloud_slots"):
             self.cloud_slots = asyncio.Semaphore(int(cloud.get("max_parallel", 20)))
         self.cloud_tasks[agent_id] = asyncio.create_task(self.run_cloud_agent(agent_id, task_prompt.strip(), repo_root, selected_files, test_command.strip() if test_command else None, bool(worktree)))
@@ -5027,24 +5065,25 @@ async def gpu_status():
 
 
 @mcp.tool()
-async def gpu_agent_start(task: str, workspace: str, context_length: int | None = None, files: list[str] | None = None, test_command: str | None = None, idempotency_key: str | None = None, reasoning_level: str | None = None, context_mode: str | None = None, temperature: float | None = None, model: str | None = None):
+async def gpu_agent_start(task: str, workspace: str, task_summary: Annotated[str, Field(description=TASK_SUMMARY_DESCRIPTION)], context_length: int | None = None, files: list[str] | None = None, test_command: str | None = None, idempotency_key: str | None = None, reasoning_level: str | None = None, context_mode: str | None = None, temperature: float | None = None, model: str | None = None):
     """Start a local coding agent with the configured agent runner in an isolated Git worktree. Use it only where the project's instructions or the user ask for local agents. With growth enabled, omit context_length for normal work. Pass a smaller ceiling down to model.context_grants.agent_min_context_tokens only for known short tasks. The guaranteed window never exceeds that ceiling. model defaults to the alias local (see gpu_status for its context limit). context_mode is fixed or remaining; without growth, omitted context_length gives the default window, one seat's share of the pool (gpu_status shows the pool). With a fixed context ledger, context_length is the agent's own fixed window: it is held from the agent's first call until it ends, other sessions cannot use it, the agent's harness compacts its history at about 85% of it, and a window larger than the pool is refused; leave it unset unless the task clearly needs more. Set reasoning_level to off, low, medium, or xhigh; default is medium, high and max are aliases for xhigh. off disables thinking; low, medium and xhigh select the model's low, high and xhigh reasoning effort (the broker does not cap thinking length). temperature (0 to 2) overrides sampling for every model call of the agent when set. All seats are shared: up to max_concurrency requests (gpu_status) decode at once, the rest wait, so independent agents can run in parallel. Prefix task with [ask] for a read-only answer. Use idempotency_key for safe retries; poll or cancel by job_id."""
     if not task.strip() or len(task) > 30000:
         raise HTTPException(422, "task must contain 1 to 30000 characters")
-    return await broker.start_agent("Codex", task, workspace, context_length, files, test_command, idempotency_key, reasoning_level, context_mode, temperature=temperature, model=model)
+    return await broker.start_agent("Codex", task, workspace, context_length, files, test_command, idempotency_key, reasoning_level, context_mode, temperature=temperature, model=model, task_summary=checked_task_summary(task_summary))
 
 
 @mcp.tool()
-async def cloud_agent_start(task: str, workspace: str, files: list[str] | None = None, test_command: str | None = None, idempotency_key: str | None = None, worktree: bool = False):
+async def cloud_agent_start(task: str, workspace: str, task_summary: Annotated[str, Field(description=TASK_SUMMARY_DESCRIPTION)], files: list[str] | None = None, test_command: str | None = None, idempotency_key: str | None = None, worktree: bool = False):
     """Start a configured cloud coding agent and return its agent_id immediately. Only call this when the user explicitly asks for cloud agents. For several agents call it once per task; up to 20 run at once and the rest wait with state waiting_capacity. Poll each with gpu_agent_poll(agent_id, wait_seconds=20) until the state is succeeded, failed, cancelled, or interrupted; the final answer is in result. By default the agent edits workspace directly like a native subagent, so give parallel agents disjoint files. Set worktree=true for an isolated Git worktree and branch (workspace must be a Git repository); a worktree with changes is kept and its branch and diff are reported by poll. Prefix task with [ask] for a read-only agent. files lists up to 20 paths to attach, relative to workspace. test_command, one line of at most 500 characters, runs after the agent finishes and fails the job if it exits nonzero. idempotency_key makes retries safe. Write self-contained tasks: the agent sees only the task text and the workspace."""
     if not task.strip() or len(task) > 30000:
         raise HTTPException(422, "task must contain 1 to 30000 characters")
-    return await broker.start_cloud_agent("Codex cloud", task, workspace, files, test_command, idempotency_key, worktree)
+    return await broker.start_cloud_agent("Codex cloud", task, workspace, files, test_command, idempotency_key, worktree, task_summary=checked_task_summary(task_summary))
 
 
 @mcp.tool()
-async def gpu_agents_start(tasks: list[dict], workspace: str | None = None, reasoning_level: str | None = None, context_lengths: list[int] | None = None, temperature: float | None = None, model: str | None = None):
-    """Queue independent coding agents on one model (default local). Use it only where the project's instructions or the user ask for local agents. With the context ledger a group can exceed the number of hardware seats. Each job starts as soon as its own window fits and a seat is free. With growth enabled, omit context_lengths to use the default ceiling. For short tasks use individual ceilings down to model.context_grants.agent_min_context_tokens. Smaller ceilings can reduce the guarantee. With fixed windows, lengths range from 2048 to the model context_length in gpu_status. See model.context_grants in gpu_status for live occupancy. Each task may set task, workspace, files, and test_command. reasoning_level (off, low, medium, xhigh, default medium) and optional temperature (0 to 2) apply to all of them."""
+async def gpu_agents_start(tasks: list[MCPAgentTask], workspace: str | None = None, reasoning_level: str | None = None, context_lengths: list[int] | None = None, temperature: float | None = None, model: str | None = None):
+    """Queue independent coding agents on one model (default local). Use it only where the project's instructions or the user ask for local agents. With the context ledger a group can exceed the number of hardware seats. Each job starts as soon as its own window fits and a seat is free. With growth enabled, omit context_lengths to use the default ceiling. For short tasks use individual ceilings down to model.context_grants.agent_min_context_tokens. Smaller ceilings can reduce the guarantee. With fixed windows, lengths range from 2048 to the model context_length in gpu_status. See model.context_grants in gpu_status for live occupancy. Each item requires task and task_summary. The summary is a short widget title in 'Project: Short action' format. Each item can also set workspace, files, and test_command. reasoning_level (off, low, medium, xhigh, default medium) and optional temperature (0 to 2) apply to all of them."""
+    tasks = [item | {"task_summary": checked_task_summary(item.get("task_summary"))} for item in tasks]
     return await broker.start_agents("Codex", tasks, workspace, reasoning_level, context_lengths, temperature, model)
 
 
@@ -5279,6 +5318,17 @@ async def health():
 @app.get("/v1/status")
 async def status():
     data = await broker.status()
+    name = broker.primary_model_name()
+    model = next((item for item in data["models"] if item["name"] == name), {})
+    spec = broker.container_spec(name) if name else {}
+    sampled_model, sampled_at, tps = getattr(broker, "widget_sample", (None, 0, None))
+    data["display"] = {
+        "model": name,
+        "label": spec.get("display_name") or name,
+        "slot_limit": spec.get("max_concurrency"),
+        "loaded": bool(model.get("ready_replicas")),
+        "generation_tps": tps if sampled_model == name and time.time() - sampled_at <= 3 * float(CONFIG.get("metrics_interval_seconds", 5)) else None,
+    }
     data.update({"code_version": SOURCE_VERSION, "config_path": str(CONFIG_PATH.resolve()), "pid": os.getpid()})
     return data
 

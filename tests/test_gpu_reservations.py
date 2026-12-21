@@ -525,9 +525,12 @@ class McpWiringTests(unittest.IsolatedAsyncioTestCase):
         fake.start_agent = AsyncMock(return_value={})
         fake.start_agents = AsyncMock(return_value={})
         with mock.patch.object(broker_module, "broker", fake):
-            await broker_module.gpu_agent_start("task", "/tmp", model=INK)
+            await broker_module.gpu_agent_start("task", "/tmp", task_summary="Test: Review code", model=INK)
             self.assertEqual(fake.start_agent.await_args.kwargs["model"], INK)
-            await broker_module.gpu_agents_start([{"task": "a"}, {"task": "b"}], "/tmp", model=INK)
+            self.assertEqual(fake.start_agent.await_args.kwargs["task_summary"], "Test: Review code")
+            tasks = [{"task": "a", "task_summary": "Test: Review queue"}, {"task": "b", "task_summary": "Test: Read report"}]
+            await broker_module.gpu_agents_start(tasks, "/tmp", model=INK)
+            self.assertEqual(fake.start_agents.await_args.args[1], tasks)
             self.assertEqual(fake.start_agents.await_args.args[-1], INK)
 
     def test_instructions_describe_both_models_and_reservations(self):

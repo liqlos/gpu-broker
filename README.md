@@ -9,6 +9,10 @@ Keeps a machine's GPUs busy with useful work. Without coordination, cards sit id
 
 Service `gpu-broker`, default port 8096, MCP at `/mcp`, CLI `gpu` and `gpuq`. The broker ships no model weights and no agent runner; configure what your machine has.
 
+MCP agent submission requires `task_summary` for each local or cloud agent, including each item in a group. Use `Project: Short action`, for example `High Steel: Check build queue`. Use up to 20 characters for the project or managing session and up to 64 for the whole title. Keep it on one line, omit secrets and put the full instructions in `task`.
+
+The `display` object in `GET /v1/status` provides the current model, configured slot limit, loaded state and the latest aggregate throughput sample from the broker. A missing speed means the backend has no fresh measurement. Each agent row can include `last_turn_tps` from its last measured response through the broker. Cloud agents and shared leases without individual measurements have no speed value.
+
 ## Requirements
 
 - Linux with systemd (the broker service is a systemd unit); macOS is not supported for running the broker.
