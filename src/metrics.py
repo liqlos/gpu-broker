@@ -1,3 +1,4 @@
+import collections
 import re
 import time
 
@@ -106,11 +107,12 @@ def count_cache_failures(log_text):
     return len(CACHE_FAILURE.findall(log_text or ""))
 
 
-def generated_token_rate(text, source, previous, now):
-    match = re.search(r"^llamacpp:tokens_generated_total ([0-9]+)$", text, re.M)
-    if match is None:
-        return None, None
-    total = int(match[1])
+def counter_total(text, name):
+    values = re.findall(rf"^{re.escape(name)}(?:\{{[^}}]*\}})? ([0-9][0-9.eE+-]*)$", text, re.M)
+    return sum(map(float, values)) if values else None
+
+
+def generated_token_rate(total, source, previous, now):
     current = (source, total, now)
     if previous is None:
         return None, current
@@ -135,3 +137,40 @@ def agent_token_rates(text, source, previous, now):
         agent: round(max(0, count - old_counters.get(agent, 0)) / span)
         for agent, count in counters.items()
     }, current
+
+
+class DecodeClock:
+    def __init__(self):
+        self.spans = {}
+        self.since = None
+
+    def start(self, call_id, lease_id, now):
+        self.spans.setdefault(call_id, [lease_id, now, None])
+
+    def stop(self, call_id, now):
+        span = self.spans.get(call_id)
+        if span and span[2] is None:
+            span[2] = now
+
+    def take(self, now):
+        since, self.since = self.since, now
+        busy = {}
+        for call_id, (lease_id, started, ended) in list(self.spans.items()):
+            if since is not None:
+                seconds = (now if ended is None else ended) - max(started, since)
+                if seconds > 0:
+                    busy[lease_id] = busy.get(lease_id, 0) + seconds
+            if ended is not None:
+                del self.spans[call_id]
+        return busy
+
+
+def shared_agent_rates(rate, busy, agent_leases):
+    if rate is None:
+        return None
+    whole = sum(busy.values())
+    owners = collections.Counter(agent_leases.values())
+    return {
+        agent: round(rate * busy.get(lease, 0) / whole / owners[lease]) if whole else 0
+        for agent, lease in agent_leases.items()
+    }

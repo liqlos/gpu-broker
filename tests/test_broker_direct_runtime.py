@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import app as broker_module
+import metrics
 from app import Broker, HTTPException, LeaseRequest, gpu_memory_budget
 
 
@@ -88,6 +89,7 @@ class DirectRuntimeTests(unittest.IsolatedAsyncioTestCase):
         broker.model_start_lock = asyncio.Lock()
         broker.calls = {}
         broker.inference_reservations = {}
+        broker.decode_clock = metrics.DecodeClock()
         broker.agent_tasks = {}
         broker.cloud_tasks = {}
         broker.agent_processes = {}

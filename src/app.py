@@ -286,6 +286,7 @@ class Broker:
         self.metric_slot_previous = {}
         self.metric_generation_previous = None
         self.metric_agent_previous = None
+        self.decode_clock = metrics_module.DecodeClock()
         self.lock = asyncio.Lock()
         self.model_start_lock = asyncio.Lock()
         self.calls = {}
@@ -773,36 +774,37 @@ class Broker:
                     response.raise_for_status()
                     slot_values, self.metric_slot_previous = metrics_module.slot_numbers(response.json(), self.metric_slot_previous, now)
                     values.update(slot_values)
-            if spec.get("live_generation_counter") and self.client:
-                values["generation_tps"] = None
+            source = None
+            if engine.token_counter and self.client:
                 with contextlib.suppress(httpx.HTTPError, ValueError):
                     route = await self.route(name)
-                    stats = await self.client.get(route["base_url"] + "/metrics", timeout=2)
+                    stats = await self.client.get(engine.metrics_url(spec, route["base_url"]), timeout=2)
                     stats.raise_for_status()
-                    source = (name, route["base_url"], stats.headers.get("Process-Start-Time-Unix"))
-                    sampled_at = time.monotonic()
-                    values["generation_tps"], self.metric_generation_previous = metrics_module.generated_token_rate(
-                        stats.text, source, self.metric_generation_previous, sampled_at,
-                    )
-                    agent_rates, self.metric_agent_previous = metrics_module.agent_token_rates(
-                        stats.text, source, self.metric_agent_previous, sampled_at,
-                    )
+                    total = metrics_module.counter_total(stats.text, engine.token_counter)
+                    if total is not None:
+                        source = (name, route["base_url"], stats.headers.get("Process-Start-Time-Unix"))
+                        sampled_at = time.monotonic()
+                        values["generation_tps"], self.metric_generation_previous = metrics_module.generated_token_rate(
+                            total, source, self.metric_generation_previous, sampled_at,
+                        )
+            native_rates = None
+            if source:
+                native_rates, self.metric_agent_previous = metrics_module.agent_token_rates(
+                    stats.text, source, self.metric_agent_previous, sampled_at,
+                )
             else:
-                self.metric_generation_previous = None
                 self.metric_agent_previous = None
+            busy = self.decode_clock.take(time.monotonic())
+            if self.metric_agent_previous:
+                agent_rates = native_rates
+            else:
+                agent_rates = metrics_module.shared_agent_rates(values.get("generation_tps"), busy, self.agent_leases)
             if now - getattr(self, "metric_last_log_scan", 0) >= 60:
                 since = now - getattr(self, "metric_last_log_scan", now - 60)
                 self.metric_last_log_scan = now
                 with contextlib.suppress(Exception):
                     text = await self.docker.run("logs", "--since", f"{int(since) + 5}s", spec["container_name"], check=False)
                     values["cache_restore_failures"] = metrics_module.count_cache_failures(text)
-            elif engine.name == "qengine" and spec.get("stats_url") and self.client:
-                with contextlib.suppress(httpx.HTTPError, ValueError):
-                    stats = await self.client.get(spec["stats_url"].rsplit("/", 2)[0] + "/metrics", timeout=2)
-                    stats.raise_for_status()
-                    match = re.search(r"^qengine_decode_tokens_per_second ([0-9.eE+-]+)$", stats.text, re.M)
-                    if match:
-                        values["generation_tps"] = float(match.group(1))
         self.widget_sample = (name, now, values.get("generation_tps"), agent_rates)
         self.metrics.record(values, now)
         return values
@@ -3043,6 +3045,7 @@ class Broker:
     def release_inference_reservation(self, call_id):
         item = self.inference_reservations.pop(call_id, None)
         if item is not None:
+            self.decode_clock.stop(call_id, time.monotonic())
             self.seat_finished(item.get("seat"))
             held = self.seats.get(item.get("seat"))
             if item.get("oneshot") and held is not None and held["inflight"] == 0:
@@ -3715,6 +3718,8 @@ class Broker:
                 client_request.headers["X-QE-Session"] = seat_key or lease_id
             if ctx is not None:
                 ctx["sent"] = time.monotonic()
+            if not body.get("stream"):
+                self.decode_clock.start(reservation_id, lease_id, time.monotonic())
             try:
                 upstream = await self.send_until_client_disconnect_or_headers(lease_id, call_id, request, client_request)
             except httpx.TransportError as exc:
@@ -3756,7 +3761,11 @@ class Broker:
                 try:
                     if self.lease(lease_id)["state"] != "active":
                         return
+                    decoding = not body.get("stream")
                     async for chunk in source:
+                        if not decoding and b"data:" in chunk:
+                            decoding = True
+                            self.decode_clock.start(reservation_id, lease_id, time.monotonic())
                         if scanner is not None:
                             scanner.feed(chunk)
                         yield chunk

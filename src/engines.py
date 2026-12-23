@@ -164,6 +164,10 @@ class Engine:
     token_margin = 64
     count_images = False
     slots_path = None
+    token_counter = None
+
+    def metrics_url(self, spec, base_url):
+        return base_url + "/metrics"
 
     def limits(self, spec, model=None, broker=None):
         return {"max-model-len": int(spec["max_context_tokens"]), "max-num-seqs": int(spec["max_concurrency"])}
@@ -225,6 +229,7 @@ class LlamaCppEngine(Engine):
     name = "llamacpp"
     single_completion = True
     slots_path = "/slots"
+    token_counter = "llamacpp:tokens_generated_total"
     count_images = True
 
     def public_context(self, broker, spec):
@@ -264,6 +269,7 @@ class VllmEngine(Engine):
     responses_api = True
     fixed_agent_context = False
     token_margin = 0
+    token_counter = "vllm:generation_tokens_total"
 
     def limits(self, spec, model=None, broker=None):
         limits = {}
@@ -312,6 +318,11 @@ class QEngineEngine(Engine):
     single_completion = True
     count_images = False
     fixed_agent_context = False
+    token_counter = "qengine_generated_tokens_total"
+
+    def metrics_url(self, spec, base_url):
+        stats_url = spec.get("stats_url")
+        return (stats_url.rsplit("/", 2)[0] if stats_url else base_url) + "/metrics"
 
     def public_context(self, broker, spec):
         return spec.get("max_context_tokens")

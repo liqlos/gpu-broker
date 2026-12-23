@@ -2,6 +2,7 @@ import sqlite3
 import time
 import unittest
 
+import engines
 import metrics
 
 
@@ -60,13 +61,13 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(metrics.count_cache_failures(text), 2)
 
     def test_generated_rate_counts_requests_between_samples_and_resets_on_restart(self):
-        first, previous = metrics.generated_token_rate("llamacpp:tokens_generated_total 100\n", "old", None, 100)
+        first, previous = metrics.generated_token_rate(100, "old", None, 100)
         self.assertIsNone(first)
-        rate, previous = metrics.generated_token_rate("llamacpp:tokens_generated_total 240\n", "old", previous, 105)
+        rate, previous = metrics.generated_token_rate(240, "old", previous, 105)
         self.assertEqual(rate, 28)
-        first, previous = metrics.generated_token_rate("llamacpp:tokens_generated_total 300\n", "new", previous, 110)
+        first, previous = metrics.generated_token_rate(300, "new", previous, 110)
         self.assertIsNone(first)
-        rate, _ = metrics.generated_token_rate("llamacpp:tokens_generated_total 300\n", "new", previous, 115)
+        rate, _ = metrics.generated_token_rate(300, "new", previous, 115)
         self.assertEqual(rate, 0)
 
     def test_agent_rates_share_an_interval_and_exclude_unlabelled_requests(self):
@@ -87,6 +88,38 @@ class MetricsTests(unittest.TestCase):
         rates, _ = metrics.agent_token_rates(after, "other engine", previous, 16)
         self.assertIsNone(rates)
         self.assertEqual(metrics.count_cache_failures(""), 0)
+
+
+    def test_every_backend_has_a_live_speed_source(self):
+        for name, engine in engines.ENGINES.items():
+            if name != "openai":
+                self.assertTrue(engine.token_counter or engine.slots_path, name)
+
+    def test_counter_total_reads_each_engine_format(self):
+        self.assertEqual(metrics.counter_total("qengine_generated_tokens_total 43304\n", engines.ENGINES["qengine"].token_counter), 43304)
+        self.assertEqual(metrics.counter_total("llamacpp:tokens_generated_total 12\n", engines.ENGINES["llamacpp"].token_counter), 12)
+        vllm = 'vllm:generation_tokens_total{engine="0",model_name="m"} 1.5e+03\nvllm:generation_tokens_total{engine="1",model_name="m"} 20.0\nvllm:generation_tokens_created{engine="0"} 1.7e+09\n'
+        self.assertEqual(metrics.counter_total(vllm, engines.ENGINES["vllm"].token_counter), 1520)
+        self.assertIsNone(metrics.counter_total("llamacpp:tokens_predicted_total 5\n", engines.ENGINES["llamacpp"].token_counter))
+
+    def test_engine_speed_is_split_by_decode_time(self):
+        clock = metrics.DecodeClock()
+        clock.take(0)
+        clock.start("a", "lease-a", 0)
+        clock.start("direct", "lease-direct", 0)
+        clock.start("b", "lease-b", 1)
+        clock.stop("b", 2)
+        busy = clock.take(3)
+        self.assertEqual(busy, {"lease-a": 3, "lease-direct": 3, "lease-b": 1})
+        rates = metrics.shared_agent_rates(70, busy, {"first": "lease-a", "second": "lease-b", "idle": "lease-c"})
+        self.assertEqual(rates, {"first": 30, "second": 10, "idle": 0})
+        clock.stop("a", 4)
+        self.assertEqual(clock.take(6), {"lease-a": 1, "lease-direct": 3})
+        clock.stop("direct", 6)
+        clock.take(7)
+        self.assertEqual(clock.spans, {})
+        self.assertEqual(metrics.shared_agent_rates(0.0, {}, {"first": "lease-a"}), {"first": 0})
+        self.assertIsNone(metrics.shared_agent_rates(None, {}, {"first": "lease-a"}))
 
 
 if __name__ == "__main__":
