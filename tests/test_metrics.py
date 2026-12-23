@@ -1,6 +1,8 @@
 import sqlite3
 import time
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import engines
 import metrics
@@ -60,40 +62,35 @@ class MetricsTests(unittest.TestCase):
         text = "x failed to find 165000 available cells in kv cache\nok\nfailed to restore kv cache\n"
         self.assertEqual(metrics.count_cache_failures(text), 2)
 
-    def test_generated_rate_counts_requests_between_samples_and_resets_on_restart(self):
-        first, previous = metrics.generated_token_rate(100, "old", None, 100)
-        self.assertIsNone(first)
-        rate, previous = metrics.generated_token_rate(240, "old", previous, 105)
-        self.assertEqual(rate, 28)
-        first, previous = metrics.generated_token_rate(300, "new", previous, 110)
-        self.assertIsNone(first)
-        rate, _ = metrics.generated_token_rate(300, "new", previous, 115)
-        self.assertEqual(rate, 0)
+    def test_counter_speed_counts_requests_between_samples_and_resets_on_restart(self):
+        meter = metrics.SpeedMeter()
+        read = lambda total, source="old": metrics.Counters((source,), total)
+        self.assertEqual(meter.sample("m", read(100), None, {}, 100), (None, None))
+        self.assertEqual(meter.sample("m", read(240), None, {}, 105)[0], 28)
+        self.assertEqual(meter.sample("m", read(300, "new"), None, {}, 110), (None, None))
+        self.assertEqual(meter.sample("m", read(300, "new"), None, {}, 115), (0, {}))
+        self.assertEqual(meter.sample("other", read(900, "new"), None, {}, 120), (None, None))
 
-    def test_agent_rates_share_an_interval_and_exclude_unlabelled_requests(self):
+    def test_engine_agent_counters_win_over_the_split(self):
         first, second = "a" * 32, "b" * 32
+        llama = engines.ENGINES["llamacpp"]
         prefix = "# TYPE llamacpp:broker_agent_tokens_total counter\n"
         before = prefix + f'llamacpp:broker_agent_tokens_total{{agent="{first}"}} 100\n'
-        rates, previous = metrics.agent_token_rates(before, "engine", None, 10)
-        self.assertIsNone(rates)
         after = prefix + (
             f'llamacpp:broker_agent_tokens_total{{agent="{first}"}} 130\n'
             f'llamacpp:broker_agent_tokens_total{{agent="{second}"}} 60\n'
-            'llamacpp:tokens_generated_total 1000\n'
         )
-        rates, previous = metrics.agent_token_rates(after, "engine", previous, 13)
+        self.assertIsNone(llama.agent_totals("llamacpp:tokens_generated_total 1\n"))
+        meter = metrics.SpeedMeter()
+        meter.sample("m", metrics.Counters(("s",), 0, llama.agent_totals(before)), None, {}, 10)
+        _, rates = meter.sample("m", metrics.Counters(("s",), 1000, llama.agent_totals(after)), None, {}, 13)
         self.assertEqual(rates, {first: 10, second: 20})
-        rates, _ = metrics.agent_token_rates(after, "engine", previous, 16)
-        self.assertEqual(rates, {first: 0, second: 0})
-        rates, _ = metrics.agent_token_rates(after, "other engine", previous, 16)
-        self.assertIsNone(rates)
-        self.assertEqual(metrics.count_cache_failures(""), 0)
 
-
-    def test_every_backend_has_a_live_speed_source(self):
+    def test_only_the_llamacpp_engine_marks_agent_requests(self):
         for name, engine in engines.ENGINES.items():
-            if name != "openai":
-                self.assertTrue(engine.token_counter or engine.slots_path, name)
+            body = {}
+            engine.tag_agent(body, "agent")
+            self.assertEqual(body, {"_broker_agent_id": "agent"} if name == "llamacpp" else {})
 
     def test_counter_total_reads_each_engine_format(self):
         self.assertEqual(metrics.counter_total("qengine_generated_tokens_total 43304\n", engines.ENGINES["qengine"].token_counter), 43304)
@@ -103,23 +100,64 @@ class MetricsTests(unittest.TestCase):
         self.assertIsNone(metrics.counter_total("llamacpp:tokens_predicted_total 5\n", engines.ENGINES["llamacpp"].token_counter))
 
     def test_engine_speed_is_split_by_decode_time(self):
-        clock = metrics.DecodeClock()
-        clock.take(0)
-        clock.start("a", "lease-a", 0)
-        clock.start("direct", "lease-direct", 0)
-        clock.start("b", "lease-b", 1)
-        clock.stop("b", 2)
-        busy = clock.take(3)
-        self.assertEqual(busy, {"lease-a": 3, "lease-direct": 3, "lease-b": 1})
-        rates = metrics.shared_agent_rates(70, busy, {"first": "lease-a", "second": "lease-b", "idle": "lease-c"})
-        self.assertEqual(rates, {"first": 30, "second": 10, "idle": 0})
-        clock.stop("a", 4)
-        self.assertEqual(clock.take(6), {"lease-a": 1, "lease-direct": 3})
-        clock.stop("direct", 6)
-        clock.take(7)
-        self.assertEqual(clock.spans, {})
-        self.assertEqual(metrics.shared_agent_rates(0.0, {}, {"first": "lease-a"}), {"first": 0})
-        self.assertIsNone(metrics.shared_agent_rates(None, {}, {"first": "lease-a"}))
+        leases = {"first": "lease-a", "second": "lease-b", "idle": "lease-c"}
+        meter = metrics.SpeedMeter()
+        read = lambda total: metrics.Counters(("s",), total)
+        meter.sample("m", read(0), None, leases, 0)
+        meter.start("a", "lease-a", 0)
+        meter.start("direct", "lease-direct", 0)
+        meter.start("b", "lease-b", 1)
+        meter.stop("b", 2)
+        self.assertEqual(meter.sample("m", read(210), None, leases, 3), (70, {"first": 30, "second": 10, "idle": 0}))
+        meter.stop("a", 4)
+        self.assertEqual(meter.sample("m", read(250), None, leases, 7)[1], {"first": 2, "second": 0, "idle": 0})
+        meter.stop("direct", 7)
+        meter.sample("m", read(250), None, leases, 8)
+        self.assertEqual(meter.spans, {})
+
+    def test_an_engine_with_no_metrics_code_still_shows_speed(self):
+        leases = {"agent": "lease-a"}
+        meter = metrics.SpeedMeter()
+        meter.sample("new-model", None, None, leases, 0)
+        meter.start("first", "lease-a", 0)
+        self.assertEqual(meter.sample("new-model", None, None, leases, 1), (None, None))
+        meter.sample("new-model", None, None, leases, 0)
+        meter.stop("first", 2, 200)
+        self.assertEqual(meter.sample("new-model", None, None, leases, 2), (100, {"agent": 100}))
+        meter.start("second", "lease-a", 2)
+        self.assertEqual(meter.sample("new-model", None, None, leases, 5), (100, {"agent": 100}))
+        meter.stop("second", 5, 150)
+        self.assertEqual(meter.sample("new-model", None, None, leases, 8), (0, {"agent": 0}))
+        self.assertEqual(meter.sample("another-model", None, None, leases, 11), (0, {"agent": 0}))
+        self.assertEqual(meter.latest, 0)
+
+    def test_a_reply_that_arrives_at_once_is_not_an_absurd_speed(self):
+        leases = {"agent": "lease-a"}
+        meter = metrics.SpeedMeter()
+        meter.sample("m", None, None, leases, 0)
+        meter.start("burst", "lease-a", 1)
+        meter.stop("burst", 1.001, 300)
+        self.assertEqual(meter.latest, 0)
+        rate, agents = meter.sample("m", None, None, leases, 3)
+        self.assertAlmostEqual(rate, 100)
+        self.assertEqual(agents, {"agent": 100})
+        meter.start("same-instant", "lease-a", 4)
+        meter.stop("same-instant", 4, 90)
+        self.assertEqual(meter.sample("m", None, None, leases, 6)[1], {"agent": 30})
+
+
+class CounterEngine(engines.Engine):
+    name = "counter-only"
+    token_counter = "new_engine_tokens_total"
+
+
+class ConnectorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_new_engine_only_names_its_counter(self):
+        response = SimpleNamespace(text="new_engine_tokens_total 42\n", headers={}, raise_for_status=lambda: None)
+        broker = SimpleNamespace(route=AsyncMock(return_value={"base_url": "http://engine"}), client=SimpleNamespace(get=AsyncMock(return_value=response)))
+        self.assertEqual(await CounterEngine().read_counters(broker, "m", {}), metrics.Counters(("http://engine", None), 42, None))
+        broker.client.get.assert_awaited_once_with("http://engine/metrics", timeout=2)
+        self.assertIsNone(await engines.Engine().read_counters(broker, "m", {}))
 
 
 if __name__ == "__main__":

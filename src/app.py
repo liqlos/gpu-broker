@@ -284,9 +284,7 @@ class Broker:
         storage.stamp_schema_version(self.db)
         self.metrics = metrics_module.MetricsStore(self.db)
         self.metric_slot_previous = {}
-        self.metric_generation_previous = None
-        self.metric_agent_previous = None
-        self.decode_clock = metrics_module.DecodeClock()
+        self.speed = metrics_module.SpeedMeter()
         self.lock = asyncio.Lock()
         self.model_start_lock = asyncio.Lock()
         self.calls = {}
@@ -774,31 +772,12 @@ class Broker:
                     response.raise_for_status()
                     slot_values, self.metric_slot_previous = metrics_module.slot_numbers(response.json(), self.metric_slot_previous, now)
                     values.update(slot_values)
-            source = None
-            if engine.token_counter and self.client:
-                with contextlib.suppress(httpx.HTTPError, ValueError):
-                    route = await self.route(name)
-                    stats = await self.client.get(engine.metrics_url(spec, route["base_url"]), timeout=2)
-                    stats.raise_for_status()
-                    total = metrics_module.counter_total(stats.text, engine.token_counter)
-                    if total is not None:
-                        source = (name, route["base_url"], stats.headers.get("Process-Start-Time-Unix"))
-                        sampled_at = time.monotonic()
-                        values["generation_tps"], self.metric_generation_previous = metrics_module.generated_token_rate(
-                            total, source, self.metric_generation_previous, sampled_at,
-                        )
-            native_rates = None
-            if source:
-                native_rates, self.metric_agent_previous = metrics_module.agent_token_rates(
-                    stats.text, source, self.metric_agent_previous, sampled_at,
-                )
-            else:
-                self.metric_agent_previous = None
-            busy = self.decode_clock.take(time.monotonic())
-            if self.metric_agent_previous:
-                agent_rates = native_rates
-            else:
-                agent_rates = metrics_module.shared_agent_rates(values.get("generation_tps"), busy, self.agent_leases)
+            counters = None
+            if self.client:
+                with contextlib.suppress(httpx.HTTPError, ValueError, KeyError, TypeError):
+                    counters = await engine.read_counters(self, name, spec)
+            rate, agent_rates = self.speed.sample(name, counters, values.get("generation_tps"), self.agent_leases, time.monotonic())
+            values["generation_tps"] = rate
             if now - getattr(self, "metric_last_log_scan", 0) >= 60:
                 since = now - getattr(self, "metric_last_log_scan", now - 60)
                 self.metric_last_log_scan = now
@@ -3045,7 +3024,7 @@ class Broker:
     def release_inference_reservation(self, call_id):
         item = self.inference_reservations.pop(call_id, None)
         if item is not None:
-            self.decode_clock.stop(call_id, time.monotonic())
+            self.speed.stop(call_id, time.monotonic())
             self.seat_finished(item.get("seat"))
             held = self.seats.get(item.get("seat"))
             if item.get("oneshot") and held is not None and held["inflight"] == 0:
@@ -3706,10 +3685,9 @@ class Broker:
         try:
             endpoint = await self.route(row["model_name"])
             body.pop("_broker_agent_id", None)
-            if self.container_spec(row["model_name"]).get("live_generation_counter"):
-                matching_agents = [agent for agent, lease in self.agent_leases.items() if lease == lease_id]
-                if len(matching_agents) == 1:
-                    body["_broker_agent_id"] = matching_agents[0]
+            matching_agents = [agent for agent, lease in self.agent_leases.items() if lease == lease_id]
+            if len(matching_agents) == 1:
+                engine_for(self.container_spec(row["model_name"])).tag_agent(body, matching_agents[0])
             if api == "chat/completions" and body.get("stream") and lease_id in self.agent_leases.values():
                 body["stream_options"] = dict(body.get("stream_options") or {}, include_usage=True)
             suffix = "/v1/responses" if api == "responses" else "/v1/chat/completions"
@@ -3719,7 +3697,7 @@ class Broker:
             if ctx is not None:
                 ctx["sent"] = time.monotonic()
             if not body.get("stream"):
-                self.decode_clock.start(reservation_id, lease_id, time.monotonic())
+                self.speed.start(reservation_id, lease_id, time.monotonic())
             try:
                 upstream = await self.send_until_client_disconnect_or_headers(lease_id, call_id, request, client_request)
             except httpx.TransportError as exc:
@@ -3756,7 +3734,7 @@ class Broker:
                 if call:
                     self.calls[stream_task] = call
                 finished = False
-                scanner = usage_module.ResponseScanner() if ctx is not None else None
+                scanner = usage_module.ResponseScanner()
                 interrupted = False
                 try:
                     if self.lease(lease_id)["state"] != "active":
@@ -3765,9 +3743,8 @@ class Broker:
                     async for chunk in source:
                         if not decoding and b"data:" in chunk:
                             decoding = True
-                            self.decode_clock.start(reservation_id, lease_id, time.monotonic())
-                        if scanner is not None:
-                            scanner.feed(chunk)
+                            self.speed.start(reservation_id, lease_id, time.monotonic())
+                        scanner.feed(chunk)
                         yield chunk
                     finished = True
                 except (httpx.HTTPError, OSError):
@@ -3786,6 +3763,9 @@ class Broker:
                         if not finished and disconnect_event is not None and disconnect_event.is_set():
                             self.record_client_disconnect(lease_id, call_id, request, "upstream_body")
                         await self.close_client_disconnect_monitor(request)
+                        with contextlib.suppress(Exception):
+                            scanner.close()
+                            self.speed.stop(reservation_id, time.monotonic(), scanner.completion_tokens)
                         if ctx is not None:
                             gone = not finished and disconnect_event is not None and disconnect_event.is_set()
                             override = None if finished else "error" if interrupted else "client_gone" if gone else "cancelled"

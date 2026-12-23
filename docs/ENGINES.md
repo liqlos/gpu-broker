@@ -61,7 +61,7 @@ Set `kv_pool_reserve_fraction` in a model file (or `config/local/broker.toml`) t
 
 ## A new engine class
 
-Needed when the engine counts tokens, reports context memory or takes reasoning settings its own way. Add a class to `src/engines.py`, register it in `ENGINES`, and add a test next to `tests/test_engines.py`. Models then use `backend = "<name>"`.
+Needed when the engine counts tokens, reports context memory, takes reasoning settings or publishes a live token counter its own way. Add a class to `src/engines.py`, register it in `ENGINES`, and add a test next to `tests/test_engines.py`. Models then use `backend = "<name>"`.
 
 ```python
 class MyEngine(Engine):
@@ -70,6 +70,7 @@ class MyEngine(Engine):
     single_completion = True
     slots_path = None
     token_margin = 64
+    token_counter = "myengine_generated_tokens_total"
 
     def tokenize_request(self, route, lease, body, api):
         return route["base_url"] + "/my-tokenize", {"messages": require_messages(body)}
@@ -90,6 +91,13 @@ class MyEngine(Engine):
 | `apply_reasoning` | map `reasoning_level` to request fields |
 | `responses_api`, `single_completion`, `count_images`, `token_margin` | protocol specifics, safety margin |
 | `slots_path` | where the engine reports busy seats and speed (`gpu top`) |
+| `token_counter`, `metrics_url` | name and address of the cumulative generated-token counter in Prometheus text |
+| `read_counters` | replace it when the engine reports the counter in another format: return `metrics.Counters(source, total, agents)` with a cumulative `total` and a `source` that changes when the engine restarts, or `None` |
+| `agent_totals`, `tag_agent` | per-agent counters, for engines that publish them |
+
+## Generation speed
+
+`gpu top`, `/v1/status` and widgets built on it show the speed of any engine without engine code. With `token_counter` the total is read live from the engine. Without it the broker measures each finished reply from its `usage` and shows that speed while the same conversation is generating again, so a new engine shows no value until its first reply ends, and direct streaming requests that do not ask for `usage` are not measured. Everything engine-specific about speed stays in the engine class; `metrics.SpeedMeter` knows no engine names.
 
 Examples in `src/engines.py`: `LlamaCppEngine`, `VllmEngine`, `OpenAIEngine`, `QEngineEngine`.
 

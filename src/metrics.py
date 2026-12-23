@@ -1,6 +1,7 @@
 import collections
 import re
 import time
+import typing
 
 DETAIL_SECONDS = 86400
 KEEP_HOURLY_SECONDS = 90 * 86400
@@ -112,65 +113,94 @@ def counter_total(text, name):
     return sum(map(float, values)) if values else None
 
 
-def generated_token_rate(total, source, previous, now):
-    current = (source, total, now)
-    if previous is None:
-        return None, current
-    old_source, old_total, old_time = previous
-    if source != old_source or total < old_total or now <= old_time:
-        return None, current
-    return (total - old_total) / (now - old_time), current
+class Counters(typing.NamedTuple):
+    source: tuple
+    total: float
+    agents: dict | None = None
 
 
-def agent_token_rates(text, source, previous, now):
-    if "# TYPE llamacpp:broker_agent_tokens_total counter" not in text:
-        return None, None
-    counters = {agent: int(count) for agent, count in re.findall(
-        r'^llamacpp:broker_agent_tokens_total\{agent="([0-9a-f]{32})"\} ([0-9]+)$', text, re.M,
-    )}
-    current = (source, counters, now)
-    if previous is None or previous[0] != source or now <= previous[2]:
-        return None, current
-    _, old_counters, old_time = previous
-    span = now - old_time
-    return {
-        agent: round(max(0, count - old_counters.get(agent, 0)) / span)
-        for agent, count in counters.items()
-    }, current
-
-
-class DecodeClock:
+class SpeedMeter:
     def __init__(self):
         self.spans = {}
+        self.speeds = {}
+        self.latest = 0
+        self.model = None
+        self.previous = None
         self.since = None
 
     def start(self, call_id, lease_id, now):
-        self.spans.setdefault(call_id, [lease_id, now, None])
+        self.spans.setdefault(call_id, [lease_id, now, None, None])
 
-    def stop(self, call_id, now):
+    def stop(self, call_id, now, tokens=None):
         span = self.spans.get(call_id)
-        if span and span[2] is None:
-            span[2] = now
+        if not span or span[2] is not None:
+            return
+        span[2], span[3] = now, tokens
+        if tokens and now - span[1] >= 1:
+            self.speeds[span[0]] = self.latest = tokens / (now - span[1])
 
-    def take(self, now):
-        since, self.since = self.since, now
-        busy = {}
-        for call_id, (lease_id, started, ended) in list(self.spans.items()):
+    def window(self, since, now):
+        pieces = []
+        for call_id, (lease_id, started, ended, tokens) in list(self.spans.items()):
             if since is not None:
-                seconds = (now if ended is None else ended) - max(started, since)
-                if seconds > 0:
-                    busy[lease_id] = busy.get(lease_id, 0) + seconds
+                until = now if ended is None else ended
+                inside = until - max(started, since)
+                if inside > 0 or (tokens and inside == 0):
+                    produced = tokens * (inside / (until - started) if until > started else 1) if tokens else None
+                    pieces.append((lease_id, inside, produced))
             if ended is not None:
                 del self.spans[call_id]
-        return busy
+        return pieces
+
+    def sample(self, model, counters, estimate, agent_leases, now):
+        if model != self.model:
+            self.model, self.speeds, self.latest, self.previous = model, {}, 0, None
+        since, self.since = self.since, now
+        pieces = self.window(since, now)
+        busy = collections.Counter()
+        for lease, seconds, _ in pieces:
+            busy[lease] += seconds
+        measured = self.speeds
+        self.speeds = {lease: speed for lease, speed in measured.items() if lease in agent_leases.values()}
+        if counters:
+            return self.counted(counters, busy, agent_leases, now)
+        if estimate is not None:
+            return estimate, split_by_lease(estimate, busy, agent_leases)
+        if since is None or now <= since:
+            return None, None
+        weights, unknown = collections.Counter(), False
+        for lease, seconds, produced in pieces:
+            if produced is None:
+                speed = measured.get(lease, self.latest)
+                unknown = unknown or not speed
+                produced = speed * seconds
+            weights[lease] += produced / (now - since)
+        rate = sum(weights.values())
+        if unknown and not rate:
+            return None, None
+        return rate, split_by_lease(rate, weights, agent_leases)
+
+    def counted(self, counters, busy, agent_leases, now):
+        previous, self.previous = self.previous, (counters, now)
+        if previous is None:
+            return None, None
+        old, old_time = previous
+        if old.source != counters.source or counters.total < old.total or now <= old_time:
+            return None, None
+        span = now - old_time
+        rate = (counters.total - old.total) / span
+        if counters.agents is None:
+            return rate, split_by_lease(rate, busy, agent_leases)
+        return rate, {
+            agent: round(max(0, count - (old.agents or {}).get(agent, 0)) / span)
+            for agent, count in counters.agents.items()
+        }
 
 
-def shared_agent_rates(rate, busy, agent_leases):
-    if rate is None:
-        return None
-    whole = sum(busy.values())
+def split_by_lease(rate, weights, agent_leases):
+    whole = sum(weights.values())
     owners = collections.Counter(agent_leases.values())
     return {
-        agent: round(rate * busy.get(lease, 0) / whole / owners[lease]) if whole else 0
+        agent: round(rate * weights.get(lease, 0) / whole / owners[lease]) if whole else 0
         for agent, lease in agent_leases.items()
     }

@@ -11,6 +11,7 @@ import httpx
 from fastapi import HTTPException
 
 from reasoning import apply_llamacpp_reasoning, apply_reasoning_level
+from metrics import Counters, counter_total
 
 
 def count_image_parts(messages):
@@ -169,6 +170,24 @@ class Engine:
     def metrics_url(self, spec, base_url):
         return base_url + "/metrics"
 
+    async def read_counters(self, broker, model_name, spec):
+        if not self.token_counter:
+            return None
+        route = await broker.route(model_name)
+        response = await broker.client.get(self.metrics_url(spec, route["base_url"]), timeout=2)
+        response.raise_for_status()
+        total = counter_total(response.text, self.token_counter)
+        if total is None:
+            return None
+        source = (route["base_url"], response.headers.get("Process-Start-Time-Unix"))
+        return Counters(source, total, self.agent_totals(response.text))
+
+    def agent_totals(self, text):
+        return None
+
+    def tag_agent(self, body, agent_id):
+        return None
+
     def limits(self, spec, model=None, broker=None):
         return {"max-model-len": int(spec["max_context_tokens"]), "max-num-seqs": int(spec["max_concurrency"])}
 
@@ -231,6 +250,16 @@ class LlamaCppEngine(Engine):
     slots_path = "/slots"
     token_counter = "llamacpp:tokens_generated_total"
     count_images = True
+
+    def agent_totals(self, text):
+        if "# TYPE llamacpp:broker_agent_tokens_total counter" not in text:
+            return None
+        return {agent: int(count) for agent, count in re.findall(
+            r'^llamacpp:broker_agent_tokens_total\{agent="([0-9a-f]{32})"\} ([0-9]+)$', text, re.M,
+        )}
+
+    def tag_agent(self, body, agent_id):
+        body["_broker_agent_id"] = agent_id
 
     def public_context(self, broker, spec):
         context = spec.get("max_context_tokens")

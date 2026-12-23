@@ -89,7 +89,7 @@ class DirectRuntimeTests(unittest.IsolatedAsyncioTestCase):
         broker.model_start_lock = asyncio.Lock()
         broker.calls = {}
         broker.inference_reservations = {}
-        broker.decode_clock = metrics.DecodeClock()
+        broker.speed = metrics.SpeedMeter()
         broker.agent_tasks = {}
         broker.cloud_tasks = {}
         broker.agent_processes = {}

@@ -12,6 +12,10 @@ import usage_log as ul
 import test_broker_direct_runtime as base
 from test_broker_direct_runtime import StreamResponse, TokenClient
 from unittest.mock import AsyncMock, MagicMock
+import engines
+import metrics
+from types import SimpleNamespace
+from unittest.mock import patch
 
 
 def sse(*objs):
@@ -239,6 +243,7 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
             response = await broker.proxy("lease-0", {"messages": [{"role": "user", "content": "SECRET-TEXT"}], "stream": True}, None, seat_key="session:SECRET-TEXT")
             async for _ in response.body_iterator:
                 pass
+            self.assertEqual([span[3] for span in broker.speed.spans.values()], [4])
             broker.usage_log.flush()
             today = datetime.date.today()
             rows = list(ul.read_records(tmp, "requests", today, today))
@@ -248,6 +253,52 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("SECRET-TEXT", json.dumps(row))
             seats = list(ul.read_records(tmp, "seats", today, today))
             self.assertEqual([item["event"] for item in seats], ["acquired", "released"])
+
+
+class NewEngine(engines.Engine):
+    name = "brand-new"
+
+
+class SpeedWiringTests(unittest.IsolatedAsyncioTestCase):
+    def make_broker(self, backend):
+        broker = base.DirectRuntimeTests.make_broker(None)
+        broker.config.update({"container_runtime": {"models": {"qwen3.8-27b": {"backend": backend, "max_context_tokens": 2048, "max_concurrency": 8, "container_name": "engine"}}}})
+        broker.model = AsyncMock(return_value={"id": "qwen3.8-27b", "name": "qwen3.8-27b", "replicas": 1, "ready_replicas": 1, "backend_parameters": ["--max-model-len=2048", "--max-num-seqs=8"]})
+        broker.kv_capacity_tokens = AsyncMock(return_value=100000)
+        broker.notify_session_end = MagicMock()
+        base.DirectRuntimeTests.add_lease(None, broker, "lease-0")
+        broker.agent_leases = {"a" * 32: "lease-0"}
+        chunks = [sse({"choices": [{"delta": {"content": "hi"}}]}), sse({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 400}})]
+        broker.client = base.StreamClient(10, StreamResponse(200, chunks))
+        return broker
+
+    async def reply(self, broker):
+        response = await broker.proxy("lease-0", {"messages": [{"role": "user", "content": "x"}], "stream": True}, None)
+        async for _ in response.body_iterator:
+            pass
+
+    async def test_a_new_engine_shows_agent_speed_without_any_speed_code(self):
+        with patch.dict(engines.ENGINES, {"brand-new": NewEngine()}):
+            broker = self.make_broker("brand-new")
+            broker.metrics = metrics.MetricsStore(broker.db)
+            broker.active_model, broker.model_ready = "qwen3.8-27b", True
+            broker.docker = SimpleNamespace(run=AsyncMock(return_value=""))
+            await broker.sample_metrics_once()
+            await self.reply(broker)
+            await broker.sample_metrics_once()
+        _, _, rate, agent_rates = broker.widget_sample
+        self.assertGreater(rate, 0)
+        self.assertGreater(agent_rates["a" * 32], 0)
+
+    async def test_only_llamacpp_receives_the_agent_mark(self):
+        for backend in ("llamacpp", "vllm", "qengine"):
+            broker = self.make_broker(backend)
+            sent = []
+            build = broker.client.build_request
+            broker.client.build_request = lambda *args, **kwargs: sent.append(kwargs["json"]) or build(*args, **kwargs)
+            with patch.object(engines.ENGINES[backend], "count_prompt_tokens", AsyncMock(return_value=10)), patch.object(engines.ENGINES[backend], "kv_capacity", AsyncMock(return_value=100000)):
+                await self.reply(broker)
+            self.assertEqual(sent[-1].get("_broker_agent_id"), "a" * 32 if backend == "llamacpp" else None, backend)
 
 
 class EngineDownTests(unittest.IsolatedAsyncioTestCase):
