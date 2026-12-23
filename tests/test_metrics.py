@@ -146,6 +146,57 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(meter.sample("m", None, None, leases, 6)[1], {"agent": 30})
 
 
+    def test_direct_requests_count_without_any_agent(self):
+        meter = metrics.SpeedMeter()
+        read = lambda total: metrics.Counters(("s",), total)
+        meter.sample("m", read(0), None, {}, 0)
+        for call in range(16):
+            meter.start(call, f"direct-{call}", 0)
+        self.assertEqual(meter.sample("m", read(2000), None, {}, 5), (400, {}))
+
+    def test_a_direct_stream_shows_speed_on_an_engine_without_a_counter(self):
+        meter = metrics.SpeedMeter()
+        meter.sample("m", None, None, {}, 0)
+        for call in range(16):
+            meter.start(call, f"direct-{call}", 0)
+            meter.progress(call, 500)
+        self.assertEqual(meter.sample("m", None, None, {}, 5), (400, {}))
+        for call in range(16):
+            meter.progress(call, 1000)
+            meter.stop(call, 10)
+        self.assertEqual(meter.sample("m", None, None, {}, 10), (400, {}))
+        self.assertEqual(meter.sample("m", None, None, {}, 15), (0, {}))
+
+    def test_a_finished_reply_corrects_the_live_estimate(self):
+        meter = metrics.SpeedMeter()
+        meter.sample("m", None, None, {}, 0)
+        meter.start("a", "direct", 0)
+        meter.progress("a", 800)
+        meter.stop("a", 2, 100)
+        self.assertEqual(meter.sample("m", None, None, {}, 2)[0], 50)
+        meter.start("b", "direct", 2)
+        meter.progress("b", 400)
+        self.assertEqual(meter.sample("m", None, None, {}, 3)[0], 50)
+
+    def test_hidden_reasoning_does_not_distort_the_estimate(self):
+        meter = metrics.SpeedMeter()
+        meter.sample("m", None, None, {}, 0)
+        meter.start("a", "direct", 0)
+        meter.progress("a", 40)
+        meter.stop("a", 2, 4000)
+        self.assertEqual(meter.bytes_per_token, 2)
+
+    def test_a_silent_open_stream_keeps_the_last_known_speed(self):
+        meter = metrics.SpeedMeter()
+        meter.sample("m", None, None, {}, 0)
+        meter.start("a", "direct", 0)
+        meter.progress("a", 400)
+        meter.stop("a", 2)
+        meter.sample("m", None, None, {}, 2)
+        meter.start("b", "direct", 2)
+        self.assertEqual(meter.sample("m", None, None, {}, 4)[0], 50)
+
+
 class CounterEngine(engines.Engine):
     name = "counter-only"
     token_counter = "new_engine_tokens_total"

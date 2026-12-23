@@ -3745,6 +3745,7 @@ class Broker:
                             decoding = True
                             self.speed.start(reservation_id, lease_id, time.monotonic())
                         scanner.feed(chunk)
+                        self.speed.progress(reservation_id, scanner.generated_bytes)
                         yield chunk
                     finished = True
                 except (httpx.HTTPError, OSError):

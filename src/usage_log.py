@@ -121,8 +121,28 @@ class UsageLog:
         time.sleep(0.02)
 
 
+GENERATED_TEXT = re.compile(rb'"(?:content|reasoning_content|reasoning|text|arguments|delta)"\s*:\s*"((?:[^"\\]|\\.)*)"')
+RESPONSES_EVENT = re.compile(rb'"type"\s*:\s*"response\.')
+RESPONSES_DELTA = re.compile(rb'"type"\s*:\s*"response\.[a-z_.]+\.delta"')
+
+
+def generated_bytes(payload):
+    if RESPONSES_EVENT.search(payload) and not RESPONSES_DELTA.search(payload):
+        return 0
+    total = 0
+    for text in GENERATED_TEXT.findall(payload):
+        if b"\\" in text:
+            try:
+                text = json.loads(b'"' + text + b'"').encode("utf-8", "replace")
+            except ValueError:
+                pass
+        total += len(text)
+    return total
+
+
 class ResponseScanner:
     def __init__(self):
+        self.generated_bytes = 0
         self.prompt_tokens = None
         self.cached_tokens = None
         self.completion_tokens = None
@@ -168,6 +188,7 @@ class ResponseScanner:
                 code = None
             if code is not None:
                 self.error_code = code
+        self.generated_bytes += generated_bytes(payload)
         match = FINISH.search(payload)
         if match:
             self.finish_reason = match.group(1).decode()

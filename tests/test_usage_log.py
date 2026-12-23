@@ -243,7 +243,7 @@ class ProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
             response = await broker.proxy("lease-0", {"messages": [{"role": "user", "content": "SECRET-TEXT"}], "stream": True}, None, seat_key="session:SECRET-TEXT")
             async for _ in response.body_iterator:
                 pass
-            self.assertEqual([span[3] for span in broker.speed.spans.values()], [4])
+            self.assertEqual([(span.tokens, span.streamed) for span in broker.speed.spans.values()], [(4, 2)])
             broker.usage_log.flush()
             today = datetime.date.today()
             rows = list(ul.read_records(tmp, "requests", today, today))

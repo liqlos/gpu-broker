@@ -97,7 +97,7 @@ class MyEngine(Engine):
 
 ## Generation speed
 
-`gpu top`, `/v1/status` and widgets built on it show the speed of any engine without engine code. With `token_counter` the total is read live from the engine. Without it the broker measures each finished reply from its `usage` and shows that speed while the same conversation is generating again, so a new engine shows no value until its first reply ends, and direct streaming requests that do not ask for `usage` are not measured. Everything engine-specific about speed stays in the engine class; `metrics.SpeedMeter` knows no engine names.
+`gpu top`, `/v1/status` and widgets built on it show the speed of any engine without engine code. With `token_counter` the total is read live from the engine. Without it, or when the counter cannot be read, the broker measures the text it relays: streams from agents and direct clients count from their first text, as an estimate of 4 bytes per token that is corrected by the `usage` of finished replies. Replies without streaming are measured from their `usage` when they end, and the last known speed is shown while the next one is generating. The main number in a widget is `display.generation_tps`, the total for agents and direct requests. `display.agent_tps` is only the share of the broker's agents and is 0 when direct requests hold all the seats. Everything engine-specific about speed stays in the engine class; `metrics.SpeedMeter` knows no engine names.
 
 Examples in `src/engines.py`: `LlamaCppEngine`, `VllmEngine`, `OpenAIEngine`, `QEngineEngine`.
 

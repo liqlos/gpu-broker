@@ -119,8 +119,21 @@ class Counters(typing.NamedTuple):
     agents: dict | None = None
 
 
+class Span:
+    def __init__(self, lease_id, started):
+        self.lease_id = lease_id
+        self.started = started
+        self.ended = None
+        self.tokens = None
+        self.streamed = 0
+        self.sampled = 0
+
+
 class SpeedMeter:
+    BYTES_PER_TOKEN = 4
+
     def __init__(self):
+        self.bytes_per_token = self.BYTES_PER_TOKEN
         self.spans = {}
         self.speeds = {}
         self.latest = 0
@@ -129,32 +142,48 @@ class SpeedMeter:
         self.since = None
 
     def start(self, call_id, lease_id, now):
-        self.spans.setdefault(call_id, [lease_id, now, None, None])
+        self.spans.setdefault(call_id, Span(lease_id, now))
+
+    def progress(self, call_id, streamed):
+        span = self.spans.get(call_id)
+        if span and span.ended is None:
+            span.streamed = streamed
 
     def stop(self, call_id, now, tokens=None):
         span = self.spans.get(call_id)
-        if not span or span[2] is not None:
+        if not span or span.ended is not None:
             return
-        span[2], span[3] = now, tokens
-        if tokens and now - span[1] >= 1:
-            self.speeds[span[0]] = self.latest = tokens / (now - span[1])
+        span.ended, span.tokens = now, tokens
+        if tokens and span.streamed and tokens >= 32:
+            self.bytes_per_token = min(8, max(2, span.streamed / tokens))
+        produced = tokens or span.streamed / self.bytes_per_token
+        if produced and now - span.started >= 1:
+            self.speeds[span.lease_id] = self.latest = produced / (now - span.started)
+
+    def produced(self, span, inside, until):
+        fresh, span.sampled = span.streamed - span.sampled, span.streamed
+        if fresh:
+            return fresh / self.bytes_per_token
+        if span.tokens and not span.streamed:
+            return span.tokens * (inside / (until - span.started) if until > span.started else 1)
+        return 0 if span.ended is not None and span.streamed else None
 
     def window(self, since, now):
         pieces = []
-        for call_id, (lease_id, started, ended, tokens) in list(self.spans.items()):
+        for call_id, span in list(self.spans.items()):
             if since is not None:
-                until = now if ended is None else ended
-                inside = until - max(started, since)
-                if inside > 0 or (tokens and inside == 0):
-                    produced = tokens * (inside / (until - started) if until > started else 1) if tokens else None
-                    pieces.append((lease_id, inside, produced))
-            if ended is not None:
+                until = now if span.ended is None else span.ended
+                inside = until - max(span.started, since)
+                if inside > 0 or (inside == 0 and (span.tokens or span.streamed > span.sampled)):
+                    pieces.append((span.lease_id, inside, self.produced(span, inside, until)))
+            if span.ended is not None:
                 del self.spans[call_id]
         return pieces
 
     def sample(self, model, counters, estimate, agent_leases, now):
         if model != self.model:
             self.model, self.speeds, self.latest, self.previous = model, {}, 0, None
+            self.bytes_per_token = self.BYTES_PER_TOKEN
         since, self.since = self.since, now
         pieces = self.window(since, now)
         busy = collections.Counter()
