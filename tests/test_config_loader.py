@@ -104,6 +104,18 @@ class HardwareConfigTests(unittest.TestCase):
             config["gpu_indices"] = value
             self.assertTrue(config_loader.validate(config))
 
+    def test_exact_pool_and_seat_overhead_are_checked(self):
+        with tempfile.TemporaryDirectory() as directory:
+            write_config(directory)
+            config = config_loader.load(directory)
+        model = next(iter(config["container_runtime"]["models"].values()))
+        model.update(backend="qengine", exact_context_pool=True, seat_overhead_tokens=16384)
+        self.assertEqual(config_loader.validate(config), [])
+        model.update(exact_context_pool="yes", seat_overhead_tokens=-1)
+        self.assertEqual(len(config_loader.validate(config)), 2)
+        model.update(backend="vllm", exact_context_pool=True, seat_overhead_tokens=0)
+        self.assertEqual(len(config_loader.validate(config)), 1)
+
 
 class EnginesDocTests(unittest.TestCase):
     def test_documented_openai_example_is_a_valid_model_file(self):

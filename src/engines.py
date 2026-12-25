@@ -151,6 +151,10 @@ def tokenizer_unavailable(exc):
     return HTTPException(503, {"reason": "tokenizer_unavailable", "requested": {}, "available": {}, "limiting_factor": "backend_tokenizer", "retryable": True, "alternatives": [{"action": "retry"}]}, headers={"Retry-After": "5"})
 
 
+def exact_context_pool(spec):
+    return bool((spec or {}).get("resident_only") or (spec or {}).get("exact_context_pool"))
+
+
 def reserve_fraction(broker, spec):
     return min(0.9, max(0.0, float(spec.get("kv_pool_reserve_fraction", broker.config.get("kv_pool_reserve_fraction", 0.05)))))
 
@@ -376,7 +380,7 @@ class QEngineEngine(Engine):
             raise HTTPException(503, {"code": "kv_measurement_unavailable", "requested": {"model": model["name"]}, "available": {}, "limiting_factor": "qengine_models_api", "retryable": True, "alternatives": [{"action": "retry"}]}) from exc
         if spec.get("resident_only") and (entry.get("kv_cache") != "vram" or pool < 1 or entry.get("max_num_seqs") != int(spec["max_concurrency"])):
             raise HTTPException(503, {"code": "qengine_resident_limits_mismatch", "retryable": False})
-        if max_context < 1 or max_concurrency < 1:
+        if max_context < 1 or max_concurrency < 1 or (exact_context_pool(spec) and pool < 1):
             raise HTTPException(503, {"code": "kv_measurement_invalid", "requested": {"model": model["name"]}, "available": {"model": entry}, "limiting_factor": "qengine_models_api", "retryable": False, "alternatives": []})
         capacity = min(max_context, int(spec["max_context_tokens"])) * min(max_concurrency, int(spec["max_concurrency"]))
         if pool > 0:

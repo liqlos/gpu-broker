@@ -114,6 +114,17 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["tools"][0]["name"], "f")
         self.assertEqual(payload["reasoning_effort"], "low")
 
+    async def test_exact_pool_needs_a_measured_pool_but_no_residency(self):
+        broker = MagicMock(config={}, kv_capacity_by_instance={}, kv_capacity_by_model={})
+        broker.route = AsyncMock(return_value={"base_url": "http://x"})
+        model = dict(id="m", max_model_len=10000, max_num_seqs=4, kv_pool_tokens=0, kv_cache="vram")
+        broker.client.get = AsyncMock(side_effect=lambda url, **kw: Response({"data": [model]}))
+        spec = dict(backend="qengine", exact_context_pool=True, kv_pool_reserve_fraction=0.0, max_context_tokens=10000, max_concurrency=4)
+        with self.assertRaises(HTTPException):
+            await engine_for(spec).kv_capacity(broker, {"name": "m"}, spec)
+        model["kv_pool_tokens"] = 30000
+        self.assertEqual(await engine_for(spec).kv_capacity(broker, {"name": "m"}, spec), 30000)
+
     async def test_resident_qengine_checks_both_cards_and_engine_layout(self):
         broker = MagicMock(config={}, kv_capacity_by_instance={}, kv_capacity_by_model={})
         broker.route = AsyncMock(return_value={"base_url": "http://x"})

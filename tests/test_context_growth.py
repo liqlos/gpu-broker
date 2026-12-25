@@ -65,6 +65,45 @@ class GrowthTests(unittest.IsolatedAsyncioTestCase):
         await self.turn(broker, agents[5], 10 * K)
         self.assertEqual(slots(), 1)
 
+    async def test_seat_overhead_is_charged_per_seat_and_frees_with_it(self):
+        name = "qwen3.8-27b"
+        pool = 976 * K
+        broker = self.grow_broker(pool=pool, agent_guarantee_tokens=160 * K, agent_min_context_tokens=96 * K)
+        broker.container_spec(name).update(exact_context_pool=True, seat_overhead_tokens=16 * K, max_concurrency=16)
+        def slots():
+            grants = broker.context_grant_snapshot(name, pool)
+            return grants["additional_agent_slots"], grants["additional_compact_agent_slots"]
+        self.assertEqual(slots(), (5, 8))
+        agents = [self.agent(broker, str(i), pool=pool) for i in range(6)]
+        for key in agents[:5]:
+            await self.turn(broker, key, 10 * K)
+        self.assertEqual(slots(), (0, 0))
+        self.assertEqual(broker.ledger_guaranteed(name), 5 * 176 * K)
+        await self.turn_refused(broker, agents[5], 10 * K)
+        broker.seat_drop(agents[0])
+        await self.turn(broker, agents[5], 10 * K)
+        self.assertEqual(slots(), (0, 0))
+
+    async def test_a_lone_agent_grows_to_its_ceiling_beside_its_overhead(self):
+        name = "qwen3.8-27b"
+        pool = 976 * K
+        broker = self.grow_broker(pool=pool, agent_guarantee_tokens=160 * K)
+        broker.container_spec(name).update(exact_context_pool=True, seat_overhead_tokens=16 * K, max_concurrency=16)
+        key = self.agent(broker, "solo", pool=pool)
+        for prompt in (10 * K, 70 * K, 130 * K, 200 * K, 260 * K, 330 * K, 360 * K):
+            await self.turn(broker, key, prompt)
+        self.assertEqual(broker.seats[key]["window"], 400 * K)
+        self.assertEqual(broker.ledger_committed(name), 416 * K)
+
+    async def test_the_largest_window_leaves_room_for_its_own_overhead(self):
+        name = "qwen3.8-27b"
+        pool = 300 * K
+        broker = self.grow_broker(pool=pool)
+        broker.container_spec(name).update(exact_context_pool=True, seat_overhead_tokens=16 * K, max_concurrency=16)
+        self.assertEqual(broker.public_context_windows(name)["largest"], 284 * K)
+        with self.assertRaises(HTTPException):
+            broker.agent_context_plan(name, {"max-model-len": 1024 * K, "max-num-seqs": 16}, 290 * K, "fixed")
+
     async def test_growing_group_queues_more_jobs_than_hardware_seats_without_reserving_ceilings(self):
         broker = self.grow_broker(conversation_seats=2)
         broker.container_spec("qwen3.8-27b").update(resident_only=True, max_concurrency=2)

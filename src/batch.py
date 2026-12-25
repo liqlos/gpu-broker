@@ -5,6 +5,7 @@ import time
 import uuid
 
 from fastapi import HTTPException
+from engines import exact_context_pool
 from reasoning import normalize_reasoning_level, normalize_temperature
 
 
@@ -177,7 +178,7 @@ class BatchManager:
                             raise
                         await asyncio.sleep(1)
                 heartbeat_task = asyncio.create_task(self.lease_heartbeat(lease_id))
-                if self.broker.ledger_on() and self.broker.container_spec(model_name).get("resident_only"):
+                if self.broker.ledger_on() and exact_context_pool(self.broker.container_spec(model_name)):
                     self.resident_leases[batch_id] = lease_id
                     lane_tasks = [asyncio.create_task(self.run_item(batch_id, item_id, lease_id, model_name)) for item_id in item_ids]
                 else:

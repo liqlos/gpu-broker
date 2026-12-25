@@ -51,7 +51,7 @@ import agent_units
 import config_loader
 import metrics as metrics_module
 import usage_log as usage_module
-from engines import count_image_parts, engine_for, engine_named, llamacpp_template_body
+from engines import count_image_parts, engine_for, engine_named, llamacpp_template_body, exact_context_pool
 from reasoning import default_output_tokens, normalize_reasoning_level, normalize_temperature
 
 TASK_SUMMARY_DESCRIPTION = "Widget title in 'Project: Short action' format, e.g. 'High Steel: Check build queue'. Use the project or managing session's short name (up to 20 characters), followed by a specific action. One line, up to 64 characters total. Omit secrets and the full prompt."
@@ -419,6 +419,7 @@ class Broker:
         if not ceiling or not pool:
             return None
         limits = {"max-model-len": ceiling, "max-num-seqs": seats}
+        pool = self.window_pool(name, pool)
         return {"default": self.session_default_window(limits, pool), "largest": self.ledger_largest(ceiling, pool), "pool": pool}
 
     def model_public_info(self, name):
@@ -2279,24 +2280,27 @@ class Broker:
                 snapshot["guarantee_limit_tokens"] = None if kv_capacity is None else int(kv_capacity) - self.growth_knob("batch_reserve_tokens")
                 snapshot["agent_guarantee_tokens"] = self.growth_knob("agent_guarantee_tokens")
                 snapshot["agent_ceiling_tokens"] = self.growth_knob("agent_ceiling_tokens")
-                if model.get("resident_only"):
+                snapshot["seat_overhead_tokens"] = self.seat_overhead(model_name)
+                if self.exact_pool(model_name):
+                    overhead = self.seat_overhead(model_name)
+                    windows = self.window_pool(model_name, kv_capacity or 0)
                     room = self.growing_room(kv_capacity or 0, model_name)
                     seats = min(self.seat_cap(engine_for(model).limits(model)), int(model["max_concurrency"]))
                     free = max(0, seats - len(self.seats))
-                    profile = self.growth_profile(None, self.ledger_largest(model["max_context_tokens"], kv_capacity or 0), pool=kv_capacity or 0)
+                    profile = self.growth_profile(None, self.ledger_largest(model["max_context_tokens"], windows), pool=windows)
                     minimum = max(profile["guarantee"], profile["start"])
                     request_room = max(0, int(kv_capacity or 0) - sum(self.ledger_split(model_name)))
                     request_minimum = self.ledger_round(2048)
                     snapshot["agent_admission_tokens"] = room
-                    snapshot["additional_agent_slots"] = min(free, room // minimum)
+                    snapshot["additional_agent_slots"] = min(free, room // (minimum + overhead))
                     compact = self.agent_min_context()
                     snapshot["agent_min_context_tokens"] = compact
-                    snapshot["additional_compact_agent_slots"] = min(free, room // min(compact, minimum))
+                    snapshot["additional_compact_agent_slots"] = min(free, room // (min(compact, minimum) + overhead))
                     snapshot["request_admission_tokens"] = request_room
                     snapshot["minimum_request_tokens"] = request_minimum
-                    snapshot["additional_request_slots"] = min(free, request_room // request_minimum)
+                    snapshot["additional_request_slots"] = min(free, request_room // (request_minimum + overhead))
                     for row, item in zip(snapshot["waiting"], waiting):
-                        needed = item.get("budget") or 0
+                        needed = (item.get("budget") or 0) + overhead
                         available = room if item.get("growing") else request_room
                         row.update(admission_tokens=needed, shortfall_tokens=max(0, needed - available))
                 now = time.monotonic()
@@ -2336,7 +2340,7 @@ class Broker:
         return self.ledger_floor(min(int(max_len), int(pool)))
 
     def ledger_committed(self, model_name=None):
-        return sum(int(seat.get("committed") or 0) for seat in self.seats.values() if model_name is None or seat.get("model") == model_name)
+        return sum(int(seat.get("committed") or 0) + self.seat_overhead(seat.get("model")) for seat in self.seats.values() if model_name is None or seat.get("model") == model_name)
 
     def growth_on(self):
         return self.ledger_on() and bool(self.config.get("context_growth", False)) and self.config.get("agent_runner") == "pi"
@@ -2369,12 +2373,12 @@ class Broker:
         return {"guarantee": guarantee, "ceiling": ceiling, "start": start, "largest": ceiling, "explicit": True}
 
     def seat_budget(self, seat):
-        return int(seat["guarantee"]) if seat.get("guarantee") else int(seat.get("committed") or 0)
+        return (int(seat["guarantee"]) if seat.get("guarantee") else int(seat.get("committed") or 0)) + self.seat_overhead(seat.get("model"))
 
     def admission_budget(self, model, tokens, guarantee):
         if guarantee is None:
             return int(tokens)
-        return max(int(tokens), int(guarantee)) if self.resident_only(model) else int(guarantee)
+        return max(int(tokens), int(guarantee)) if self.exact_pool(model) else int(guarantee)
 
     def ledger_guaranteed(self, model_name=None):
         return sum(self.seat_budget(seat) for seat in self.seats.values() if model_name is None or seat.get("model") == model_name)
@@ -2382,12 +2386,19 @@ class Broker:
     def guarantee_short(self, budget, pool, model_name=None, growing=False):
         if pool is None or not budget or not self.growth_on():
             return False
+        needed = int(budget) + self.seat_overhead(model_name)
         if not growing:
-            return sum(self.ledger_split(model_name)) + int(budget) > int(pool)
-        return int(budget) > self.growing_room(pool, model_name)
+            return sum(self.ledger_split(model_name)) + needed > int(pool)
+        return needed > self.growing_room(pool, model_name)
 
-    def resident_only(self, model_name):
-        return self.config.get("container_runtime", {}).get("models", {}).get(model_name, {}).get("resident_only", False)
+    def exact_pool(self, model_name):
+        return exact_context_pool(self.config.get("container_runtime", {}).get("models", {}).get(model_name, {}))
+
+    def seat_overhead(self, model_name):
+        return int(self.config.get("container_runtime", {}).get("models", {}).get(model_name, {}).get("seat_overhead_tokens") or 0)
+
+    def window_pool(self, model_name, pool):
+        return max(0, int(pool) - self.seat_overhead(model_name))
 
     def growing_room(self, pool, model_name):
         held, batches = self.ledger_split(model_name)
@@ -2395,14 +2406,14 @@ class Broker:
 
     def ledger_split(self, model_name=None):
         held = batches = 0
-        resident = self.resident_only(model_name)
+        exact = self.exact_pool(model_name)
         for seat in self.seats.values():
             if model_name is not None and seat.get("model") != model_name:
                 continue
             if seat.get("oneshot"):
                 batches += self.seat_budget(seat)
             else:
-                held += max(self.seat_budget(seat), int(seat.get("committed") or 0) if resident else 0)
+                held += max(self.seat_budget(seat), int(seat.get("committed") or 0) + self.seat_overhead(seat.get("model")) if exact else 0)
         return held, batches
 
     def growth_frozen(self, model_name, pool, cap):
@@ -2540,7 +2551,7 @@ class Broker:
         want = min(ceiling, max(window + max(step_min, window // 4), self.ledger_round(prompt_tokens + 2 * headroom)))
         model_name = seat["model"]
         free = int(pool) - self.ledger_committed(model_name)
-        if self.resident_only(model_name):
+        if self.exact_pool(model_name):
             limit = max(window, guarantee) + self.ledger_floor(self.growing_room(pool, model_name))
             want = min(self.ledger_round(want), limit)
         if want > guarantee and free - (want - window) >= self.growth_knob("growth_free_buffer_tokens") and not self.growth_frozen(model_name, pool, cap):
@@ -2757,7 +2768,7 @@ class Broker:
         return self.__dict__.setdefault("_seat_returning", {})
 
     def seat_short(self, tokens, pool, model_name=None):
-        return pool is not None and self.ledger_committed(model_name) + int(tokens) > int(pool)
+        return pool is not None and self.ledger_committed(model_name) + int(tokens) + self.seat_overhead(model_name) > int(pool)
 
     def seat_blocked(self, key, ticket, cap, now, queue=True, front=False, tokens=0, pool=None, model=None, budget=None, growing=False, oneshot=False):
         self.seat_purge(now)
@@ -2765,10 +2776,10 @@ class Broker:
             self.seat_queue.pop(ticket, None)
             return False
         budget = self.admission_budget(model, tokens, budget)
-        resident = self.resident_only(model)
-        if resident:
+        exact = self.exact_pool(model)
+        if exact:
             cap = min(cap, int(self.container_spec(model)["max_concurrency"]))
-        short = (resident or not front) and self.guarantee_short(budget, pool, model, growing)
+        short = (exact or not front) and self.guarantee_short(budget, pool, model, growing)
         if not queue:
             return len(self.seats) >= cap or bool(self.seat_queue) or self.seat_short(tokens, pool, model) or short
         if ticket not in self.seat_queue:
@@ -2779,14 +2790,14 @@ class Broker:
             self.seat_queue.update(ordered)
         self.seat_queue[ticket]["seen"] = now
         head = next(iter(self.seat_queue))
-        if (not growing or resident) and self.growth_on():
+        if (not growing or exact) and self.growth_on():
             passable = self.growth_knob("guarantee_pass_seconds")
-            in_reserve = oneshot and self.ledger_split(model)[1] + budget <= self.growth_knob("batch_reserve_tokens")
+            in_reserve = oneshot and self.ledger_split(model)[1] + budget + self.seat_overhead(model) <= self.growth_knob("batch_reserve_tokens")
             for head, item in self.seat_queue.items():
                 if head == ticket or item.get("model") != model:
                     break
                 expands = item.get("growing", False)
-                if not (expands or resident):
+                if not (expands or exact):
                     break
                 if now - item.get("since", now) >= passable and not (expands and in_reserve):
                     break
@@ -2796,7 +2807,7 @@ class Broker:
             return True
         if self.seat_short(tokens, pool, model):
             if not oneshot:
-                self.reclaim_room(model, self.ledger_committed(model) + int(tokens) - int(pool), now)
+                self.reclaim_room(model, self.ledger_committed(model) + int(tokens) + self.seat_overhead(model) - int(pool), now)
             return self.seat_short(tokens, pool, model)
         return False
 
@@ -2899,7 +2910,7 @@ class Broker:
         requested_window = (counted or {}).get("seat_window")
         growth = self.agent_growth.get(lease_id) if ledger and agent_seat and seat == lease_id and self.growth_on() else None
         if growth is None and ledger and held is None and not agent_seat and requested_window is None and body.get("tools") and not (lease["context_mode"] == "fixed" and lease["context_length"]) and self.growth_on():
-            growth = self.session_growth_profile(limits, kv_capacity, prompt_tokens)
+            growth = self.session_growth_profile(limits, self.window_pool(lease["model_name"], kv_capacity), prompt_tokens)
         if growth is not None and held is None and not growth.get("explicit", True) and prompt_tokens + self.growth_knob("context_headroom_tokens") > int(growth["ceiling"]):
             growth = dict(growth, ceiling=min(int(growth.get("largest") or growth["ceiling"]), self.ledger_round(prompt_tokens + self.growth_knob("context_headroom_tokens"))))
         if ledger:
@@ -2908,9 +2919,9 @@ class Broker:
             elif growth is not None:
                 lease_limit = min(int(growth["ceiling"]), max(int(growth["start"]), self.ledger_round(prompt_tokens + self.growth_knob("context_start_extra_tokens"))))
             elif requested_window is None and not body.get("tools") and not agent_seat:
-                lease_limit = max(2048, min(self.ledger_round(prompt_tokens + output_tokens * choices), lease_limit, self.ledger_largest(limits["max-model-len"], kv_capacity)))
+                lease_limit = max(2048, min(self.ledger_round(prompt_tokens + output_tokens * choices), lease_limit, self.ledger_largest(limits["max-model-len"], self.window_pool(lease["model_name"], kv_capacity))))
             else:
-                lease_limit = self.seat_window(lease, limits, kv_capacity, requested_window)
+                lease_limit = self.seat_window(lease, limits, self.window_pool(lease["model_name"], kv_capacity), requested_window)
         elif lease["context_mode"] == "remaining":
             lease_limit = min(lease_limit, self.default_agent_context(lease["model_name"], lease_limit))
         requested_output = output_tokens
@@ -3862,7 +3873,7 @@ class Broker:
             context_length = self.growth_profile(context_length, model_context_limit)["ceiling"]
         pool = getattr(self, "kv_capacity_by_model", {}).get(model_name)
         if self.ledger_on() and pool:
-            largest = self.ledger_largest(model_context_limit, pool)
+            largest = self.ledger_largest(model_context_limit, self.window_pool(model_name, pool))
             if requested_context_length is None:
                 context_length = min(context_length, largest)
             if context_length > largest:
@@ -4143,7 +4154,7 @@ class Broker:
     async def agent_growth_profile(self, model_name, ceiling, prompt_estimate):
         model = await self.model(model_name)
         limits = self.backend_limits(model)
-        pool = await self.kv_capacity_tokens(model)
+        pool = self.window_pool(model_name, await self.kv_capacity_tokens(model))
         if int(pool) - self.growth_knob("batch_reserve_tokens") < 2048:
             raise RuntimeError(f"the KV pool of {int(pool)} tokens is too small to guarantee any agent window beside the {self.growth_knob('batch_reserve_tokens')}-token batch reserve")
         return self.growth_profile(ceiling, self.ledger_largest(limits["max-model-len"], pool), prompt_estimate, pool)
@@ -4156,12 +4167,12 @@ class Broker:
         cap_checked = 0.0
         shown = None
         ledger = self.ledger_on()
-        resident = self.resident_only(model_name)
+        exact = self.exact_pool(model_name)
         window = None
         pool = None
         with self.seat_wait(lease_id) as ticket:
             while True:
-                refreshed = cap is None or time.monotonic() - cap_checked >= 30 or (resident and next(iter(self.seat_queue), ticket) == ticket)
+                refreshed = cap is None or time.monotonic() - cap_checked >= 30 or (exact and next(iter(self.seat_queue), ticket) == ticket)
                 if refreshed:
                     model = await self.model(model_name)
                     limits = self.backend_limits(model)
@@ -4172,7 +4183,7 @@ class Broker:
                             if exc.status_code != 503 or (isinstance(exc.detail, dict) and exc.detail.get("retryable") is False):
                                 raise
                             measured = None
-                        if measured is None and resident:
+                        if measured is None and exact:
                             pool = None
                         if measured is None and pool is None:
                             if shown != "waiting for the engine to report its KV pool":
@@ -4185,7 +4196,7 @@ class Broker:
                             continue
                         if measured is not None:
                             pool = measured
-                            window = int(growth["start"]) if growth else self.seat_window(self.lease(lease_id), limits, pool, context_length)
+                            window = int(growth["start"]) if growth else self.seat_window(self.lease(lease_id), limits, self.window_pool(model_name, pool), context_length)
                     cap = self.seat_cap(limits)
                     cap_checked = time.monotonic()
                 async with self.lock:
@@ -4193,7 +4204,7 @@ class Broker:
                     changed = self.capacity_changed
                     tokens = self.ledger_round(window) if ledger else 0
                     if not self.seat_blocked(lease_id, ticket, cap, now, tokens=tokens, pool=pool, model=model_name, budget=growth["guarantee"] if growth else None, growing=bool(growth)):
-                        if resident and not refreshed:
+                        if exact and not refreshed:
                             cap = None
                             continue
                         self.seat_take(lease_id, ticket, model_name, lease_id, now, window=window, pinned=ledger, growth=growth)
@@ -4202,8 +4213,8 @@ class Broker:
                         break
                     ahead = list(self.seat_queue).index(ticket) if ticket in self.seat_queue else 0
                 progress = f"waiting for an LLM seat ({ahead} ahead, {len(self.seats)} of {cap} in use"
-                if resident and growth:
-                    needed = self.admission_budget(model_name, tokens, growth["guarantee"])
+                if exact and growth:
+                    needed = self.admission_budget(model_name, tokens, growth["guarantee"]) + self.seat_overhead(model_name)
                     available = self.growing_room(pool, model_name)
                     progress += f", needs {needed} tokens, {available} available after guarantees and batch reserve"
                 elif ledger:

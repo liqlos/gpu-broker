@@ -199,6 +199,14 @@ def validate(config):
                 problems.append(f"model {name}: resident_only requires qengine, stats_url and requires.gpus")
             if str((spec.get("environment") or {}).get("FLASH_MAX_SEQS")) != str(spec.get("max_concurrency")):
                 problems.append(f"model {name}: resident_only needs FLASH_MAX_SEQS equal to max_concurrency")
+        exact = spec.get("exact_context_pool", False)
+        if not isinstance(exact, bool):
+            problems.append(f"model {name}: exact_context_pool must be a boolean")
+        elif exact and backend != "qengine":
+            problems.append(f"model {name}: exact_context_pool requires qengine")
+        overhead = spec.get("seat_overhead_tokens", 0)
+        if isinstance(overhead, bool) or not isinstance(overhead, int) or overhead < 0:
+            problems.append(f"model {name}: seat_overhead_tokens must be a non-negative integer")
         for key in ("container_name", "image", "host_port", "container_port"):
             if key not in spec:
                 problems.append(f"model {name}: {key} is required")
