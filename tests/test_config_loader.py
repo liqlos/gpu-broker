@@ -104,6 +104,20 @@ class HardwareConfigTests(unittest.TestCase):
             config["gpu_indices"] = value
             self.assertTrue(config_loader.validate(config))
 
+    def test_the_local_alias_target_is_the_default_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            write_config(directory)
+            models = Path(directory) / "models"
+            source = next(models.glob("*.toml"))
+            for name in ("aaa", "zzz"):
+                shutil.copy(source, models / f"{name}.toml")
+            for name in ("zzz", "aaa"):
+                (Path(directory) / "aliases.toml").write_text(f'local = "{name}"\n')
+                config = config_loader.load(directory)
+                self.assertEqual(config["codex_model_names"][0], name)
+                self.assertEqual(config["managed_models"][0], name)
+                self.assertEqual(len(config["codex_model_names"]), 3)
+
     def test_exact_pool_and_seat_overhead_are_checked(self):
         with tempfile.TemporaryDirectory() as directory:
             write_config(directory)

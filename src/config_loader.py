@@ -140,6 +140,7 @@ def assemble(directory):
         config["guidance_path"] = str((directory / "guidance.toml").resolve())
     config.setdefault("agent_runner", "none")
     config.setdefault("agent_mcp", {"servers": {}, "profiles": {}})
+    enabled.sort(key=lambda name: name != config["model_aliases"].get("local"))
     config.setdefault("managed_models", enabled)
     config.setdefault("codex_model_names", enabled)
     return config
