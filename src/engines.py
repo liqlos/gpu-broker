@@ -189,6 +189,13 @@ class Engine:
     def agent_totals(self, text):
         return None
 
+    def sees_images(self, spec):
+        value = spec.get("vision")
+        return value if isinstance(value, bool) else self.command_vision([str(item) for item in spec.get("command") or []])
+
+    def command_vision(self, command):
+        return None
+
     def tag_agent(self, body, agent_id):
         return None
 
@@ -255,6 +262,9 @@ class LlamaCppEngine(Engine):
     token_counter = "llamacpp:tokens_generated_total"
     count_images = True
 
+    def command_vision(self, command):
+        return any(item == "--mmproj" or item.startswith("--mmproj=") for item in command)
+
     def agent_totals(self, text):
         if "# TYPE llamacpp:broker_agent_tokens_total counter" not in text:
             return None
@@ -304,6 +314,9 @@ class VllmEngine(Engine):
     token_margin = 0
     token_counter = "vllm:generation_tokens_total"
 
+    def command_vision(self, command):
+        return False if "--language-model-only" in command else None
+
     def limits(self, spec, model=None, broker=None):
         limits = {}
         for parameter in (model or {}).get("backend_parameters") or spec.get("backend_parameters") or []:
@@ -352,6 +365,13 @@ class QEngineEngine(Engine):
     count_images = False
     fixed_agent_context = False
     token_counter = "qengine_generated_tokens_total"
+
+    def command_vision(self, command):
+        for index, item in enumerate(command):
+            if item == "--vision" or item.startswith("--vision="):
+                value = item.partition("=")[2] or "".join(command[index + 1:index + 2])
+                return value == "1"
+        return None
 
     def metrics_url(self, spec, base_url):
         stats_url = spec.get("stats_url")

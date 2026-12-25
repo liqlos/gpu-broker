@@ -118,6 +118,16 @@ class HardwareConfigTests(unittest.TestCase):
                 self.assertEqual(config["managed_models"][0], name)
                 self.assertEqual(len(config["codex_model_names"]), 3)
 
+    def test_an_alias_to_a_disabled_model_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            write_config(directory)
+            models = Path(directory) / "models"
+            source = next(models.glob("*.toml"))
+            (models / "off.toml").write_text("enabled = false\n" + source.read_text())
+            (Path(directory) / "aliases.toml").write_text('local = "off"\n')
+            problems = config_loader.validate(config_loader.load(directory))
+            self.assertIn("alias local: off is disabled", problems)
+
     def test_exact_pool_and_seat_overhead_are_checked(self):
         with tempfile.TemporaryDirectory() as directory:
             write_config(directory)

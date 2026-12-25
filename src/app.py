@@ -426,6 +426,9 @@ class Broker:
         spec = ((self.config.get("container_runtime") or {}).get("models") or {}).get(name) or {}
         context = engine_for(spec).public_context(self, spec) if spec else None
         info = {"display_name": self.model_label(name, True), "backend": spec.get("backend"), "context_length": context, "max_concurrency": spec.get("max_concurrency")}
+        vision = engine_for(spec).sees_images(spec) if spec else None
+        if vision is not None:
+            info["input_modalities"] = ["text", "image"] if vision else ["text"]
         return {key: value for key, value in info.items() if value is not None}
 
     def primary_model_name(self):
@@ -472,10 +475,14 @@ class Broker:
                 return
 
     def model_has_vision(self, name):
-        with contextlib.suppress(HTTPException):
-            command = [str(item) for item in self.container_spec(name).get("command") or []]
-            return any(item == "--vision" and command[index + 1:index + 2] == ["1"] or item == "--vision=1" for index, item in enumerate(command))
-        return False
+        spec = ((self.config.get("container_runtime") or {}).get("models") or {}).get(name)
+        return bool(spec and engine_for(spec).sees_images(spec))
+
+    def require_supported_input(self, name, body):
+        spec = ((self.config.get("container_runtime") or {}).get("models") or {}).get(name)
+        if spec and engine_for(spec).sees_images(spec) is False and count_image_parts(body.get("messages")):
+            message = f"{self.model_label(name, True)} does not accept images. Send text only, or remove the images from the conversation."
+            raise HTTPException(400, {"error": {"message": message, "type": "invalid_request_error", "param": "messages", "code": "image_input_not_supported"}, "code": "image_input_not_supported"})
 
     def container_spec(self, name):
         models = (self.config.get("container_runtime") or {}).get("models") or {}
@@ -2277,7 +2284,7 @@ class Broker:
                     if seat.get("guarantee"):
                         holder.update(guarantee_tokens=seat["guarantee"], ceiling_tokens=seat["ceiling"], used_tokens=seat.get("used"), target_tokens=seat.get("target"), forced_compactions=seat.get("reclaims", 0) + seat.get("guarantee_misses", 0))
                 snapshot["guaranteed_tokens"] = self.ledger_guaranteed(model_name)
-                snapshot["guarantee_limit_tokens"] = None if kv_capacity is None else int(kv_capacity) - self.growth_knob("batch_reserve_tokens")
+                snapshot["guarantee_limit_tokens"] = None if kv_capacity is None else self.window_pool(model_name, kv_capacity) - self.growth_knob("batch_reserve_tokens")
                 snapshot["agent_guarantee_tokens"] = self.growth_knob("agent_guarantee_tokens")
                 snapshot["agent_ceiling_tokens"] = self.growth_knob("agent_ceiling_tokens")
                 snapshot["seat_overhead_tokens"] = self.seat_overhead(model_name)
@@ -3627,6 +3634,7 @@ class Broker:
             if not self.lease_accepts_model(lease_id, row["model_name"], body.get("model")):
                 raise HTTPException(403, "The requested model does not match the agent lease")
             body["model"] = row["model_name"]
+            self.require_supported_input(row["model_name"], body)
             engine = engine_for(self.container_spec(row["model_name"]))
             if api == "responses" and not engine.responses_api:
                 raise HTTPException(501, {"code": "responses_not_supported", "message": "This backend serves /v1/chat/completions only; use the lease chat completions URL"})
@@ -4927,7 +4935,7 @@ def hardware_facts():
         machine = broker.probe_machine()
     except Exception:
         machine = {"gpus": [{"index": gpu, "name": "GPU", "memory_mb": None} for gpu in broker.gpu_indices], "ram": {}}
-    name = broker.primary_model_name() or "the configured model"
+    name = next(iter(broker.configured_models()), None) or "the configured model"
     spec = ((CONFIG.get("container_runtime") or {}).get("models") or {}).get(name) or {}
     gpus = broker.model_gpus(name) if spec else list(broker.gpu_indices)
     where = "all cards" if set(gpus) >= set(broker.gpu_indices) else "GPU " + ", ".join(map(str, gpus))
@@ -5559,6 +5567,7 @@ async def chat_completions_with_window(body, request, window):
     model_name = broker.canonical_model(body.get("model"))
     if isinstance(model_name, str):
         body["model"] = model_name
+        broker.require_supported_input(model_name, body)
     effort = body.get("reasoning_level", body.get("reasoning_effort"))
     if effort == "none":
         effort = "off"

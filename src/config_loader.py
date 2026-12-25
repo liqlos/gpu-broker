@@ -200,6 +200,8 @@ def validate(config):
                 problems.append(f"model {name}: resident_only requires qengine, stats_url and requires.gpus")
             if str((spec.get("environment") or {}).get("FLASH_MAX_SEQS")) != str(spec.get("max_concurrency")):
                 problems.append(f"model {name}: resident_only needs FLASH_MAX_SEQS equal to max_concurrency")
+        if "vision" in spec and not isinstance(spec["vision"], bool):
+            problems.append(f"model {name}: vision must be a boolean")
         exact = spec.get("exact_context_pool", False)
         if not isinstance(exact, bool):
             problems.append(f"model {name}: exact_context_pool must be a boolean")
@@ -242,6 +244,8 @@ def validate(config):
     for alias, target in (config.get("model_aliases") or {}).items():
         if target not in models:
             problems.append(f"alias {alias}: {target} is not a defined model")
+        elif target not in (config.get("managed_models") or []):
+            problems.append(f"alias {alias}: {target} is disabled")
     ports = {}
     for name, spec in models.items():
         port = spec.get("host_port")

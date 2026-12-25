@@ -157,6 +157,23 @@ class WindowRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry["max_model_len"], entry["context_length"])
         self.assertEqual(entry["max_context_length"], 1048576)
 
+    async def test_clients_learn_about_images_and_get_a_clear_refusal(self):
+        spec = app.broker.config["container_runtime"]["models"]["qwen3.8-27b"]
+        picture = {"model": "local", "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}]}
+        for vision, expected in ((True, ["text", "image"]), (False, ["text"])):
+            spec["vision"] = vision
+            self.assertEqual(app.models_listing(None)["data"][0]["input_modalities"], expected)
+        with self.assertRaises(app.HTTPException) as raised:
+            await app.chat_completions_with_window(picture, None, None)
+        self.assertEqual((raised.exception.status_code, raised.exception.detail["code"]), (400, "image_input_not_supported"))
+        spec["vision"] = True
+        app.broker.require_supported_input("qwen3.8-27b", picture)
+
+    def test_instructions_name_the_alias_target_while_another_model_is_loaded(self):
+        app.broker.config["codex_model_names"] = ["next", "qwen3.8-27b"]
+        app.broker.active_model = "qwen3.8-27b"
+        self.assertEqual(app.hardware_facts()["model"], "next")
+
     async def test_a_window_path_reports_that_window_to_the_client(self):
         entry = (await app.window_models("100000"))["data"][0]
         self.assertEqual((entry["context_length"], entry["max_model_len"]), (100000, 100000))

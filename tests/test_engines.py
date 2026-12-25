@@ -222,3 +222,20 @@ class QEngineImageCountTests(unittest.TestCase):
         self.assertEqual(tokenizer_unavailable(ValueError("x")).detail["reason"], "tokenizer_unavailable")
         self.assertEqual(tokenizer_unavailable(ValueError("x")).headers["Retry-After"], "5")
         self.assertEqual(tokenizer_unavailable(error).headers["Retry-After"], "5")
+
+    def test_image_support_comes_from_the_model_file(self):
+        cases = [
+            ({"backend": "qengine", "command": ["--vision", "1"]}, True),
+            ({"backend": "qengine", "command": ["--vision=1"]}, True),
+            ({"backend": "qengine", "command": ["--vision", "0"]}, False),
+            ({"backend": "qengine", "command": []}, None),
+            ({"backend": "llamacpp", "command": ["--mmproj", "/m.gguf"]}, True),
+            ({"backend": "llamacpp"}, False),
+            ({"backend": "vllm", "command": ["--language-model-only"]}, False),
+            ({"backend": "vllm"}, None),
+            ({"backend": "openai"}, None),
+            ({"backend": "openai", "vision": True}, True),
+            ({"backend": "qengine", "command": ["--vision", "1"], "vision": False}, False),
+        ]
+        for spec, expected in cases:
+            self.assertIs(engine_for(spec).sees_images(spec), expected, spec)
