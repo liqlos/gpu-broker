@@ -1,11 +1,13 @@
 import asyncio
 import contextlib
 import json
+from functools import partial
 import logging
 import os
 from pathlib import Path
 import socket
 import struct
+import time
 import uuid
 
 from fastapi import HTTPException
@@ -25,65 +27,74 @@ def identity(pid):
 
 
 class PowerManager:
-    def __init__(self, broker, actuator):
+    def __init__(self, broker):
         self.broker = broker
-        self.actuator = actuator
+        self.settings = broker.config.get("power", {})
+        self.profiles = self.settings.get("profiles", {})
+        self.default = self.settings.get("default_profile")
+        cards = self.settings.get("gpus", "all")
+        self.cards = broker.normalize_reservation_gpus(None if cards == "all" else cards)
         self.session = None
-        self.profile = "unknown"
+        self.profile = None
         self.lock = asyncio.Lock()
 
     def exchange(self, command):
+        spec = self.profiles.get(command, self.settings)
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
-            client.settimeout(10 if command == "game" else 3)
-            client.connect(self.actuator)
+            client.settimeout(spec["apply_timeout_seconds"])
+            client.connect(self.settings["socket"])
             client.sendall(command.encode())
-            if client.recv(64) != b"ok":
-                raise OSError(f"hardware refused {command}")
+            return client.recv(64) == b"ok"
 
-    async def apply(self, command):
+    async def apply(self, command, *, warm=False):
+        if not self.settings:
+            return
         try:
-            await asyncio.to_thread(self.exchange, command)
+            verify = self.settings.get("verify")
+            if warm and verify and await asyncio.to_thread(self.exchange, verify):
+                return
+            if not await asyncio.to_thread(self.exchange, command):
+                raise OSError(f"hardware refused {command}")
         except OSError as exc:
-            self.profile = "unknown"
+            self.profile = None
             raise HTTPException(503, {"code": "gpu_power_unavailable", "reason": str(exc), "retryable": True}) from exc
-        if command != "pulse":
+        if command != self.settings.get("heartbeat"):
             self.profile = command
 
-    async def compute(self):
+    async def restore(self, *, warm=False):
+        await self.apply(self.default, warm=warm)
+
+    async def prepare(self, cards, *, warm=False):
+        if not self.settings or not set(self.cards).intersection(cards):
+            return
         if self.session or self.broker._active_runtime_maintenance():
             raise HTTPException(409, {"code": "gpu_profile_busy"})
-        await self.apply("compute")
-
-    async def enter_maintenance(self):
-        await self.compute()
-        self.profile = "maintenance"
-
-    async def leave_maintenance(self):
-        await self.apply("compute")
+        await self.restore(warm=warm)
 
     def save(self):
         self.broker.db.execute("UPDATE photo_gpu_reservations SET runner=? WHERE id=? AND state='active'",
                                (json.dumps(self.session), self.session["id"]))
 
-    async def begin(self, pid):
+    async def begin(self, pid, name):
         token = identity(pid)
         if not token or self.session:
-            raise HTTPException(409, "Game runner unavailable or already active")
+            raise HTTPException(409, "Runner unavailable or already active")
         rid = uuid.uuid4().hex
-        session = {"id": rid, "runner": token}
-        await self.broker.reserve_photo_gpu_once("Game runner", reservation_id=rid, runner=json.dumps(session))
+        session = {"id": rid, "runner": token, "profile": name}
+        await self.broker.reserve_photo_gpu_once(self.profiles[name]["owner"], reservation_id=rid,
+                                                  runner=json.dumps(session), gpus=self.cards)
         self.session = session
         try:
             if identity(pid) != token:
-                raise HTTPException(409, "Game runner exited")
-            await self.apply("game")
+                raise HTTPException(409, "Runner exited")
+            await self.apply(name)
         except BaseException:
             self.session["finished"] = True
             self.save()
             raise
-        log.info("Game profile granted to runner %s", pid)
+        log.info("Granted profile %s to runner %s", name, pid)
 
-    async def accept(self, reader, writer):
+    async def accept(self, name, reader, writer):
         try:
             peer = writer.get_extra_info("socket")
             pid, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
@@ -91,7 +102,7 @@ class PowerManager:
                 return
             async with self.lock:
                 try:
-                    await self.begin(pid)
+                    await self.begin(pid, name)
                 except HTTPException as exc:
                     detail = exc.detail
                     reason = detail.get("code") if isinstance(detail, dict) else detail
@@ -103,27 +114,33 @@ class PowerManager:
             writer.close()
 
     async def reconcile(self):
-        if self.session:
-            session = self.session
+        session = self.session
+        if session:
+            name = session.get("profile")
             if session.get("finished") or identity(session["runner"][1]) != session["runner"]:
-                await self.apply("compute")
+                await self.restore(warm=self.profile == self.default)
                 await self.broker.release_photo_gpu(session["id"], runner_exit=True)
-                log.info("Game runner exited, compute profile restored")
-            elif not session.get("tripped"):
+                self.session = None
+                log.info("Runner exited, released profile %s", name)
+            elif session.get("tripped") or name not in self.profiles:
+                if self.profile != self.default:
+                    await self.restore()
+            else:
                 try:
-                    await self.apply("pulse" if self.profile == "game" else "game")
+                    await self.apply(self.settings["heartbeat"])
+                    self.profile = name
                 except HTTPException:
                     session["tripped"] = True
                     self.save()
                     raise
-            elif self.profile != "compute":
-                await self.apply("compute")
-        elif self.broker._active_runtime_maintenance():
-            self.profile = "maintenance"
-        elif self.profile in ("maintenance", "unknown"):
+            return
+        maintenance = self.broker._active_runtime_maintenance()
+        if maintenance:
+            if maintenance["expires"] <= time.time():
+                await self.broker.release_runtime_maintenance(maintenance["id"], expired=True)
+        elif self.profile != self.default:
             async with self.broker.lock:
-                self.broker._expire_runtime_maintenance()
-                await self.compute()
+                await self.prepare(self.cards)
 
     async def monitor(self):
         while True:
@@ -134,19 +151,20 @@ class PowerManager:
                 log.error("GPU profile reconciliation failed: %s", exc.detail)
             except Exception:
                 log.exception("Failed to reconcile GPU profile, retrying")
-            await asyncio.sleep(1)
+            await asyncio.sleep(self.settings.get("heartbeat_seconds", 1))
 
 
 def configured(broker):
-    actuator = os.getenv("GPU_POWER_SOCKET")
-    if not actuator:
+    row = next((r for r in broker._active_photo_reservations() if r.get("runner")), None)
+    if not row and not broker.config.get("power"):
         return None
-    manager = PowerManager(broker, actuator)
-    row = broker._active_full_photo_reservation()
-    if row and row.get("runner"):
+    manager = PowerManager(broker)
+    if row:
         manager.session = json.loads(row["runner"])
         if row["state"] == "starting":
             manager.session["finished"] = True
+        if row["gpus"] != manager.cards:
+            manager.session["tripped"] = True
     return manager
 
 
@@ -156,9 +174,13 @@ async def profiles(broker):
     if not manager:
         yield
         return
-    path = Path(os.environ["GPU_GAME_SOCKET"])
-    path.unlink(missing_ok=True)
-    async with await asyncio.start_unix_server(manager.accept, path=path):
+    async with contextlib.AsyncExitStack() as stack:
+        for name, spec in manager.profiles.items():
+            path = Path(spec["socket"])
+            if path.is_socket():
+                path.unlink()
+            server = await asyncio.start_unix_server(partial(manager.accept, name), path=path)
+            await stack.enter_async_context(server)
         task = asyncio.create_task(manager.monitor())
         try:
             yield
@@ -167,4 +189,4 @@ async def profiles(broker):
             await asyncio.gather(task, return_exceptions=True)
             if manager.session:
                 with contextlib.suppress(HTTPException):
-                    await manager.apply("compute")
+                    await manager.restore()

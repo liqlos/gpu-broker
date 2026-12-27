@@ -161,6 +161,21 @@ class EnginesDocTests(unittest.TestCase):
 
 
 class ReloadTests(unittest.TestCase):
+    def test_adding_a_controller_requires_restart_and_validates_the_pair(self):
+        with tempfile.TemporaryDirectory() as directory:
+            write_config(directory)
+            live = config_loader.load_checked(directory)
+            override = Path(directory) / "local" / "broker.toml"
+            override.parent.mkdir()
+            override.write_text('[power]\nsocket = "/run/ctrl.sock"\ndefault_profile = "base"\ngpus = "all"\napply_timeout_seconds = 2\n')
+            result = config_loader.reload_into(live, directory)
+            self.assertEqual(result["restart_required"], ["power"])
+            self.assertNotIn("power", live)
+            override.write_text(override.read_text() + '[power.profiles.fast]\nowner = "Worker"\n')
+            with self.assertRaisesRegex(config_loader.ConfigError, "power.profiles.fast.socket"):
+                config_loader.reload_into(live, directory)
+            self.assertNotIn("power", live)
+
     def test_reload_applies_a_valid_change_in_place(self):
         with tempfile.TemporaryDirectory() as directory:
             write_config(directory)

@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import os
 import re
 import tomllib
@@ -252,6 +253,8 @@ def validate(config):
         if port in ports:
             problems.append(f"models {ports[port]} and {name} use the same host_port {port}")
         ports.setdefault(port, name)
+    if "power" in config:
+        problems.extend(validate_power(config))
     problems.extend(resources.validate(config))
     problems.extend(guidance.validate(config.get("guidance") or {}))
     problems.extend(validate_agent_mcp(config))
@@ -264,6 +267,56 @@ def validate(config):
     for key in ("host", "port", "public_url"):
         if key not in config:
             problems.append(f"broker.toml: {key} is required")
+    return problems
+
+
+def validate_power(config):
+    settings = config["power"]
+    if not isinstance(settings, dict) or not isinstance(settings.get("profiles", {}), dict):
+        return ["power and power.profiles must be tables"]
+    problems = []
+    paths = set()
+    commands = set()
+
+    def command(name, value):
+        if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", value) or value in commands:
+            problems.append(f"{name}: expected a unique command name of 1-64 ASCII characters")
+        else:
+            commands.add(value)
+
+    def seconds(name, value):
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            problems.append(f"{name}: expected a positive number of seconds")
+
+    def endpoint(name, spec):
+        path = spec.get("socket")
+        if not isinstance(path, str) or not Path(path).is_absolute() or len(os.fsencode(path)) > 107 or os.path.normpath(path) in paths:
+            problems.append(f"{name}.socket: expected a unique absolute Unix socket path")
+        else:
+            paths.add(os.path.normpath(path))
+        seconds(name + ".apply_timeout_seconds", spec.get("apply_timeout_seconds"))
+
+    endpoint("power", settings)
+    command("power.default_profile", settings.get("default_profile"))
+    if "verify" in settings:
+        command("power.verify", settings["verify"])
+    gpus = settings.get("gpus")
+    indices = config.get("gpu_indices", "auto")
+    if gpus != "all" and (not isinstance(gpus, list) or not gpus or any(type(i) is not int or i < 0 for i in gpus)
+                          or len(set(gpus)) != len(gpus) or isinstance(indices, list) and any(i not in indices for i in gpus)):
+        problems.append('power.gpus: expected "all" or a nonempty subset of gpu_indices')
+    if settings.get("profiles"):
+        command("power.heartbeat", settings.get("heartbeat"))
+        seconds("power.heartbeat_seconds", settings.get("heartbeat_seconds"))
+    for name, spec in settings.get("profiles", {}).items():
+        key = f"power.profiles.{name}"
+        command(key, name)
+        if not isinstance(spec, dict) or not isinstance(spec.get("owner"), str) or not spec["owner"].strip():
+            problems.append(f"{key}: expected a table with an owner")
+            continue
+        if set(spec) - {"socket", "apply_timeout_seconds", "owner"}:
+            problems.append(f"{key}: only socket, apply_timeout_seconds and owner belong in a runner profile")
+        endpoint(key, spec)
     return problems
 
 
@@ -423,7 +476,7 @@ def load_checked(path, runtime=True, base=None):
     return config
 
 
-RESTART_KEYS = ("host", "port", "state_dir", "broker_db_path", "agent_unit_root", "lan_hosts", "gpu_queue", "gpu_indices", "max_agent_leases", "model_start_timeout_seconds", "docker_command_timeout_seconds")
+RESTART_KEYS = ("host", "port", "state_dir", "broker_db_path", "agent_unit_root", "lan_hosts", "gpu_queue", "power", "gpu_indices", "max_agent_leases", "model_start_timeout_seconds", "docker_command_timeout_seconds")
 
 
 def reload_into(target, path):
@@ -434,14 +487,11 @@ def reload_into(target, path):
     restart = [key for key in changed if key in RESTART_KEYS]
     if old_docker != new_docker:
         restart.append("container_runtime.executable")
-    preserved = {key: target[key] for key in RESTART_KEYS if key in target}
     for key in set(target) - set(new):
         if key not in RESTART_KEYS:
             del target[key]
     for key, value in new.items():
-        if key in RESTART_KEYS and key in preserved:
-            target[key] = preserved[key]
-        else:
+        if key not in RESTART_KEYS:
             target[key] = value
     if old_docker is not None and old_docker != new_docker:
         runtime = dict(target.get("container_runtime") or {})

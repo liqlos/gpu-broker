@@ -26,6 +26,7 @@ class FakeBroker:
         self.busy = None
         self.loaded = 0
         self.last_model_activity = time.monotonic() - 100000
+        self.prepare_gpu = AsyncMock()
         self.reserve_calls = 0
 
     def reserved_cards(self, include_releasing=True):
@@ -433,8 +434,7 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         self.runner.finish(self.unit_of(job["id"]), 0)
         await self.settle()
-        self.broker.power = AsyncMock()
-        self.broker.power.compute.side_effect = HTTPException(503, {"code": "gpu_power_unavailable"})
+        self.broker.prepare_gpu.side_effect = HTTPException(503, {"code": "gpu_power_unavailable"})
         follow = await self.submit(session_id=SESS_A)
         await self.settle()
         self.assertEqual(self.queue.job(follow["id"])["state"], "queued")

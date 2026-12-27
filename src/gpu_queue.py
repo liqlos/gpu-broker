@@ -1301,8 +1301,7 @@ class GpuQueue:
                 self.holds.pop(self.hold_key(hold), None)
                 await self.broker.renew_photo_gpu(hold["reservation_id"], self.reservation_ttl)
                 self.update(job_id, reservation_id=hold["reservation_id"])
-                if getattr(self.broker, "power", None):
-                    await self.broker.power.compute()
+                await self.broker.prepare_gpu(cards)
                 extra = [card for card in hold["gpus"] if card not in cards]
                 if extra:
                     await self.broker.release_photo_gpu_cards(hold["reservation_id"], extra)

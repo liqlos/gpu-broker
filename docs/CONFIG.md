@@ -44,7 +44,31 @@ If the service uses another config directory, set `GPU_BROKER_CONFIG=/path/to/co
 
 ## Reload and restart
 
-`gpu config reload` validates the merged config first and leaves the old config untouched on error. These keys change only after a broker restart (`gpu restart --when-idle`, or `sudo systemctl restart gpu-broker`): `host`, `port`, `state_dir`, `broker_db_path`, `agent_unit_root`, `lan_hosts`, `gpu_queue`, `gpu_indices`, `max_agent_leases`, `model_start_timeout_seconds`, `docker_command_timeout_seconds` and `container_runtime.executable`. A reload leaves the running values of those keys in place and reports them under `restart_required`. Changes to `config/local/service.env`, environment variables and the systemd unit also need a restart. A changed model `command`, `image` or mount applies the next time that model starts (use `gpu model unload` to drop the current container). Other settings, including agent runner, MCP profiles, context limits and model aliases, apply on reload to new work.
+`gpu config reload` validates the merged config first and leaves the old config untouched on error. These keys change only after a broker restart (`gpu restart --when-idle`, or `sudo systemctl restart gpu-broker`): `host`, `port`, `state_dir`, `broker_db_path`, `agent_unit_root`, `lan_hosts`, `gpu_queue`, `power`, `gpu_indices`, `max_agent_leases`, `model_start_timeout_seconds`, `docker_command_timeout_seconds` and `container_runtime.executable`. A reload leaves the running values of those keys in place and reports them under `restart_required`. Changes to `config/local/service.env`, environment variables and the systemd unit also need a restart. A changed model `command`, `image` or mount applies the next time that model starts (use `gpu model unload` to drop the current container). Other settings, including agent runner, MCP profiles, context limits and model aliases, apply on reload to new work.
+
+## Power profiles
+
+Omit `[power]` on unmanaged hosts. On Linux, configure one controller in `config/local/broker.toml`. The controller must manage exactly the cards in `gpus`, either `"all"` or a list of broker GPU indices. Every runner profile holds this set exclusively. Unrelated cards remain available. Example with a custom controller
+
+```toml
+[power]
+socket = "/run/controller.sock"
+gpus = [0]
+default_profile = "standard"
+verify = "probe"
+apply_timeout_seconds = 3
+heartbeat = "tick"
+heartbeat_seconds = 1
+
+[power.profiles.render]
+socket = "/run/broker/render.sock"
+owner = "Renderer"
+apply_timeout_seconds = 6
+```
+
+The controller receives a single configured command per Unix SOCK_SEQPACKET connection and returns `ok` on success. It applies the default before a cold start, a queue job or maintenance, and restores it on exit from maintenance, including expiry. Optional `verify` checks the default on warm admission and model unload. A negative reply triggers reapplication. The controller must independently restore safe limits on heartbeat loss.
+
+For each named profile the broker listens on a Unix stream socket in a broker-owned runtime directory. A same-user runner connects, waits for `ready`, then execs the foreground command in place. The controller receives the profile name and periodic heartbeats. After a restart the broker only resumes heartbeats. A rejected heartbeat leaves the cards reserved at safe limits until the process exits. The broker releases them after restoration and a successful telemetry sample. Removing the configuration disables new launches and hardware commands. Existing reservations still track the original process until exit.
 
 ## Paths and state
 

@@ -9,7 +9,7 @@ Keeps a machine's GPUs busy with useful work. Without coordination, cards sit id
 
 Service `gpu-broker`, default port 8096, MCP at `/mcp`, CLI `gpu` and `gpuq`. The broker ships no model weights and no agent runner; configure what your machine has.
 
-Optional Linux power control uses two local Unix sockets. Set `GPU_POWER_SOCKET` to the privileged actuator's SOCK_SEQPACKET endpoint and `GPU_GAME_SOCKET` to a stream socket in a broker-owned runtime directory. Leave both unset for an unmanaged host. The broker confirms compute settings before admitting work. A foreground game runner connects, waits for `ready`, then replaces itself with the game command. Its reservation lasts until that process exits, including across broker restarts. The actuator accepts `compute`, `game` and `pulse`, acknowledges success with `ok`, and must restore safe limits independently on heartbeat loss.
+Optional [Linux power profiles](docs/CONFIG.md#power-profiles) let a local controller confirm hardware settings before admission. Foreground processes can hold an exclusive reservation across broker restarts. No controller is required on an unmanaged host.
 
 MCP `gpu_status` reports the reservation owner in `gpu_reservations` or `runtime_maintenance`. The CLI exposes both under `gpu status` → `admission`. A safety fallback preserves exclusive ownership until exit and confirmed restoration. The existing runtime maintenance API is for tools that need exclusive hardware access. Ordinary clients use their normal leases or queue jobs.
 
