@@ -7,6 +7,7 @@ import time
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 from fastapi import HTTPException
 
@@ -426,6 +427,18 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.queue.job(follow["id"])["state"], "running")
         self.assertEqual(self.broker.reserve_calls, reservations)
         self.assertNotIn(SESS_A, self.queue.holds)
+
+    async def test_held_cards_need_power_confirmation_before_reuse(self):
+        job = await self.submit(session_id=SESS_A, hold="3m")
+        await self.settle()
+        self.runner.finish(self.unit_of(job["id"]), 0)
+        await self.settle()
+        self.broker.power = AsyncMock()
+        self.broker.power.compute.side_effect = HTTPException(503, {"code": "gpu_power_unavailable"})
+        follow = await self.submit(session_id=SESS_A)
+        await self.settle()
+        self.assertEqual(self.queue.job(follow["id"])["state"], "queued")
+        self.assertFalse(self.broker.reservations)
 
     async def test_hold_yields_to_another_sessions_equal_job_and_to_llm(self):
         job = await self.submit(session_id=SESS_A, gpus=2)

@@ -48,6 +48,7 @@ import card_share
 import inventory
 from resources import Policy
 import agent_units
+import power
 import config_loader
 import metrics as metrics_module
 import usage_log as usage_module
@@ -195,6 +196,7 @@ class RuntimeMaintenanceRenewal(BaseModel):
 
 
 class Broker:
+    power = None
     gpu_index = 0
     gpu_indices = (0,)
     gpu_selector = "0"
@@ -1040,6 +1042,8 @@ class Broker:
         if self.__dict__.get("card_schema_ready"):
             return
         columns = {row["name"] for row in self.db.execute("PRAGMA table_info(photo_gpu_reservations)").fetchall()}
+        if "runner" not in columns:
+            self.db.execute("ALTER TABLE photo_gpu_reservations ADD COLUMN runner TEXT")
         if "gpus" not in columns:
             self.db.execute("ALTER TABLE photo_gpu_reservations ADD COLUMN gpus TEXT")
         if "vram_mb" not in columns:
@@ -1060,13 +1064,16 @@ class Broker:
         item["gpus"] = sorted(int(value) for value in json.loads(raw)) if raw else sorted(self.gpu_indices)
         item["vram_mb"] = item.get("vram_mb")
         item["shareable"] = bool(item.get("shareable"))
+        if item.get("runner"):
+            item["expires"] = None
         return item
 
     def _full_reservation(self, item):
         return set(self.gpu_indices) <= set(item["gpus"])
 
     def _active_photo_reservations(self):
-        rows = self.db.execute("SELECT * FROM photo_gpu_reservations WHERE state IN ('starting','active') AND expires>? ORDER BY created,rowid", (time.time(),)).fetchall()
+        self._ensure_card_schema()
+        rows = self.db.execute("SELECT * FROM photo_gpu_reservations WHERE state IN ('starting','active') AND (expires>? OR runner IS NOT NULL) ORDER BY created,rowid", (time.time(),)).fetchall()
         return [self._reservation_item(row) for row in rows]
 
     def _active_photo_reservation(self):
@@ -1267,6 +1274,8 @@ class Broker:
             batches = self._active_batch_ids()
             if jobs or leases or batches or self.calls or self.inference_reservations or self.agent_tasks:
                 raise HTTPException(409, {"code": "runtime_maintenance_busy", "reason": "broker_work_active", "active_jobs": jobs, "active_leases": [row["id"] for row in leases], "active_batches": batches, "active_requests": len(self.calls), "reserved_requests": len(self.inference_reservations), "active_agent_tasks": list(self.agent_tasks)})
+            if self.power:
+                await self.power.enter_maintenance()
             self.db.execute("INSERT INTO runtime_maintenance_reservations(id,owner,expires,state,created,updated) VALUES(?,?,?,?,?,?)", (maintenance_id, owner, now + ttl_seconds, "active", now, now))
             self.draining = True
             self.drain_owner = self.runtime_maintenance_drain_owner(maintenance_id)
@@ -1298,6 +1307,8 @@ class Broker:
                 raise HTTPException(404, {"code": "runtime_maintenance_not_found"})
             if row["state"] != "active":
                 return {"maintenance_id": maintenance_id, "state": row["state"]}
+            if self.power:
+                await self.power.leave_maintenance()
             self.db.execute("UPDATE runtime_maintenance_reservations SET state='released',updated=? WHERE id=? AND state='active'", (time.time(), maintenance_id))
             self._invalidate_runtime_model_state()
             self._restore_drain_owner(self.runtime_maintenance_drain_owner(maintenance_id))
@@ -1358,7 +1369,7 @@ class Broker:
     def _expire_photo_reservation(self):
         now = time.time()
         self._ensure_card_schema()
-        rows = self.db.execute("SELECT id FROM photo_gpu_reservations WHERE state IN ('starting','active') AND expires<=?", (now,)).fetchall()
+        rows = self.db.execute("SELECT id FROM photo_gpu_reservations WHERE state IN ('starting','active') AND runner IS NULL AND expires<=?", (now,)).fetchall()
         preempted = self.db.execute("SELECT id FROM photo_gpu_reservations WHERE state IN ('starting','active') AND preempt_at IS NOT NULL AND preempt_at<=? AND expires>?", (now, now)).fetchall()
         for row in preempted:
             self.db.execute("UPDATE photo_gpu_reservations SET state='preempted',updated=? WHERE id=? AND state IN ('starting','active')", (now, row["id"]))
@@ -1521,7 +1532,7 @@ class Broker:
                 if drain[card].get("reservation_waiter") == reservation_id:
                     del drain[card]
 
-    async def reserve_photo_gpu_once(self, owner, ttl_seconds=900, reservation_id=None, min_available_ram_gb=None, ram_wait_seconds=0, gpus=None, vram_mb=None, shareable=False, reservation_class="normal"):
+    async def reserve_photo_gpu_once(self, owner, ttl_seconds=900, reservation_id=None, min_available_ram_gb=None, ram_wait_seconds=0, gpus=None, vram_mb=None, shareable=False, reservation_class="normal", runner=None):
         gpus = self.normalize_reservation_gpus(gpus)
         shareable = bool(shareable)
         if shareable and not vram_mb:
@@ -1541,6 +1552,7 @@ class Broker:
             self._expire_photo_reservation()
             self._expire_runtime_maintenance()
             prior = self.db.execute("SELECT * FROM photo_gpu_reservations WHERE id=?", (reservation_id,)).fetchone()
+            self._require_manual_reservation(prior)
             prior_item = self._reservation_item(prior) if prior is not None else None
             if prior is not None:
                 if prior["owner"] != owner:
@@ -1600,7 +1612,7 @@ class Broker:
             if busy:
                 raise HTTPException(409, {"code": "gpu_admission_busy", **busy})
             if full:
-                self.db.execute("INSERT INTO photo_gpu_reservations(id,owner,expires,state,created,updated,vram_mb,shareable) VALUES(?,?,?,?,?,?,?,?)", (reservation_id, owner, now + starting_ttl, "starting", now, now, vram_mb, int(shareable)))
+                self.db.execute("INSERT INTO photo_gpu_reservations(id,owner,expires,state,created,updated,vram_mb,shareable,runner) VALUES(?,?,?,?,?,?,?,?,?)", (reservation_id, owner, now + starting_ttl, "starting", now, now, vram_mb, int(shareable), runner))
                 self.draining = True
                 self.drain_owner = reservation_id
                 self.model_state = "draining"
@@ -1642,6 +1654,12 @@ class Broker:
         return result
 
     async def _activate_photo_reservation(self, reservation_id, owner, ttl_seconds):
+        if self.power:
+            try:
+                await self.power.compute()
+            except BaseException:
+                await self.release_photo_gpu(reservation_id, failed=True)
+                raise
         async with self.lock:
             row = self.db.execute("SELECT * FROM photo_gpu_reservations WHERE id=?", (reservation_id,)).fetchone()
             item = self._reservation_item(row) if row is not None else None
@@ -1654,11 +1672,16 @@ class Broker:
             result.update(vram_mb=item["vram_mb"], shareable=item["shareable"])
         return result
 
+    def _require_manual_reservation(self, row):
+        if row and dict(row).get("runner") and row["state"] in ("starting", "active"):
+            raise HTTPException(409, {"code": "runner_owns_reservation"})
+
     async def renew_photo_gpu(self, reservation_id, ttl_seconds=900):
         async with self.lock:
             self._expire_photo_reservation()
             self._expire_runtime_maintenance()
             row = self.db.execute("SELECT * FROM photo_gpu_reservations WHERE id=?", (reservation_id,)).fetchone()
+            self._require_manual_reservation(row)
             if row is not None and (row["state"] == "preempted" or (row["state"] == "active" and row["preempt_at"])):
                 raise HTTPException(409, {"code": "reservation_preempted", "reservation_id": reservation_id, "state": row["state"], "release_by": row["preempt_at"], "requested_by": row["preempted_by"],
                                           "message": "stop GPU work and release the reservation before release_by; after that the broker takes the cards back"})
@@ -1687,10 +1710,14 @@ class Broker:
         entry = releasing.setdefault(item["id"], {"owner": item["owner"], "gpus": set()})
         entry["gpus"].update(gpus)
 
-    async def release_photo_gpu(self, reservation_id, failed=False, owner=None):
+    async def release_photo_gpu(self, reservation_id, failed=False, owner=None, runner_exit=False):
+        if runner_exit:
+            await self._refresh_after_release()
         refresh_task = None
         async with self.lock:
             row = self.db.execute("SELECT * FROM photo_gpu_reservations WHERE id=?", (reservation_id,)).fetchone()
+            if not runner_exit and not failed:
+                self._require_manual_reservation(row)
             if row is None:
                 raise HTTPException(404, {"code": "photo_gpu_reservation_not_found"})
             if owner is not None and row["owner"] != owner:
@@ -1709,6 +1736,11 @@ class Broker:
                 getattr(self, "photo_ram_requirements", {}).pop(reservation_id, None)
                 getattr(self, "photo_ram_waiting", set()).discard(reservation_id)
                 getattr(self, "share_admissions", {}).pop(reservation_id, None)
+                if runner_exit:
+                    self.power.session = None
+                    self._restore_drain_owner(reservation_id)
+                    self.revise_budget()
+                    return {"reservation_id": reservation_id, "state": state}
                 if held:
                     if not full:
                         self._mark_cards_releasing(item, item["gpus"])
@@ -1726,6 +1758,7 @@ class Broker:
         async with self.lock:
             self._expire_photo_reservation()
             row = self.db.execute("SELECT * FROM photo_gpu_reservations WHERE id=?", (reservation_id,)).fetchone()
+            self._require_manual_reservation(row)
             if row is None:
                 raise HTTPException(404, {"code": "photo_gpu_reservation_not_found"})
             if owner is not None and row["owner"] != owner:
@@ -1747,18 +1780,19 @@ class Broker:
         await asyncio.shield(refresh_task)
         return {"reservation_id": reservation_id, "owner": item["owner"], "state": item["state"], "gpus": remaining, "released_gpus": gpus, "expires_at": item["expires"]}
 
+    async def _refresh_after_release(self):
+        previous_sample = getattr(self, "external_sample_task", None)
+        if previous_sample is not None and not previous_sample.done():
+            with contextlib.suppress(Exception):
+                await asyncio.shield(previous_sample)
+        await self.sample_external()
+
     async def _finish_photo_gpu_release(self, reservation_id):
         try:
             admission_finished = getattr(self, "photo_admission_events", {}).get(reservation_id)
             if admission_finished is not None:
                 await admission_finished.wait()
-            previous_sample = getattr(self, "external_sample_task", None)
-            if previous_sample is not None and not previous_sample.done():
-                try:
-                    await asyncio.shield(previous_sample)
-                except Exception:
-                    pass
-            await self.sample_external()
+            await self._refresh_after_release()
         finally:
             async with self.lock:
                 self._restore_drain_owner(reservation_id)
@@ -1986,6 +2020,8 @@ class Broker:
             external = await self.observe_external()
             self.runtime_gpu_baseline[name] = {"used_bytes": snapshot["used_bytes"], "external_memory_bytes": int(external["external_memory_bytes"]), "gpus": model_gpus} if snapshot and external.get("available") else None
             label = self.config["container_runtime"]["managed_label"]
+            if self.power:
+                await self.power.compute()
             container = await self.docker.start_spec(name, {**spec, "gpu_device": model_gpus[0] if len(model_gpus) == 1 else model_gpus}, label)
             if (container.get("State") or {}).get("Status") != "running":
                 self.model_state = "error"
@@ -2001,6 +2037,8 @@ class Broker:
         if getattr(self, "active_model", None) == name:
             self.active_model = None
         self.model_state = "idle"
+        if self.power and not self.power.session:
+            await self.power.compute()
         return {**model, "replicas": 0, "ready_replicas": 0, "stop_result": result}
 
     async def probe_model_ready(self, model_name, container):
@@ -3157,6 +3195,8 @@ class Broker:
                     self.check_model_capacity(model, await self.status())
                 finally:
                     self.scope_override = None
+            if self.power and model.get("replicas"):
+                await self.power.compute()
             lease_id = spec.request_id or uuid.uuid4().hex
             if spec.request_id and self.db.execute("SELECT id FROM leases WHERE id=?", (lease_id,)).fetchone() is not None:
                 raise HTTPException(409, {"code": "lease_request_id_already_used", "request_id": lease_id})
@@ -5055,7 +5095,7 @@ async def gpu_metrics(hours: float = 24):
 
 @mcp.tool()
 async def gpu_status():
-    """Show live models, engine limits, GPU memory and reservations, agents, queue and requests. Before dispatch check model.context_grants. On resident profiles with window growth, additional_agent_slots, additional_compact_agent_slots and additional_request_slots give alternative counts of default agents, short agents and minimum one-shot requests sharing the same seats. Larger windows and queue priority affect admission."""
+    """Show live models, engine limits, GPU memory and reservations, agents, queue and requests. When service_state is draining, check gpu_reservations and runtime_maintenance. Games and maintenance reserve the cards automatically. Wait for release or use the queue. Check model.context_grants. On resident profiles with window growth, additional_agent_slots, additional_compact_agent_slots and additional_request_slots give alternative counts of default agents, short agents and minimum one-shot requests sharing the same seats. Larger windows and queue priority affect admission."""
     status = await broker.status()
     name = broker.primary_model_name()
     model = next((item for item in status["models"] if item["name"] == name), None)
@@ -5079,6 +5119,7 @@ async def gpu_status():
         agents.append({"id": row["id"], "owner": row["owner"], "task": row["task_summary"], "status": broker.public_job_state(row["state"]), "context_tokens": row["context_length"], "context_mode": row["context_mode"], "updated": row["updated"], "workspace": row["workspace"], "progress": row["progress"], "error": row["error"], "cpu_state": "running" if row["state"] in ("starting", "running", "acquiring") else row["state"], "active_inference_requests": len(requests), "inference_state": "active" if requests else "idle", "seat": broker.seat_state(row["lease_id"])})
     return {
         "service_state": "draining" if broker.draining else model_state,
+        "runtime_maintenance": status["admission"]["runtime_maintenance"],
         "mcp": {"available": True, "path": "/mcp"},
         "agent_runner": broker.config.get("agent_runner", "none"),
         "docker": {"available": status["runtime"]["available"], "runtime": status["runtime"]["distribution"]},
@@ -5249,13 +5290,14 @@ async def gpu_queue_policy(patch: dict | None = None):
 
 @asynccontextmanager
 async def lifespan(app):
+    broker.power = power.configured(broker)
     await broker.start()
     await batch_manager.recover()
     await job_queue.start()
     monitor_task = asyncio.create_task(broker.monitor_external())
     metrics_task = asyncio.create_task(broker.monitor_metrics())
     try:
-        async with mcp.session_manager.run():
+        async with power.profiles(broker), mcp.session_manager.run():
             yield
     finally:
         monitor_task.cancel()
