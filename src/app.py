@@ -423,7 +423,7 @@ class Broker:
             return None
         limits = {"max-model-len": ceiling, "max-num-seqs": seats}
         pool = self.window_pool(name, pool)
-        return {"default": self.session_default_window(limits, pool), "largest": self.ledger_largest(ceiling, pool), "pool": pool}
+        return {"default": self.session_default_window(limits, pool, name), "largest": self.ledger_largest(ceiling, pool), "pool": pool}
 
     def model_public_info(self, name):
         spec = ((self.config.get("container_runtime") or {}).get("models") or {}).get(name) or {}
@@ -2422,8 +2422,8 @@ class Broker:
         start = min(ceiling, max(2048, self.ledger_round(int(prompt_estimate or 0) + self.growth_knob("context_start_extra_tokens"))))
         return {"guarantee": guarantee, "ceiling": ceiling, "start": start, "largest": self.ledger_floor(int(largest)), "explicit": explicit}
 
-    def session_growth_profile(self, limits, pool, prompt_tokens):
-        ceiling = self.ledger_floor(self.session_default_window(limits, pool))
+    def session_growth_profile(self, limits, pool, prompt_tokens, model=None):
+        ceiling = self.ledger_floor(self.session_default_window(limits, pool, model))
         guarantee = min(ceiling, self.ledger_round(self.growth_knob("session_guarantee_tokens")))
         start = min(ceiling, max(guarantee, self.ledger_round(int(prompt_tokens) + self.growth_knob("context_start_extra_tokens"))))
         return {"guarantee": guarantee, "ceiling": ceiling, "start": start, "largest": ceiling, "explicit": True}
@@ -2666,8 +2666,9 @@ class Broker:
             self.seats[row["seat"]] = seat
             self.event(row["lease_id"], "SEAT_RESTORED", seat=row["seat"], window=seat["window"], guarantee=seat.get("guarantee"))
 
-    def session_default_window(self, limits, kv_capacity):
-        configured = self.config.get("session_default_context_tokens")
+    def session_default_window(self, limits, kv_capacity, model=None):
+        spec = ((self.config.get("container_runtime") or {}).get("models") or {}).get(model) or {}
+        configured = spec.get("session_default_context_tokens") or self.config.get("session_default_context_tokens")
         if configured:
             window = int(configured)
         else:
@@ -2681,7 +2682,7 @@ class Broker:
         elif lease["context_mode"] == "fixed" and lease["context_length"]:
             window = int(lease["context_length"])
         else:
-            window = self.session_default_window(limits, kv_capacity)
+            window = self.session_default_window(limits, kv_capacity, lease["model_name"])
         largest = self.ledger_largest(limits["max-model-len"], kv_capacity)
         if window < 2048 or window > largest:
             raise HTTPException(409, {"code": "context_window_unavailable", "reason": "context_window_unavailable", "requested": {"context_tokens": window}, "available": {"min_context_tokens": 2048, "max_context_tokens": largest, "kv_pool_tokens": int(kv_capacity)}, "limiting_factor": "context_pool_size", "retryable": False, "alternatives": [{"context_tokens": largest}]})
@@ -2966,7 +2967,7 @@ class Broker:
         requested_window = (counted or {}).get("seat_window")
         growth = self.agent_growth.get(lease_id) if ledger and agent_seat and seat == lease_id and self.growth_on() else None
         if growth is None and ledger and held is None and not agent_seat and requested_window is None and body.get("tools") and not (lease["context_mode"] == "fixed" and lease["context_length"]) and self.growth_on():
-            growth = self.session_growth_profile(limits, self.window_pool(lease["model_name"], kv_capacity), prompt_tokens)
+            growth = self.session_growth_profile(limits, self.window_pool(lease["model_name"], kv_capacity), prompt_tokens, lease["model_name"])
         if growth is not None and held is None and not growth.get("explicit", True) and prompt_tokens + self.growth_knob("context_headroom_tokens") > int(growth["ceiling"]):
             growth = dict(growth, ceiling=min(int(growth.get("largest") or growth["ceiling"]), self.ledger_round(prompt_tokens + self.growth_knob("context_headroom_tokens"))))
         if ledger:

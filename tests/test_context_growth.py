@@ -383,6 +383,15 @@ class GrowthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(exc.status_code, 400)
         self.assertEqual(exc.detail["code"], "context_length_exceeded")
 
+    async def test_a_model_can_set_its_own_session_window(self):
+        broker = self.grow_broker(session_default_context_tokens=199680)
+        lease_id = self.lease(broker, "owner")
+        model = broker.lease(lease_id)["model_name"]
+        broker.container_spec(model)["session_default_context_tokens"] = 256 * K
+        self.assertEqual(broker.session_default_window({"max-model-len": 1024 * K, "max-num-seqs": 1}, 1024 * K, model), 256 * K)
+        await self.turn(broker, lease_id, 10 * K)
+        self.assertEqual(broker.seats[lease_id]["ceiling"], 256 * K)
+
     async def test_seven_default_agents_run_beside_a_direct_tool_session(self):
         broker = self.grow_broker(session_default_context_tokens=199680)
         del broker.config["agent_guarantee_tokens"]
