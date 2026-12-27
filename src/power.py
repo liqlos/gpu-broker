@@ -34,7 +34,7 @@ class PowerManager:
 
     def exchange(self, command):
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
-            client.settimeout(3)
+            client.settimeout(10 if command == "game" else 3)
             client.connect(self.actuator)
             client.sendall(command.encode())
             if client.recv(64) != b"ok":
