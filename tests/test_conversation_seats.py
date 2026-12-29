@@ -68,12 +68,41 @@ class SeatTests(unittest.IsolatedAsyncioTestCase):
             await self.pause(broker, f"lease-{index}")
         self.assertEqual(len(broker.seats), n)
 
+    async def test_switch_releases_only_idle_unpinned_seats_of_evicted_model(self):
+        broker = self.make()
+        await self.fill(broker, 3)
+        model = broker.seats["lease-0"]["model"]
+        broker.seats["lease-1"]["pinned"] = True
+        broker.seats["lease-2"]["inflight"] = 1
+        broker.active_leases = MagicMock(return_value=[])
+        broker.configured_models = MagicMock(return_value=[model, "other"])
+        broker.model = AsyncMock(return_value={"replicas": 0})
+        await broker.evict_other_models("other")
+        self.assertNotIn("lease-0", broker.seats)
+        self.assertIn("lease-1", broker.seats)
+        self.assertIn("lease-2", broker.seats)
+
     async def blocked(self, broker, lease_id, counted):
         with self.assertRaises(HTTPException) as caught:
             await broker.reserve_inference(lease_id, dict(BODY), "chat/completions", counted=counted)
         self.assertEqual(caught.exception.status_code, 409)
         self.assertEqual(caught.exception.detail["limiting_factor"], "conversation_seats")
         self.assertTrue(caught.exception.detail["retryable"])
+
+    async def test_single_slot_hands_off_idle_chat_to_agent_without_reclaiming_busy_or_pinned_seats(self):
+        broker = self.make(seats=1)
+        await self.fill(broker, 1)
+        seat = broker.seats["lease-0"]
+        model = seat["model"]
+        broker.container_spec(model)["backend"] = "openai"
+        seat["inflight"] = 1
+        self.assertTrue(broker.seat_blocked("child", "ticket", 1, time.monotonic(), model=model))
+        seat["inflight"] = 0
+        seat["pinned"] = True
+        self.assertTrue(broker.seat_blocked("child", "ticket", 1, time.monotonic(), model=model))
+        seat["pinned"] = False
+        self.assertFalse(broker.seat_blocked("child", "ticket", 1, time.monotonic(), model=model))
+        self.assertNotIn("lease-0", broker.seats)
 
     async def test_an_agent_starts_only_once_it_holds_a_seat(self):
         broker = self.make(seats=2)

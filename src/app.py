@@ -453,6 +453,10 @@ class Broker:
                     continue
                 if any(lease["model_name"] == other for lease in self.active_leases()):
                     continue
+                async with self.lock:
+                    for key, seat in list(self.seats.items()):
+                        if seat["model"] == other and not seat.get("pinned"):
+                            self.seat_drop_idle(key)
                 loaded = await self.model(other)
                 if loaded.get("replicas"):
                     self.model_state = "unloading"
@@ -2860,6 +2864,11 @@ class Broker:
                     break
                 if not self.guarantee_short(item.get("budget"), pool, model, expands):
                     break
+        if head == ticket and cap == 1 and model and self.seats and self.container_spec(model)["backend"] == "openai":
+            for other, seat in list(self.seats.items()):
+                if seat["model"] == model and not seat.get("pinned"):
+                    self.seat_drop_idle(other)
+            short = (exact or not front) and self.guarantee_short(budget, pool, model, growing)
         if len(self.seats) >= cap or head != ticket or short:
             return True
         if self.seat_short(tokens, pool, model):
