@@ -118,6 +118,7 @@ class DirectRuntimeTests(unittest.IsolatedAsyncioTestCase):
         broker.evaluate_external_pressure = AsyncMock()
         broker.model = AsyncMock(return_value={"id": "qwen3.8-27b", "name": "qwen3.8-27b", "replicas": 1, "ready_replicas": 1, "backend_parameters": ["--max-model-len=2048", "--max-num-seqs=4"]})
         broker.status = AsyncMock(return_value={"capacity_estimate": [{"external_reserve_satisfied": True}], "windows_gpu": {"available": True}})
+        broker.measure_capacity = AsyncMock(return_value={"capacity_estimate": [{"external_reserve_satisfied": True}], "windows_gpu": {"available": True}})
         broker.route = AsyncMock(return_value={"base_url": "http://127.0.0.1:8000"})
         broker.kv_capacity_tokens = AsyncMock(return_value=100)
         return broker
@@ -161,7 +162,7 @@ class DirectRuntimeTests(unittest.IsolatedAsyncioTestCase):
         broker.pressure_telemetry_available = True
         lease = await broker.acquire(LeaseRequest(owner="Codex", kind="agent", model_name="qwen3.8-27b", context_length=2048))
         self.assertEqual(lease["state"], "active")
-        broker.status.assert_not_awaited()
+        broker.measure_capacity.assert_not_awaited()
         broker.evaluate_external_pressure.assert_not_awaited()
 
     async def test_concurrent_requests_atomically_reserve_measured_kv_tokens(self):
@@ -1074,7 +1075,7 @@ class GPUCollectorDiagnosticsTests(unittest.TestCase):
     def run_stub(self, apps, pmon="", managed="", smi_returncode=0, smi_stderr=""):
         from types import SimpleNamespace
 
-        def run(argv, **kwargs):
+        def run(argv, timeout):
             if argv[0].endswith("docker"):
                 return SimpleNamespace(returncode=0, stdout=managed, stderr="")
             if argv[1] == "pmon":
@@ -1085,7 +1086,7 @@ class GPUCollectorDiagnosticsTests(unittest.TestCase):
 
     def test_no_compute_processes_means_zero_external_memory(self):
         from unittest.mock import patch
-        with patch.object(broker_module.subprocess, "run", self.run_stub("")):
+        with patch.object(broker_module.children, "run", self.run_stub("")):
             sample = self.broker.external_gpu()
         self.assertTrue(sample["available"])
         self.assertEqual(sample["external_memory_bytes"], 0)
@@ -1105,7 +1106,7 @@ class GPUCollectorDiagnosticsTests(unittest.TestCase):
         for result, expected in cases:
             with self.subTest(expected=expected):
                 kwargs = {"side_effect": result} if callable(result) or isinstance(result, Exception) else {"return_value": result}
-                with patch.object(broker_module.subprocess, "run", **kwargs):
+                with patch.object(broker_module.children, "run", **kwargs):
                     sample = self.broker.external_gpu()
                 self.assertFalse(sample["available"])
                 self.assertNotIn("external_memory_bytes", sample)
@@ -1113,7 +1114,7 @@ class GPUCollectorDiagnosticsTests(unittest.TestCase):
 
     def test_failed_collection_remains_unknown_and_survives_recovery(self):
         from unittest.mock import patch
-        with patch.object(broker_module.subprocess, "run", self.run_stub("", smi_returncode=9, smi_stderr="no devices")):
+        with patch.object(broker_module.children, "run", self.run_stub("", smi_returncode=9, smi_stderr="no devices")):
             sample = self.broker.external_gpu()
         self.assertFalse(sample["available"])
         self.broker.record_external_sample({**sample, "collector_duration_ms": 1250})
@@ -1132,7 +1133,7 @@ class GPUCollectorDiagnosticsTests(unittest.TestCase):
         from unittest.mock import patch
         managed_id = "a" * 64
         apps = "4001, /usr/bin/other, 128\n4002, engine-serve, 22000\n4003, /usr/bin/small, 8\n4004, /usr/bin/unknown, [N/A]\n"
-        with patch.object(broker_module.subprocess, "run", self.run_stub(apps, managed=managed_id + "\n")), \
+        with patch.object(broker_module.children, "run", self.run_stub(apps, managed=managed_id + "\n")), \
                 patch.object(Broker, "process_container_id", staticmethod(lambda pid: managed_id if pid == 4002 else None)), \
                 patch.object(Broker, "process_name", staticmethod(lambda pid, reported: Path(reported).name)):
             sample = self.broker.external_gpu()
@@ -1144,7 +1145,7 @@ class GPUCollectorDiagnosticsTests(unittest.TestCase):
         from unittest.mock import patch
         managed_id = "b" * 64
         pmon = "# gpu pid type sm mem enc dec jpg ofa command\n# Idx # C/G % % % % % % name\n    0    5000   C+G      2      0     15      -      -      -    sunshine\n    0    5001     C     90     40      -      -      -      -    engine-serve\n    0    5002     G      -      -      -      -      -      -    Xwayland\n"
-        with patch.object(broker_module.subprocess, "run", self.run_stub("", pmon=pmon, managed=managed_id + "\n")), \
+        with patch.object(broker_module.children, "run", self.run_stub("", pmon=pmon, managed=managed_id + "\n")), \
                 patch.object(Broker, "process_container_id", staticmethod(lambda pid: managed_id if pid == 5001 else None)), \
                 patch.object(Broker, "process_name", staticmethod(lambda pid, reported: reported)):
             sample = self.broker.external_gpu()

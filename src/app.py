@@ -45,7 +45,9 @@ from docker_runtime import DockerRuntime, DockerRuntimeError
 from batch import BatchManager
 from gpu_queue import GpuQueue
 import card_share
+import children
 import inventory
+from shared import Shared, off_loop
 from resources import Policy
 import agent_units
 import power
@@ -285,6 +287,7 @@ class Broker:
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS agent_jobs_idempotency_key ON agent_jobs(idempotency_key) WHERE idempotency_key IS NOT NULL")
         storage.stamp_schema_version(self.db)
         self.metrics = metrics_module.MetricsStore(self.db)
+        self.note_background("database", storage.database_problems(self.db))
         self.metric_slot_previous = {}
         self.speed = metrics_module.SpeedMeter()
         self.lock = asyncio.Lock()
@@ -354,6 +357,13 @@ class Broker:
         self.docker_available = False
         self.runtime_error = None
         self.runtime_gpu_baseline = {}
+
+    @property
+    def shared(self):
+        shared = self.__dict__.get("_shared")
+        if shared is None:
+            shared = self.__dict__["_shared"] = Shared()
+        return shared
 
     def uses_docker(self):
         return getattr(self, "config", {}).get("runtime_backend") == "docker"
@@ -446,7 +456,13 @@ class Broker:
         value = spec.get(key)
         return default if value is None else value
 
+    def known_idle(self, name):
+        cached = self.known_container(name)
+        return cached is not None and not self.model_view(name, cached[1])["replicas"]
+
     async def evict_other_models(self, keep):
+        if self.serving_model(keep) and all(self.known_idle(other) for other in self.configured_models() if other != keep):
+            return
         async with self.model_start_lock:
             for other in self.configured_models():
                 if other == keep:
@@ -500,6 +516,7 @@ class Broker:
     async def gpu_memory_snapshot(self, gpus=None):
         gpus = list(gpus) if gpus else self.scope_gpus()
         try:
+            children.refuse_while_hanging("nvidia-smi")
             process = await asyncio.create_subprocess_exec(
                 "nvidia-smi",
                 "-i",
@@ -510,10 +527,8 @@ class Broker:
                 stderr=asyncio.subprocess.STDOUT,
             )
             try:
-                output, _ = await asyncio.wait_for(process.communicate(), timeout=8)
+                output, _ = await children.communicate(process, "nvidia-smi", 8)
             except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
                 raise TimeoutError("nvidia-smi timed out")
             text = output.decode("utf-8", "replace").strip()
             if process.returncode:
@@ -523,20 +538,23 @@ class Broker:
                 self.runtime_gpu_error = f"Expected {len(gpus)} GPU rows from nvidia-smi, received {len(rows)}"
                 return None
             names, total_bytes, used_bytes, min_free = [], 0, 0, None
-            self.gpu_free_by_index = {}
+            free_by_index = {}
             for position, row in enumerate(rows):
                 name, total, used = [item.strip() for item in row.split(",", 2)]
                 names.append(name)
                 total_bytes += int(total) * 1024 * 1024
                 used_bytes += int(used) * 1024 * 1024
                 free = max(0, int(total) - int(used)) * 1024 * 1024
-                self.gpu_free_by_index[gpus[position]] = free
+                free_by_index[gpus[position]] = free
                 min_free = free if min_free is None else min(min_free, free)
+            self.gpu_free_by_index = free_by_index
             self.gpu_min_free_bytes = min_free
             name = " + ".join(names)
             self.runtime_gpu_error = None
-            return {"name": name, "total_bytes": total_bytes, "used_bytes": used_bytes, "free_bytes": max(0, total_bytes - used_bytes)}
-        except (OSError, TimeoutError, DockerRuntimeError, ValueError) as exc:
+            snapshot = {"name": name, "total_bytes": total_bytes, "used_bytes": used_bytes, "free_bytes": max(0, total_bytes - used_bytes), "free_by_index": free_by_index}
+            self.__dict__.setdefault("gpu_memory_known", {})[tuple(gpus)] = (time.monotonic(), snapshot)
+            return snapshot
+        except (OSError, TimeoutError, RuntimeError, ValueError) as exc:
             self.runtime_gpu_error = str(exc)[:1000]
             return None
 
@@ -826,22 +844,43 @@ class Broker:
             return
         self.usage_emit("engine", usage_module.engine_snapshot_record(name, stats, entry))
 
+    def note_background(self, name, error):
+        failures = self.__dict__.setdefault("background_failures", {})
+        previous = failures.get(name)
+        if error is None:
+            if failures.pop(name, None):
+                print(f"Background work recovered: {name}", file=sys.stderr, flush=True)
+            return
+        failures[name] = {"error": error[:1000], "since": previous["since"] if previous else time.time(), "count": previous["count"] + 1 if previous else 1}
+        if previous is None or previous["error"] != error[:1000]:
+            print(f"Background work failed: {name}: {error[:1000]}", file=sys.stderr, flush=True)
+
+    @contextlib.contextmanager
+    def background(self, name):
+        try:
+            yield
+        except Exception as exc:
+            self.note_background(name, f"{type(exc).__name__}: {exc}")
+        else:
+            self.note_background(name, None)
+
     async def monitor_metrics(self):
         interval = float(self.config.get("metrics_interval_seconds", 5))
         if interval <= 0:
             return
-        last_rollup = 0.0
+        last_rollup = None
         last_snapshot = 0.0
         while True:
             if time.monotonic() - last_snapshot >= float(self.config.get("usage_snapshot_seconds", 60)):
                 last_snapshot = time.monotonic()
-                with contextlib.suppress(Exception):
+                with self.background("engine_snapshot"):
                     await self.sample_engine_snapshot()
-            with contextlib.suppress(Exception):
+            with self.background("metrics_sample"):
                 await self.sample_metrics_once()
-                if time.monotonic() - last_rollup >= 3600:
+            if last_rollup is None or time.monotonic() - last_rollup >= 3600:
+                last_rollup = time.monotonic()
+                with self.background("metrics_rollup"):
                     self.metrics.rollup()
-                    last_rollup = time.monotonic()
             await asyncio.sleep(interval)
 
     async def monitor_external(self):
@@ -860,7 +899,7 @@ class Broker:
                     await self.docker.info()
                     self.docker_available = True
                     self.runtime_error = None
-                    self.model_state = "idle"
+                    self.model_state = "ready" if self.model_ready else "idle"
                 except (OSError, TimeoutError, DockerRuntimeError) as exc:
                     self.runtime_error = str(exc)[:1000]
             with contextlib.suppress(Exception):
@@ -1205,7 +1244,7 @@ class Broker:
         self.ready_container_id = None
         self.model_state = "idle"
         self.docker_available = False
-        getattr(self, "model_cache", {}).clear()
+        self.forget_containers()
         getattr(self, "kv_capacity_by_instance", {}).clear()
         getattr(self, "backend_snapshots", {}).clear()
 
@@ -1927,57 +1966,78 @@ class Broker:
             rows = self.db.execute("SELECT * FROM leases WHERE state IN ('starting','active','evicting','expiring') ORDER BY created").fetchall()
         return [dict(row) for row in rows]
 
-    async def model(self, name):
+    def model_view(self, name, container):
         spec = self.container_spec(name)
         engine = engine_for(spec)
-        backend = engine.name
         parameters = spec.get("backend_parameters") or []
         if engine.fixed_limits:
             parameters = [
                 f"--max-model-len={int(spec['max_context_tokens'])}",
                 f"--max-num-seqs={int(spec['max_concurrency'])}",
             ]
-        if not hasattr(self, "model_cache"):
-            self.model_cache = {}
-            self.model_cache_ttl_seconds = 10.0
-        cached = self.model_cache.get(name)
-        now = time.monotonic()
-        if cached and now - cached[0] < self.model_cache_ttl_seconds:
-            container = cached[1]
-            running = bool(container and (container.get("State") or {}).get("Status") == "running")
-            return {"id": name, "name": name, "replicas": int(running), "ready_replicas": int(running and getattr(self, "model_ready", False) and (container or {}).get("Id") == getattr(self, "ready_container_id", None)), "backend": backend, "backend_parameters": parameters, "max_context_tokens": spec.get("max_context_tokens"), "container": container}
+        running = bool(container and (container.get("State") or {}).get("Status") == "running")
+        ready = running and getattr(self, "model_ready", False) and container.get("Id") == getattr(self, "ready_container_id", None)
+        return {"id": name, "name": name, "replicas": int(running), "ready_replicas": int(ready), "backend": engine.name, "backend_parameters": parameters, "max_context_tokens": spec.get("max_context_tokens"), "container": container}
+
+    async def read_container(self, name):
         try:
-            container = await self.docker.inspect(spec["container_name"])
-            self.docker_available = True
-            self.runtime_error = None
+            container = await self.docker.inspect(self.container_spec(name)["container_name"])
         except (OSError, TimeoutError, DockerRuntimeError) as exc:
-            self.model_cache.pop(name, None)
             self.docker_available = False
             self.runtime_error = str(exc)[:1000]
             raise
+        self.docker_available = True
+        self.runtime_error = None
+        if not self.shared.owns(("container", name)):
+            return container
         previous = self.model_cache.get(name)
         if previous and (previous[1] or {}).get("Id") != (container or {}).get("Id"):
             self.kv_capacity_by_instance.clear()
             self.model_ready = False
             self.ready_container_id = None
         self.model_cache[name] = (time.monotonic(), container)
-        running = bool(container and (container.get("State") or {}).get("Status") == "running")
-        return {"id": name, "name": name, "replicas": int(running), "ready_replicas": int(running and getattr(self, "model_ready", False) and (container or {}).get("Id") == getattr(self, "ready_container_id", None)), "backend": backend, "backend_parameters": parameters, "max_context_tokens": spec.get("max_context_tokens"), "container": container}
+        return container
+
+    def forget_containers(self, *names):
+        cache = self.__dict__.setdefault("model_cache", {})
+        if not names:
+            self.shared.forget(("artifacts",))
+        for name in names or ((self.config.get("container_runtime") or {}).get("models") or {}):
+            cache.pop(name, None)
+            self.shared.forget(("container", name), ("kv", name))
+
+    def container_ttl(self):
+        return getattr(self, "model_cache_ttl_seconds", 10.0)
+
+    async def model(self, name):
+        self.container_spec(name)
+        cached = self.__dict__.setdefault("model_cache", {}).get(name)
+        if cached and time.monotonic() - cached[0] < self.container_ttl():
+            return self.model_view(name, cached[1])
+        return self.model_view(name, await self.shared.join(("container", name), lambda: self.read_container(name)))
+
+    def known_container(self, name):
+        cached = self.__dict__.setdefault("model_cache", {}).get(name)
+        if cached is None or time.monotonic() - cached[0] >= self.container_ttl():
+            self.shared.fact(("container", name), self.container_ttl(), lambda: self.shared.join(("container", name), lambda: self.read_container(name)))
+        return cached
+
+    def serving_model(self, name):
+        cached = self.__dict__.get("model_cache", {}).get(name)
+        if not cached or not cached[1]:
+            return None
+        model = self.model_view(name, cached[1])
+        if not model["ready_replicas"]:
+            return None
+        self.known_container(name)
+        return model
+
+    async def usable_model(self, name):
+        return self.serving_model(name) or await self.model(name)
 
     async def route(self, name):
         spec = self.container_spec(name)
         return {"id": name, "backend": engine_for(spec).name, "base_url": f"http://127.0.0.1:{int(spec['host_port'])}"}
-
-    async def instances(self, model_id=None):
-        names = (self.config.get("container_runtime") or {}).get("models", {})
-        selected = [model_id] if model_id in names else list(names) if model_id is None else []
-        result = []
-        for name in selected:
-            spec = names[name]
-            container = await self.docker.inspect(spec["container_name"])
-            if container:
-                result.append({"id": name, "model_id": name, "state": (container.get("State") or {}).get("Status"), "worker_ip": "127.0.0.1", "port": spec["host_port"], "container": container})
-        return result
 
     async def missing_artifacts(self, name):
         spec = self.container_spec(name)
@@ -1986,9 +2046,8 @@ class Broker:
             report["image_present"] = bool(await self.docker.image_exists(spec["image"]))
         except Exception as exc:
             report["image_error"] = str(exc)[:300]
-        for mount in spec.get("mounts") or []:
-            if mount.get("type", "bind") == "bind" and not Path(mount["source"]).exists():
-                report["missing_mounts"].append(mount["source"])
+        sources = [mount["source"] for mount in spec.get("mounts") or [] if mount.get("type", "bind") == "bind"]
+        report["missing_mounts"] = await asyncio.to_thread(lambda: [source for source in sources if not Path(source).exists()])
         report["ready"] = report["image_present"] is not False and not report["missing_mounts"]
         return report
 
@@ -1997,6 +2056,12 @@ class Broker:
         for name in (self.config.get("container_runtime") or {}).get("models", {}):
             result[name] = await self.missing_artifacts(name)
         return result
+
+    def known_artifacts(self):
+        known = self.shared.fact(("artifacts",), float(self.config.get("artifact_check_interval_seconds", 60)), self.artifact_report)
+        reports = (known or {}).get("value") or {}
+        models = (self.config.get("container_runtime") or {}).get("models") or {}
+        return {name: reports.get(name) or {"image": spec.get("image"), "image_present": None, "missing_mounts": [], "ready": None} for name, spec in models.items()}
 
     async def require_artifacts(self, name):
         report = await self.missing_artifacts(name)
@@ -2026,7 +2091,7 @@ class Broker:
                     self.runtime_error = "; ".join(problems)
                     raise HTTPException(409, {"code": "model_requirements_unmet", "requested": {"model": name, "requires": spec_requires}, "problems": problems, "retryable": False})
             await self.require_artifacts(name)
-            self.model_cache.pop(name, None)
+            self.forget_containers(name)
             self.kv_capacity_by_instance.clear()
             self.model_state = "loading"
             self.model_ready = False
@@ -2045,7 +2110,7 @@ class Broker:
             return await self.model(name)
         self.model_state = "unloading"
         self.offload_restarts = 0
-        self.model_cache.pop(name, None)
+        self.forget_containers(name)
         self.kv_capacity_by_instance.clear()
         self.model_ready = False
         self.ready_container_id = None
@@ -2087,7 +2152,7 @@ class Broker:
     def model_gpu_pids(self, gpus, managed_only):
         selector = ",".join(map(str, gpus)) if gpus else self.gpu_selector
         managed = self.managed_container_ids() if managed_only else ()
-        result = subprocess.run(["nvidia-smi", "-i", selector, "--query-compute-apps=pid", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=6)
+        result = children.run(["nvidia-smi", "-i", selector, "--query-compute-apps=pid", "--format=csv,noheader,nounits"], 6)
         if result.returncode != 0:
             raise OSError((result.stderr or result.stdout).strip()[:300])
         pids = {int(line.strip()) for line in result.stdout.splitlines() if line.strip().isdigit()}
@@ -2097,7 +2162,7 @@ class Broker:
         spec = self.container_spec(model_name)
         self.model_ready = False
         self.ready_container_id = None
-        self.model_cache.pop(model_name, None)
+        self.forget_containers(model_name)
         self.kv_capacity_by_instance.clear()
         available = {key: detail.get(key) for key in ("card", "field", "mb")}
         limit = int(self.config.get("offload_restart_max_attempts", 3))
@@ -2132,7 +2197,8 @@ class Broker:
         deadline = time.monotonic() + (timeout or float(spec.get("start_timeout_seconds") or self.timeout))
         while time.monotonic() < deadline:
             container = await self.docker.inspect(spec["container_name"])
-            self.model_cache.pop(model_name, None)
+            self.forget_containers(model_name)
+            self.model_cache[model_name] = (time.monotonic(), container)
             running = bool(container and (container.get("State") or {}).get("Status") == "running")
             if ready and running:
                 loaded = await self.probe_model_ready(model_name, container)
@@ -2155,7 +2221,7 @@ class Broker:
     def managed_container_ids(self):
         label = (self.config.get("container_runtime") or {}).get("managed_label")
         executable = (self.config.get("container_runtime") or {}).get("executable", "/usr/bin/docker")
-        result = subprocess.run([executable, "ps", "-q", "--no-trunc", "--filter", f"label={label}=true"], capture_output=True, text=True, timeout=6)
+        result = children.run([executable, "ps", "-q", "--no-trunc", "--filter", f"label={label}=true"], 6)
         if result.returncode != 0:
             raise RuntimeError((result.stderr or result.stdout).strip()[:300] or "docker ps failed")
         return {line.strip() for line in result.stdout.splitlines() if line.strip()}
@@ -2181,7 +2247,7 @@ class Broker:
         selector = ",".join(map(str, gpus)) if gpus else self.gpu_selector
         try:
             managed = self.managed_container_ids()
-            memory_result = subprocess.run(["nvidia-smi", "-i", selector, "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=6)
+            memory_result = children.run(["nvidia-smi", "-i", selector, "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits"], 6)
             if memory_result.returncode != 0:
                 return {"available": False, "external_busy": None, "error": (memory_result.stderr or memory_result.stdout).strip()[:300], "error_code": "nvidia_smi_nonzero", "returncode": memory_result.returncode}
             mem_limit = int(self.config.get("external_process_memory_mb", 64)) * 1024 * 1024
@@ -2197,7 +2263,7 @@ class Broker:
                 memory.append({"name": parts[1], "pid": pid, "process": self.process_name(pid, parts[1]), "bytes": used})
             engine = []
             try:
-                engine_result = subprocess.run(["nvidia-smi", "pmon", "-i", selector, "-c", "1", "-s", "u"], capture_output=True, text=True, timeout=6)
+                engine_result = children.run(["nvidia-smi", "pmon", "-i", selector, "-c", "1", "-s", "u"], 6)
             except (OSError, subprocess.TimeoutExpired):
                 engine_result = None
             if engine_result is not None and engine_result.returncode == 0:
@@ -2253,41 +2319,69 @@ class Broker:
         if not getattr(self, "pressure_telemetry_available", True):
             raise self.capacity_error("telemetry_unavailable", {"operation": "inference"}, {"gpu_memory": "unknown"}, "gpu_memory_telemetry", True, [{"action": "retry_when_telemetry_is_available"}])
 
+    def known_external(self):
+        with self.external_lock:
+            snapshot = dict(self.external_snapshot)
+        sampled = snapshot.get("sampled_monotonic")
+        if not sampled or time.monotonic() - sampled > max(2.5, float(self.config.get("external_attribution_interval_seconds", 5)) * 1.5):
+            self.shared.fact(("external",), float(self.config.get("external_attribution_interval_seconds", 5)), self.sample_external)
+        return snapshot
+
+    def known_gpu_memory(self):
+        scope = tuple(self.scope_gpus())
+        known = self.__dict__.get("gpu_memory_known", {}).get(scope)
+        if known is None or time.monotonic() - known[0] > 5:
+            self.shared.fact(("gpu_memory", scope), 5, lambda: self.gpu_memory_snapshot(scope))
+        return known or (None, None)
+
+    def capacity_estimate(self, memory, external, age):
+        if not memory or not external.get("available"):
+            return []
+        budget = gpu_memory_budget(memory["total_bytes"], memory["used_bytes"], external.get("external_memory_bytes"), self.config.get("external_reserve_fraction", 0.3))
+        return [{"gpu": memory["name"], "total_bytes": memory["total_bytes"], "driver_used_bytes": memory["used_bytes"], "free_by_index": memory.get("free_by_index"), "external_process_bytes": int(external.get("external_memory_bytes") or 0), "external_reserve_bytes": budget["external_reserve_bytes"], "target_llm_budget_bytes": budget["target_llm_bytes"], "available_llm_budget_bytes": budget["available_llm_bytes"], "llm_and_system_used_bytes": budget["llm_and_system_used_bytes"], "external_reserve_satisfied": budget["target_llm_bytes"] >= budget["llm_and_system_used_bytes"], "measurement": "measured", "sample_age_seconds": age}]
+
+    async def measure_capacity(self, model_name):
+        lock = self.__dict__.setdefault("capacity_lock", asyncio.Lock())
+        async with lock:
+            previous = getattr(self, "scope_override", None)
+            self.scope_override = self.model_gpus(model_name)
+            try:
+                await self.evaluate_external_pressure()
+                external = await self.observe_external()
+                memory = await self.gpu_memory_snapshot(self.model_gpus(model_name))
+            finally:
+                self.scope_override = previous
+        return {"windows_gpu": external, "capacity_estimate": self.capacity_estimate(memory, external, 0.0)}
+
     async def status(self):
         self._expire_photo_reservation()
         self._expire_runtime_maintenance()
-        await self.evaluate_external_pressure()
-        external = await self.observe_external()
-        memory = await self.gpu_memory_snapshot()
+        now = time.monotonic()
+        external = self.known_external()
+        memory_at, memory = self.known_gpu_memory()
         model_name = self.primary_model_name()
         models = []
         instances = []
         backend_load = None
         backend_load_error = None
-        for other_name in self.configured_models():
-            if other_name != model_name:
-                with contextlib.suppress(OSError, TimeoutError, DockerRuntimeError):
-                    models.append(await self.model(other_name))
-        if model_name:
-            try:
-                current_model = await self.model(model_name)
-                models.insert(0, current_model)
-                instances = await self.instances(model_name)
-            except (OSError, TimeoutError, DockerRuntimeError):
-                models.append({"id": model_name, "name": model_name, "replicas": 0, "ready_replicas": 0, "error": self.runtime_error})
-        capacity = []
-        age = max(0.0, time.monotonic() - float(external.get("sampled_monotonic", 0))) if external.get("sampled_monotonic") else None
-        if memory and external.get("available"):
-            budget = gpu_memory_budget(memory["total_bytes"], memory["used_bytes"], external.get("external_memory_bytes"), self.config.get("external_reserve_fraction", 0.3))
-            capacity.append({"gpu": memory["name"], "total_bytes": memory["total_bytes"], "driver_used_bytes": memory["used_bytes"], "external_process_bytes": int(external.get("external_memory_bytes") or 0), "external_reserve_bytes": budget["external_reserve_bytes"], "target_llm_budget_bytes": budget["target_llm_bytes"], "available_llm_budget_bytes": budget["available_llm_bytes"], "llm_and_system_used_bytes": budget["llm_and_system_used_bytes"], "external_reserve_satisfied": budget["target_llm_bytes"] >= budget["llm_and_system_used_bytes"], "measurement": "measured", "sample_age_seconds": age})
+        for name in sorted(self.configured_models(), key=lambda item: item != model_name):
+            cached = self.known_container(name)
+            entry = self.model_view(name, cached[1] if cached else None)
+            entry["observed_age_seconds"] = round(now - cached[0], 1) if cached else None
+            if cached is None and not self.docker_available:
+                entry["error"] = self.runtime_error
+            models.append(entry)
+            if name == model_name and entry["container"]:
+                instances.append({"id": name, "model_id": name, "state": (entry["container"].get("State") or {}).get("Status"), "worker_ip": "127.0.0.1", "port": self.container_spec(name).get("host_port"), "container": entry["container"]})
+        sampled = [value for value in (external.get("sampled_monotonic"), memory_at) if value]
+        capacity = self.capacity_estimate(memory, external, round(max(0.0, now - min(sampled)), 1) if sampled else None)
         primary = next((item for item in models if item["name"] == model_name), None)
         kv_capacity = None
         if primary and primary.get("ready_replicas"):
-            try:
-                kv_capacity = await self.kv_capacity_tokens(primary)
-            except HTTPException as exc:
-                backend_load_error = exc.detail
-        artifacts = await self.artifact_report()
+            known = self.shared.fact(("kv", model_name), 5, lambda: self.kv_capacity_tokens(primary))
+            kv_capacity = known["value"] if known else getattr(self, "kv_capacity_by_model", {}).get(model_name)
+            backend_load_error = known["error"] if known else None
+        artifacts = self.known_artifacts()
         self.seat_purge(time.monotonic())
         calls = list(self.inference_reservations.values())
         rows = [dict(row) for row in self.db.execute("SELECT id,owner,workspace,lease_id,state,progress,error,context_length,task_summary,created,updated FROM agent_jobs WHERE state NOT IN ('completed','succeeded','failed','cancelled','preempted','interrupted') ORDER BY created").fetchall()]
@@ -2954,7 +3048,7 @@ class Broker:
             if counted is not None:
                 counted["prompt_tokens"] = prompt_tokens
         try:
-            model = await self.model(lease["model_name"])
+            model = await self.usable_model(lease["model_name"])
             kv_capacity = await self.kv_capacity_tokens(model)
         except (DockerRuntimeError, OSError, TimeoutError) as exc:
             raise HTTPException(503, {"code": "runtime_unavailable", "reason": "docker_control_unavailable", "requested": {"operation": "inference"}, "available": {"runtime": "temporarily_unavailable"}, "limiting_factor": "docker_control", "retryable": True, "alternatives": [{"action": "retry_after_runtime_recovers"}]}) from exc
@@ -3112,15 +3206,15 @@ class Broker:
         if not capacity.get("windows_gpu", {}).get("available"):
             raise self.capacity_error("telemetry_unavailable", {"model": model["name"]}, {"external_vram": "unknown"}, "external_vram_telemetry", True, [{"action": "retry_when_telemetry_is_available"}])
         claim = int(self.container_spec(model["name"]).get("vram_claim_bytes") or 0)
-        item = capacity.get("capacity_estimate", [None])[0]
+        item = (capacity.get("capacity_estimate") or [None])[0]
         available = item.get("available_llm_budget_bytes") if item else None
         if available is None:
             raise self.capacity_error("telemetry_unavailable", {"vram_bytes": claim}, {"available_llm_bytes": None}, "gpu_memory_telemetry", True, [{"action": "retry_when_telemetry_is_available"}])
         spec_gpus = [int(item) for item in self.container_spec(model["name"]).get("gpu_indices") or []]
         model_gpus = spec_gpus or list(self.gpu_indices)
         per_card = claim // max(1, len(model_gpus))
-        min_free = getattr(self, "gpu_min_free_bytes", None)
-        free_by_index = getattr(self, "gpu_free_by_index", None)
+        free_by_index = (item or {}).get("free_by_index") or getattr(self, "gpu_free_by_index", None)
+        min_free = min(item["free_by_index"].values()) if (item or {}).get("free_by_index") else getattr(self, "gpu_min_free_bytes", None)
         if spec_gpus and free_by_index and all(index in free_by_index for index in spec_gpus):
             min_free = min(free_by_index[index] for index in spec_gpus)
         if (len(model_gpus) > 1 or spec_gpus) and min_free is not None and min_free < per_card:
@@ -3143,9 +3237,11 @@ class Broker:
                 raise self.admission_error("agent_start", spec.model_name)
         return await self.acquire_docker(spec)
 
-    async def acquire_waiting(self, spec, timeout=900.0):
+    async def acquire_waiting(self, spec, timeout=900.0, abandoned=None):
         deadline = time.monotonic() + timeout
         while True:
+            if abandoned is not None and abandoned.is_set():
+                raise HTTPException(499, {"code": "client_disconnected"})
             changed = self.capacity_changed
             try:
                 return await self.acquire(spec)
@@ -3166,10 +3262,12 @@ class Broker:
                 prior = self.db.execute("SELECT id FROM leases WHERE id=?", (spec.request_id,)).fetchone()
                 if prior is not None:
                     raise HTTPException(409, {"code": "lease_request_id_already_used", "request_id": spec.request_id})
-        external = await self.observe_external()
-        if not external.get("available"):
-            raise self.capacity_error("telemetry_unavailable", {"operation": "agent_start"}, {"external_vram": "unknown"}, "external_vram_telemetry", True, [{"action": "retry_when_telemetry_is_available"}])
-        await self.ensure_recent_pressure()
+        serving = self.serving_model(self.canonical_model(spec.model_name))
+        if serving is None:
+            external = await self.observe_external()
+            if not external.get("available"):
+                raise self.capacity_error("telemetry_unavailable", {"operation": "agent_start"}, {"external_vram": "unknown"}, "external_vram_telemetry", True, [{"action": "retry_when_telemetry_is_available"}])
+            await self.ensure_recent_pressure()
         if self.external_pressure_active:
             raise self.capacity_error("insufficient_vram", {"operation": "agent_start"}, {"available_llm_bytes": 0}, "llm_vram_budget", True, [{"action": "wait_for_external_memory_to_be_released"}])
         model_name = self.canonical_model(spec.model_name)
@@ -3177,7 +3275,7 @@ class Broker:
         codex_models = self.config.get("codex_model_names", [])
         if not model_name or model_name not in self.config.get("managed_models", []) or (codex_models and model_name not in codex_models):
             raise HTTPException(422, {"code": "model_unavailable", "requested": {"model": model_name}, "available": {"models": codex_models}, "limiting_factor": "model_configuration", "retryable": False, "alternatives": []})
-        model = await self.model(model_name)
+        model = serving or await self.model(model_name)
         limits = self.backend_limits(model)
         if "max-num-seqs" not in limits or "max-model-len" not in limits:
             raise self.capacity_error("model_limit_unknown", {"model": model_name}, {"engine_limits": limits}, "vllm_engine_limits", False, [])
@@ -3192,6 +3290,7 @@ class Broker:
         if spec.context_mode == "remaining" and requested_agents != 1:
             raise HTTPException(422, "remaining context allocation requires exactly one agent")
         await self.evict_other_models(model_name)
+        capacity = None if model.get("replicas") else await self.measure_capacity(model_name)
         async with self.lock:
             self._expire_photo_reservation()
             self._expire_runtime_maintenance()
@@ -3211,11 +3310,7 @@ class Broker:
             if any(lease["model_name"] != model_name for lease in current):
                 raise self.capacity_error("model_in_use", {"model": model_name}, {"active_models": sorted({lease["model_name"] for lease in current})}, "single_model_runtime", True, [{"action": "wait_for_active_jobs"}])
             if not current and not model.get("replicas"):
-                self.scope_override = self.model_gpus(model_name)
-                try:
-                    self.check_model_capacity(model, await self.status())
-                finally:
-                    self.scope_override = None
+                self.check_model_capacity(model, capacity)
             if model.get("replicas"):
                 await self.prepare_gpu(self.model_gpus(model_name), warm=True)
             lease_id = spec.request_id or uuid.uuid4().hex
@@ -3227,8 +3322,12 @@ class Broker:
             self.revise_budget()
         started_model = False
         try:
-            async with self.model_start_lock:
-                model = await self.model(model_name)
+            serving = self.serving_model(model_name) is not None and not self.model_start_lock.locked()
+            if not serving:
+                await self.model_start_lock.acquire()
+            try:
+                already_serving = self.serving_model(model_name) is not None
+                model = await self.usable_model(model_name)
                 if not model.get("ready_replicas"):
                     if not model.get("replicas"):
                         started_model = True
@@ -3242,17 +3341,21 @@ class Broker:
                     async with self.lock:
                         if not self.draining:
                             self.model_state = "ready"
+            finally:
+                if not serving:
+                    self.model_start_lock.release()
             if model.get("ready_replicas"):
-                await self.ensure_recent_pressure()
+                if not already_serving:
+                    await self.ensure_recent_pressure()
                 if self.external_pressure_active:
                     raise self.capacity_error("insufficient_vram", {"model": model_name}, {"external_pressure": True}, "llm_vram_budget", True, [{"action": "wait_for_external_memory_to_be_released"}])
             else:
-                status = await self.status()
-                capacity = status["capacity_estimate"][0] if status["capacity_estimate"] else None
+                measured = await self.measure_capacity(model_name)
+                capacity = measured["capacity_estimate"][0] if measured["capacity_estimate"] else None
                 if not capacity or not capacity["external_reserve_satisfied"]:
                     raise self.capacity_error("insufficient_vram", {"model": model_name}, {"gpu_budget": capacity}, "llm_vram_budget", True, [{"action": "wait_for_external_memory_to_be_released"}])
-            external = await self.observe_external()
-            if not external.get("available"):
+            external = self.known_external() if already_serving else await self.observe_external()
+            if not already_serving and not external.get("available"):
                 raise self.capacity_error("telemetry_unavailable", {"operation": "agent_start"}, {"external_vram": "unknown"}, "external_vram_telemetry", True, [{"action": "retry_when_telemetry_is_available"}])
             kv_capacity = None
             page_tokens = None
@@ -3686,10 +3789,11 @@ class Broker:
         call_id = uuid.uuid4().hex
         self.calls[task] = {"lease_id": lease_id, "call_id": call_id, "reservation_id": reservation_id}
         try:
-            external = await self.observe_external()
-            if not external.get("available"):
-                raise self.capacity_error("telemetry_unavailable", {"operation": "inference"}, {"external_vram": "unknown"}, "external_vram_telemetry", True, [{"action": "retry_when_telemetry_is_available"}])
-            await self.ensure_recent_pressure()
+            if self.serving_model(row["model_name"]) is None:
+                external = await self.observe_external()
+                if not external.get("available"):
+                    raise self.capacity_error("telemetry_unavailable", {"operation": "inference"}, {"external_vram": "unknown"}, "external_vram_telemetry", True, [{"action": "retry_when_telemetry_is_available"}])
+                await self.ensure_recent_pressure()
             if self.external_pressure_active:
                 raise self.capacity_error("insufficient_vram", {"operation": "inference"}, {"available_llm_bytes": 0}, "llm_vram_budget", True, [{"action": "wait_for_external_memory_to_be_released"}])
             if not self.lease_accepts_model(lease_id, row["model_name"], body.get("model")):
@@ -3950,7 +4054,7 @@ class Broker:
         return context_length, context_mode, requested_context_length
 
     async def start_agent(self, owner, task_prompt, workspace, context_length=None, files=None, test_command=None, idempotency_key=None, reasoning_level=None, context_mode=None, shared_lease_id=None, temperature=None, model=None, base_ref=None, task_summary=None):
-        self.require_agent_runner()
+        await self.require_agent_runner()
         submitted = {"model": model, "context_length": None if shared_lease_id else context_length, "context_mode": None if shared_lease_id else context_mode}
         self._expire_photo_reservation()
         self._expire_runtime_maintenance()
@@ -3962,7 +4066,7 @@ class Broker:
             raise self.admission_error("agent_start", model_name)
         if not model_name or model_name not in self.config.get("managed_models", []):
             raise HTTPException(503, {"code": "model_unavailable", "requested": {"model": model_name}, "available": {}, "limiting_factor": "model_configuration", "retryable": False, "alternatives": []})
-        model = await self.model(model_name)
+        model = await self.usable_model(model_name)
         limits = self.backend_limits(model)
         model_context_limit = limits.get("max-model-len")
         context_length, context_mode, requested_context_length = self.agent_context_plan(model_name, limits, context_length, context_mode)
@@ -3975,7 +4079,7 @@ class Broker:
         if not root.is_dir() or not any(root == value or root.is_relative_to(value) for value in allowed):
             raise HTTPException(422, "Workspace is outside the configured agent roots")
         try:
-            git_root = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=8)
+            git_root = await off_loop(subprocess.run, ["git", "-C", str(root), "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=8)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise HTTPException(422, "Agent workspace must be an available Git repository") from exc
         if git_root.returncode != 0 or not git_root.stdout.strip():
@@ -3987,7 +4091,7 @@ class Broker:
         if base_ref is not None:
             if not str(base_ref).strip() or len(str(base_ref)) > 200 or str(base_ref).startswith("-"):
                 raise HTTPException(422, {"code": "invalid_base_ref"})
-            resolved = subprocess.run(["git", "-C", repo_root, "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}"], capture_output=True, text=True, timeout=8)
+            resolved = await off_loop(subprocess.run, ["git", "-C", repo_root, "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}"], capture_output=True, text=True, timeout=8)
             if resolved.returncode != 0 or not resolved.stdout.strip():
                 raise HTTPException(422, {"code": "invalid_base_ref", "message": f"{base_ref} is not a commit of {repo_root}"})
             base_commit = resolved.stdout.strip()
@@ -3998,7 +4102,7 @@ class Broker:
                 raise HTTPException(422, f"Agent file must exist inside the Git repository: {value}")
             relative = str(candidate.relative_to(Path(repo_root)))
             if base_commit is not None:
-                present = subprocess.run(["git", "-C", repo_root, "cat-file", "-e", f"{base_commit}:{relative}"], capture_output=True, timeout=8).returncode == 0
+                present = (await off_loop(subprocess.run, ["git", "-C", repo_root, "cat-file", "-e", f"{base_commit}:{relative}"], capture_output=True, timeout=8)).returncode == 0
             else:
                 present = candidate.is_file()
             if not present:
@@ -4012,7 +4116,7 @@ class Broker:
         request_hash = hashlib.sha256(json.dumps({"owner": owner, "task": task_prompt.strip(), "workspace": repo_root, "context_length": requested_context_length, "context_mode": context_mode, "files": selected_files, "test_command": test_command.strip() if test_command else None, "reasoning_level": reasoning_level, "temperature": temperature, **({"model": model_name} if model_name != next(iter(self.config.get("codex_model_names") or []), None) else {}), **({"base": base_commit} if base_commit else {})}, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
         worktree_root = Path(self.config.get("agent_worktree_root") or ROOT / "var" / "agents" / "worktrees")
         worktree_root.mkdir(parents=True, exist_ok=True)
-        await asyncio.to_thread(self.check_agent_storage, worktree_root)
+        await self.shared.join(("agent_storage", str(worktree_root)), lambda: off_loop(self.check_agent_storage, worktree_root))
         now = time.time()
         async with self.lock:
             self._expire_photo_reservation()
@@ -4106,7 +4210,7 @@ class Broker:
             raise
 
     async def start_agents(self, owner, tasks, workspace=None, reasoning_level=None, context_lengths=None, temperature=None, model=None):
-        self.require_agent_runner()
+        await self.require_agent_runner()
         self._expire_photo_reservation()
         self._expire_runtime_maintenance()
         model_name = self.resolve_agent_model(model)
@@ -4117,7 +4221,7 @@ class Broker:
             raise self.admission_error("agents_start", model_name)
         if not model_name:
             raise HTTPException(503, {"code": "model_unavailable"})
-        model = await self.model(model_name)
+        model = await self.usable_model(model_name)
         limits = self.backend_limits(model)
         max_sequences = int(limits.get("max-num-seqs", 1))
         group_limit = self.max_agent_leases if self.ledger_on() else min(32, max_sequences)
@@ -4207,12 +4311,12 @@ class Broker:
             raise RuntimeError(f"Unknown agent_runner {runner!r}")
         return runner
 
-    def require_agent_runner(self):
+    async def require_agent_runner(self):
         try:
             runner = self.agent_runner()
         except RuntimeError as exc:
             raise HTTPException(503, {"code": "agent_runner_unavailable", "message": str(exc), "retryable": False})
-        probe = runners.probe(self.config, self.broker_root())
+        probe = await self.shared.join(("runner", runner), lambda: off_loop(runners.probe, self.config, self.broker_root()))
         if not probe.get("available"):
             raise HTTPException(503, {"code": "agent_runner_unavailable", "runner": runner, "message": probe.get("error") or f"{RUNNER_NAMES[runner]} is unavailable", "retryable": False})
         return runner
@@ -4221,7 +4325,7 @@ class Broker:
         return runners.executable(self.config, self.broker_root(), runner)
 
     async def agent_growth_profile(self, model_name, ceiling, prompt_estimate):
-        model = await self.model(model_name)
+        model = await self.usable_model(model_name)
         limits = self.backend_limits(model)
         pool = self.window_pool(model_name, await self.kv_capacity_tokens(model))
         if int(pool) - self.growth_knob("batch_reserve_tokens") < 2048:
@@ -4243,7 +4347,7 @@ class Broker:
             while True:
                 refreshed = cap is None or time.monotonic() - cap_checked >= 30 or (exact and next(iter(self.seat_queue), ticket) == ticket)
                 if refreshed:
-                    model = await self.model(model_name)
+                    model = await self.usable_model(model_name)
                     limits = self.backend_limits(model)
                     if ledger:
                         try:
@@ -4660,14 +4764,14 @@ class Broker:
                             await self.release(lease_id)
                 if not held:
                     with contextlib.suppress(Exception):
-                        self.write_agent_report(agent_id, worktree_path, repo_root, branch, selected_files)
+                        await off_loop(self.write_agent_report, agent_id, worktree_path, repo_root, branch, selected_files, self.agent_job(agent_id))
                 if worktree_path and worktree_path.is_dir() and branch:
                     with contextlib.suppress(Exception):
-                        status = subprocess.run(["git", "-C", str(worktree_path), "status", "--porcelain"], capture_output=True, text=True, timeout=30)
+                        status = await off_loop(subprocess.run, ["git", "-C", str(worktree_path), "status", "--porcelain"], capture_output=True, text=True, timeout=30)
                         if status.returncode == 0 and not status.stdout.strip():
-                            removed = subprocess.run(["git", "-C", repo_root, "worktree", "remove", str(worktree_path)], capture_output=True, text=True, timeout=60)
+                            removed = await off_loop(subprocess.run, ["git", "-C", repo_root, "worktree", "remove", str(worktree_path)], capture_output=True, text=True, timeout=60)
                             if removed.returncode == 0:
-                                subprocess.run(["git", "-C", repo_root, "branch", "-d", branch], capture_output=True, text=True, timeout=10)
+                                await off_loop(subprocess.run, ["git", "-C", repo_root, "branch", "-d", branch], capture_output=True, text=True, timeout=10)
                                 self.update_agent_job(agent_id, worktree_path=None, branch=None)
                 self.agent_tasks.pop(agent_id, None)
 
@@ -4699,7 +4803,7 @@ class Broker:
         repo_root = str(root)
         if worktree:
             try:
-                git_root = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=8)
+                git_root = await off_loop(subprocess.run, ["git", "-C", str(root), "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=8)
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise HTTPException(422, "Agent workspace must be an available Git repository") from exc
             if git_root.returncode != 0 or not git_root.stdout.strip():
@@ -4723,7 +4827,7 @@ class Broker:
         if worktree:
             worktree_root = Path(self.config.get("agent_worktree_root") or ROOT / "var" / "agents" / "worktrees")
             worktree_root.mkdir(parents=True, exist_ok=True)
-            await asyncio.to_thread(self.check_agent_storage, worktree_root, False)
+            await off_loop(self.check_agent_storage, worktree_root, False)
         now = time.time()
         async with self.lock:
             existing = self.db.execute("SELECT * FROM agent_jobs WHERE idempotency_key=?", (idempotency_key,)).fetchone()
@@ -4833,11 +4937,11 @@ class Broker:
             self.agent_processes.pop(agent_id, None)
             if worktree_path and worktree_path.is_dir() and branch:
                 with contextlib.suppress(Exception):
-                    status = subprocess.run(["git", "-C", str(worktree_path), "status", "--porcelain"], capture_output=True, text=True, timeout=30)
+                    status = await off_loop(subprocess.run, ["git", "-C", str(worktree_path), "status", "--porcelain"], capture_output=True, text=True, timeout=30)
                     if status.returncode == 0 and not status.stdout.strip():
-                        removed = subprocess.run(["git", "-C", repo_root, "worktree", "remove", str(worktree_path)], capture_output=True, text=True, timeout=60)
+                        removed = await off_loop(subprocess.run, ["git", "-C", repo_root, "worktree", "remove", str(worktree_path)], capture_output=True, text=True, timeout=60)
                         if removed.returncode == 0:
-                            subprocess.run(["git", "-C", repo_root, "branch", "-d", branch], capture_output=True, text=True, timeout=10)
+                            await off_loop(subprocess.run, ["git", "-C", repo_root, "branch", "-d", branch], capture_output=True, text=True, timeout=10)
                             self.update_agent_job(agent_id, worktree_path=None, branch=None)
             self.cloud_tasks.pop(agent_id, None)
 
@@ -4855,15 +4959,15 @@ class Broker:
         truncated = bool(result_text) and not full_result and len(result_text) > limit
         if truncated:
             result_text = result_text[-limit:]
-        return {"job_id": row["id"], "agent_id": row["id"], "state": self.public_job_state(row["state"]), "raw_state": row["state"], "progress": row["progress"], "result": result_text, "result_truncated": truncated, "diff": self.agent_diff(row), "tests": row["result"][row["result"].rindex("Final test:"):][:500] if row["result"] and "Final test:" in row["result"] else None, "report_path": str(self.agent_report_root() / f"{row['id']}.json"), "error": row["error"], "worktree_path": row["worktree_path"], "branch": row["branch"], "owner": row["owner"], "task": row.get("task_summary"), "context_length": row.get("context_length"), "created": row["created"], "updated": row["updated"]}
+        return {"job_id": row["id"], "agent_id": row["id"], "state": self.public_job_state(row["state"]), "raw_state": row["state"], "progress": row["progress"], "result": result_text, "result_truncated": truncated, "diff": await self.shared.join(("agent_diff", agent_id), lambda: off_loop(self.agent_diff, row)), "tests": row["result"][row["result"].rindex("Final test:"):][:500] if row["result"] and "Final test:" in row["result"] else None, "report_path": str(self.agent_report_root() / f"{row['id']}.json"), "error": row["error"], "worktree_path": row["worktree_path"], "branch": row["branch"], "owner": row["owner"], "task": row.get("task_summary"), "context_length": row.get("context_length"), "created": row["created"], "updated": row["updated"]}
 
     def agent_report_root(self):
         return Path(self.config.get("agent_report_root") or ROOT / "var" / "agents" / "reports")
 
-    def write_agent_report(self, agent_id, worktree_path, repo_root, branch, allowed_files=None):
+    def write_agent_report(self, agent_id, worktree_path, repo_root, branch, allowed_files=None, row=None):
         root = self.agent_report_root()
         root.mkdir(parents=True, exist_ok=True)
-        row = self.agent_job(agent_id)
+        row = row or self.agent_job(agent_id)
         report = {"agent_id": agent_id, "state": self.public_job_state(row["state"]), "raw_state": row["state"], "error": row["error"], "progress": row["progress"], "branch": branch, "worktree_path": str(worktree_path) if worktree_path else None, "workspace": repo_root, "head": None, "commits": None, "diff_stat": None, "patch": None, "tests": None, "last_message": None, "finished": time.time()}
         result = row.get("result") or ""
         if "Final test:" in result:
@@ -5376,6 +5480,27 @@ class TrustedNetworkMiddleware:
     def __init__(self, app):
         self.app = app
 
+    async def answer_while_connected(self, scope, receive, send):
+        inbox = asyncio.Queue()
+
+        async def watch():
+            while True:
+                message = await receive()
+                inbox.put_nowait(message)
+                if message.get("type") == "http.disconnect":
+                    return
+
+        answer = asyncio.ensure_future(self.app(scope, inbox.get, send))
+        watcher = asyncio.ensure_future(watch())
+        try:
+            await asyncio.wait({answer, watcher}, return_when=asyncio.FIRST_COMPLETED)
+            if answer.done():
+                await answer
+        finally:
+            for task in (answer, watcher):
+                task.cancel()
+            await asyncio.gather(answer, watcher, return_exceptions=True)
+
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             client = scope.get("client")
@@ -5398,6 +5523,9 @@ class TrustedNetworkMiddleware:
                     event.set()
                 return message
 
+            if scope.get("method") == "GET" and scope.get("path", "").startswith("/v1/"):
+                await self.answer_while_connected(scope, receive_with_disconnect_event, send)
+                return
             await self.app(scope, receive_with_disconnect_event, send)
             return
         await self.app(scope, receive, send)
@@ -5408,7 +5536,7 @@ app.add_middleware(TrustedNetworkMiddleware)
 
 @app.get("/healthz")
 async def health():
-    return {"status": "ok", "pid": os.getpid()}
+    return {"status": "ok", "pid": os.getpid(), "problems": sorted(getattr(broker, "background_failures", {}))}
 
 
 @app.get("/v1/status")
@@ -5436,7 +5564,7 @@ async def status():
         "generation_tps": tps if same_model and age <= 3 * interval else None,
         "agent_tps": agent_tps,
     }
-    data.update({"code_version": SOURCE_VERSION, "config_path": str(CONFIG_PATH.resolve()), "pid": os.getpid()})
+    data.update({"code_version": SOURCE_VERSION, "config_path": str(CONFIG_PATH.resolve()), "pid": os.getpid(), "background_failures": getattr(broker, "background_failures", {})})
     return data
 
 
@@ -5450,7 +5578,7 @@ async def config_reload():
     except config_loader.ConfigError as exc:
         raise HTTPException(422, {"code": "invalid_config", "problems": exc.problems, "message": "The running configuration was not changed"}) from exc
     apply_network_config(CONFIG)
-    broker.model_cache = {}
+    broker.forget_containers()
     getattr(broker, "kv_capacity_by_instance", {}).clear()
     getattr(broker, "kv_capacity_by_model", {}).clear()
     getattr(broker, "backend_snapshots", {}).clear()
@@ -5637,10 +5765,17 @@ async def chat_completions_with_window(body, request, window):
     owner = "OpenCode owner" if request is not None and request.headers.get("x-broker-seat", "").lower() == "owner" else "OpenAI-compatible client"
     lease_request = LeaseRequest(owner=owner, kind="agent", model_name=model_name, context_mode="remaining", ttl_seconds=1800)
     seat = session_key(request, body)
+    abandoned = getattr(getattr(request, "state", None), "codex_client_disconnect_event", None) or asyncio.Event()
     if not body.get("stream"):
-        lease = await broker.acquire_waiting(lease_request)
+        watcher = asyncio.ensure_future(broker.wait_for_client_disconnect(request)) if hasattr(request, "receive") else None
+        try:
+            lease = await broker.acquire_waiting(lease_request, abandoned=abandoned)
+        finally:
+            if watcher is not None:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
         return await run_with_lease(lease["lease_id"], body, request, seat, window)
-    task = asyncio.ensure_future(broker.acquire_waiting(lease_request))
+    task = asyncio.ensure_future(broker.acquire_waiting(lease_request, abandoned=abandoned))
     await asyncio.wait({task}, timeout=2.0)
     if task.done():
         lease = task.result()
@@ -5700,6 +5835,7 @@ async def chat_completions_with_window(body, request, window):
                 if not task.cancelled() and task.exception() is None:
                     await asyncio.shield(broker.release(task.result()["lease_id"]))
             else:
+                abandoned.set()
                 task.add_done_callback(lambda finished: finished.cancelled() or finished.exception() or asyncio.ensure_future(broker.release(finished.result()["lease_id"])))
 
     return StreamingResponse(loading_stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

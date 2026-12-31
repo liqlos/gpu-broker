@@ -2,6 +2,8 @@ import asyncio
 import hashlib
 import json
 
+import children
+
 
 class DockerRuntimeError(RuntimeError):
     def __init__(self, args, returncode, output):
@@ -21,16 +23,15 @@ class DockerRuntime:
 
     async def run(self, *args, timeout=None, check=True):
         argv = self.command(*args)
+        children.refuse_while_hanging(argv[0])
         process = await asyncio.create_subprocess_exec(
             *argv,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
         try:
-            output, _ = await asyncio.wait_for(process.communicate(), timeout or self.timeout)
+            output, _ = await children.communicate(process, argv[0], timeout or self.timeout)
         except asyncio.TimeoutError:
-            process.kill()
-            await process.wait()
             raise TimeoutError(f"Docker command timed out: {' '.join(map(str, args))}")
         text = output.decode("utf-8", "replace").strip()
         if check and process.returncode:

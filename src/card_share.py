@@ -4,6 +4,8 @@ import re
 import shlex
 from pathlib import Path
 
+import children
+
 
 DEFAULTS = {
     "margin_mb": 1536,
@@ -87,12 +89,15 @@ def queue_job_of(cgroup_text):
 
 
 async def _run(args, timeout=15):
+    program = str(args[0])
+    try:
+        children.refuse_while_hanging(program)
+    except TimeoutError:
+        return 124, ""
     proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        stdout, _ = await children.communicate(proc, program, timeout)
     except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
         return 124, ""
     return proc.returncode, stdout.decode(errors="replace")
 

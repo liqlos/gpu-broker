@@ -37,6 +37,16 @@ class MetricsStore:
             self.db.executemany("INSERT INTO metric_points(ts,name,value) VALUES(?,?,?)", rows)
 
     def rollup(self, now=None):
+        self.db.execute("SAVEPOINT rollup")
+        try:
+            self.move_to_hourly(now)
+        except BaseException:
+            self.db.execute("ROLLBACK TO rollup")
+            raise
+        finally:
+            self.db.execute("RELEASE rollup")
+
+    def move_to_hourly(self, now=None):
         now = time.time() if now is None else now
         cutoff = now - DETAIL_SECONDS
         self.db.execute("""

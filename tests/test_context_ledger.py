@@ -299,7 +299,7 @@ class LedgerReviewTests(LedgerTests):
 
     async def test_remaining_mode_takes_the_largest_window_the_pool_holds(self):
         broker = self.make(pool=200 * K, seats=4, max_len=256 * K)
-        broker.require_agent_runner = MagicMock()
+        broker.require_agent_runner = AsyncMock()
         broker.config["managed_models"] = ["qwen3.8-27b"]
         broker.resolve_agent_model = MagicMock(return_value="qwen3.8-27b")
         broker._llm_wants = MagicMock()

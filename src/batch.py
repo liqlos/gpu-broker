@@ -163,7 +163,7 @@ class BatchManager:
                 groups.setdefault(row["model"] or self.broker.config["codex_model_names"][0], []).append(row["item_id"])
             for model_name, item_ids in groups.items():
                 lane_group = None
-                model = await self.broker.model(model_name)
+                model = await self.broker.usable_model(model_name)
                 max_sequences = int(self.broker.backend_limits(model).get("max-num-seqs", 2))
                 lane_count = max(1, min(len(item_ids), max_sequences))
                 spec = self.lease_request_type(owner=f"batch:{batch_id}", kind="agent", model_name=model_name, requested_agents=lane_count, context_length=None, context_mode="share_remaining", ttl_seconds=900)

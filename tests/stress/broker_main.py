@@ -118,10 +118,10 @@ def main():
 
     original_acquire_waiting = broker.acquire_waiting
 
-    async def acquire_waiting(spec, timeout=900.0):
+    async def acquire_waiting(spec, timeout=900.0, abandoned=None):
         if broker.config.get("stress_lease_ttl"):
             spec.ttl_seconds = int(broker.config["stress_lease_ttl"])
-        return await original_acquire_waiting(spec, timeout=float(broker.config.get("stress_acquire_timeout") or timeout))
+        return await original_acquire_waiting(spec, timeout=float(broker.config.get("stress_acquire_timeout") or timeout), abandoned=abandoned)
 
     broker.acquire_waiting = acquire_waiting
     broker.seat_blocked = seat_blocked

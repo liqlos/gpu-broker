@@ -96,7 +96,7 @@ class RunningBroker(FakeBroker):
         self.renewed = []
         self.proxy_calls = []
 
-    async def model(self, name):
+    async def usable_model(self, name):
         return {"name": name}
 
     def backend_limits(self, model):

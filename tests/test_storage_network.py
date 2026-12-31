@@ -42,6 +42,22 @@ class StorageTests(unittest.TestCase):
             storage.backup_database(path, keep=3)
             self.assertEqual(len(list(backups.glob("*.sqlite3"))), 3)
 
+    def test_damaged_index_is_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "broker.sqlite3"
+            db = storage.open_database({"broker_db_path": str(path)})
+            db.execute("CREATE TABLE t(x)")
+            db.execute("CREATE INDEX t_x ON t(x)")
+            db.execute("INSERT INTO t VALUES (1)")
+            self.assertIsNone(storage.database_problems(db))
+            db.execute("PRAGMA writable_schema=ON")
+            db.execute("DELETE FROM sqlite_master WHERE name='t_x'")
+            db.execute("PRAGMA writable_schema=OFF")
+            db.close()
+            db = storage.open_database({"broker_db_path": str(path)})
+            self.assertIsNotNone(storage.database_problems(db))
+            db.close()
+
     def test_newer_schema_is_refused(self):
         db = storage.open_database({})
         db.execute(f"PRAGMA user_version={storage.SCHEMA_VERSION + 1}")

@@ -39,7 +39,7 @@ class CardReservationTests(unittest.IsolatedAsyncioTestCase):
         broker.sample_external = AsyncMock()
         broker.require_artifacts = AsyncMock()
         broker.ensure_recent_pressure = AsyncMock()
-        broker.status = AsyncMock(return_value={"capacity_estimate": [{"external_reserve_satisfied": True, "available_llm_budget_bytes": 10 ** 12, "external_process_bytes": 0}], "windows_gpu": {"available": True}})
+        broker.measure_capacity = AsyncMock(return_value={"capacity_estimate": [{"external_reserve_satisfied": True, "available_llm_budget_bytes": 10 ** 12, "external_process_bytes": 0}], "windows_gpu": {"available": True}})
         return broker
 
     def add_lease(self, broker, model_name, lease_id="lease-1"):

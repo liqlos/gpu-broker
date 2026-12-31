@@ -41,6 +41,20 @@ class MetricsTests(unittest.TestCase):
         store.rollup(now)
         self.assertEqual(store.summary(60, now)["x"]["samples"], 3)
 
+    def test_failed_rollup_counts_nothing(self):
+        store = make_store()
+        now = time.time()
+        old = now - metrics.DETAIL_SECONDS - 7200
+        store.record({"x": 2.0}, old)
+        store.db.execute("CREATE TRIGGER broken BEFORE DELETE ON metric_points BEGIN SELECT RAISE(ABORT, 'broken'); END")
+        for _ in range(3):
+            with self.assertRaises(sqlite3.DatabaseError):
+                store.rollup(now)
+        self.assertEqual(store.db.execute("SELECT COUNT(*) FROM metric_hourly").fetchone()[0], 0)
+        store.db.execute("DROP TRIGGER broken")
+        store.rollup(now)
+        self.assertEqual(store.summary(60, now)["x"]["samples"], 1)
+
     def test_none_values_are_skipped(self):
         store = make_store()
         store.record({"a": None, "b": 1})

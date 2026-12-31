@@ -43,7 +43,7 @@ class IdentifiedLeaseRequestTests(unittest.IsolatedAsyncioTestCase):
         broker.observe_external = AsyncMock(return_value={"available": True, "external_memory_bytes": 0})
         broker.evaluate_external_pressure = AsyncMock()
         broker.model = AsyncMock(return_value={"id": "qwen3.8-27b", "name": "qwen3.8-27b", "replicas": 1, "ready_replicas": 1, "backend_parameters": ["--max-model-len=2048", "--max-num-seqs=4"]})
-        broker.status = AsyncMock(return_value={"capacity_estimate": [{"external_reserve_satisfied": True}], "windows_gpu": {"available": True}})
+        broker.measure_capacity = AsyncMock(return_value={"capacity_estimate": [{"external_reserve_satisfied": True}], "windows_gpu": {"available": True}})
         broker.set_replicas = AsyncMock()
         broker.wait_model = AsyncMock()
         broker.check_model_capacity = lambda *args: None

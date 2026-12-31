@@ -3,13 +3,15 @@ import os
 import shutil
 import subprocess
 
+import children
+
 NETWORK_FS = ("nfs", "nfs4", "cifs", "smb3", "smbfs", "fuse.sshfs", "9p", "ceph", "glusterfs", "autofs")
 DISK_RANK = {"unknown": -1, "network": 0, "hdd": 1, "usb": 2, "ssd": 3, "nvme": 4, "ram": 5}
 
 
 def run(args, timeout=10):
     try:
-        result = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        result = children.run(args, timeout)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return result.stdout if result.returncode == 0 else None

@@ -4,6 +4,7 @@ import json
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from pathlib import Path
 
@@ -107,7 +108,7 @@ class GrowthTests(unittest.IsolatedAsyncioTestCase):
     async def test_growing_group_queues_more_jobs_than_hardware_seats_without_reserving_ceilings(self):
         broker = self.grow_broker(conversation_seats=2)
         broker.container_spec("qwen3.8-27b").update(resident_only=True, max_concurrency=2)
-        broker.require_agent_runner = MagicMock(return_value="pi")
+        broker.require_agent_runner = AsyncMock(return_value="pi")
         broker.start_agent = AsyncMock(side_effect=[{"agent_id": str(i), "state": "queued"} for i in range(4)])
         broker.release_shared_lease_after_agents = AsyncMock()
         tasks = [{"task": str(i)} for i in range(4)]
@@ -345,13 +346,21 @@ class GrowthTests(unittest.IsolatedAsyncioTestCase):
         broker.container_spec(name).update(resident_only=True, max_concurrency=8, container_name="model")
         del broker.status
         broker.gpu_memory_snapshot = AsyncMock(return_value=None)
-        broker.instances = AsyncMock(return_value=[])
         broker.artifact_report = AsyncMock(return_value={})
+        broker.docker = SimpleNamespace(inspect=AsyncMock(return_value={"Id": "c1", "State": {"Status": "running"}}))
+        broker.model_ready = True
+        broker.ready_container_id = "c1"
         await self.turn(broker, self.agent(broker, "first"), 10 * K)
+        broker.model_cache = {name: (time.monotonic(), {"Id": "c1", "State": {"Status": "running"}})}
+        await broker.status()
+        await broker.shared.settle()
         grants = (await broker.status())["context_grants"]
         self.assertEqual(grants["physical_kv_tokens"], POOL)
         self.assertEqual(grants["additional_agent_slots"], 6)
         broker.kv_capacity_tokens.side_effect = HTTPException(503, {"code": "qengine_weights_offloaded"})
+        broker.shared.forget(("kv", name))
+        await broker.status()
+        await broker.shared.settle()
         status = await broker.status()
         self.assertEqual(status["backend_load_error"]["code"], "qengine_weights_offloaded")
         self.assertEqual(status["context_grants"]["additional_agent_slots"], 0)

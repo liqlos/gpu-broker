@@ -13,8 +13,7 @@ from pathlib import Path
 from fastapi import HTTPException
 
 import card_share
-
-
+import children
 from resources import CLASSES, DEFAULT_WEIGHTS, MAX_RETRIES, Policy, apply_patch, apply_profile, batch_compatible, chunk_for, compose_patch, decay_weight, decayed_point, decayed_seconds, escalation, estimate_sequence, holders, in_window, linger_applies, llm_gate_reason, lost_work, misses_deadline, normalize_window, owner_of, parse_deadline, patch_shape_problems, plan_preemption, policy_tree, queue_order_key, rate_limit_reached, read_topic, recent_stamps, tree_settings, unload_limit_reason, validate_tree, would_yield
 FINAL_STATES = ("succeeded", "failed", "timed_out", "cancelled")
 ACTIVE_STATES = ("starting", "running", "preempting", "cancelling")
@@ -47,18 +46,17 @@ def user_bus_env(uid=None):
 
 
 async def run_command(args, timeout=30, env=None, cwd=None):
+    program = str(args[0])
     try:
+        children.refuse_while_hanging(program)
         process = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env, cwd=cwd, stdin=asyncio.subprocess.DEVNULL)
+    except TimeoutError as exc:
+        return 124, "", str(exc)
     except OSError as exc:
         return 127, "", str(exc)
     try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout)
+        stdout, stderr = await children.communicate(process, program, timeout)
     except asyncio.TimeoutError:
-        process.kill()
-        try:
-            await asyncio.wait_for(process.wait(), 5)
-        except asyncio.TimeoutError:
-            pass
         return 124, "", "timeout"
     return process.returncode, stdout.decode("utf-8", "replace"), stderr.decode("utf-8", "replace")
 

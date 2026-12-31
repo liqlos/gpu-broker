@@ -54,3 +54,11 @@ def stamp_schema_version(db):
         raise RuntimeError(f"Broker database schema {version} is newer than this broker supports ({SCHEMA_VERSION})")
     if version < SCHEMA_VERSION:
         db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+
+def database_problems(db):
+    try:
+        found = [row[0] for row in db.execute("PRAGMA integrity_check(5)")]
+    except sqlite3.DatabaseError as exc:
+        return str(exc)
+    return None if found == ["ok"] else "; ".join(found)
