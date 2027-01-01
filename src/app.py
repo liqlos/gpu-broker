@@ -290,6 +290,7 @@ class Broker:
         self.note_background("database", storage.database_problems(self.db))
         self.metric_slot_previous = {}
         self.speed = metrics_module.SpeedMeter()
+        self.pair_meter = metrics_module.PairMeter()
         self.lock = asyncio.Lock()
         self.model_start_lock = asyncio.Lock()
         self.calls = {}
@@ -864,6 +865,24 @@ class Broker:
         else:
             self.note_background(name, None)
 
+    async def sample_pair(self, interval):
+        attempt = metrics_module.autonomous_attempt(globals().get("job_queue"))
+        if not attempt:
+            self.pair_meter = metrics_module.PairMeter()
+            return
+
+        async def counter(port, key):
+            try:
+                reply = await self.client.get(f"http://127.0.0.1:{port}/metrics", timeout=1)
+                reply.raise_for_status()
+                return metrics_module.counter_total(reply.text, key)
+            except (httpx.HTTPError, ValueError):
+                return None
+
+        endpoints = ((18081, 'vllm:generation_tokens_total'), (18083, 'qengine_generated_tokens_total'))
+        totals = await asyncio.gather(*(counter(*endpoint) for endpoint in endpoints))
+        self.pair_meter.sample(attempt, totals, time.monotonic(), 2 * interval)
+
     async def monitor_metrics(self):
         interval = float(self.config.get("metrics_interval_seconds", 5))
         if interval <= 0:
@@ -875,6 +894,8 @@ class Broker:
                 last_snapshot = time.monotonic()
                 with self.background("engine_snapshot"):
                     await self.sample_engine_snapshot()
+            with self.background("pair_sample"):
+                await self.sample_pair(interval)
             with self.background("metrics_sample"):
                 await self.sample_metrics_once()
             if last_rollup is None or time.monotonic() - last_rollup >= 3600:
@@ -5564,6 +5585,9 @@ async def status():
         "generation_tps": tps if same_model and age <= 3 * interval else None,
         "agent_tps": agent_tps,
     }
+    attempt = metrics_module.autonomous_attempt(globals().get("job_queue"))
+    if attempt:
+        data["display"]["engines"] = broker.pair_meter.display(attempt, time.monotonic(), 2 * interval)
     data.update({"code_version": SOURCE_VERSION, "config_path": str(CONFIG_PATH.resolve()), "pid": os.getpid(), "background_failures": getattr(broker, "background_failures", {})})
     return data
 

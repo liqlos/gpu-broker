@@ -17,6 +17,9 @@ MCP agent submission requires `task_summary` for each local or cloud agent, incl
 
 The `display` object in `GET /v1/status` provides the current model, slot limit, loaded state and aggregate engine throughput in `generation_tps`. Each local agent has a `current_tps` and `display.agent_tps` adds the displayed values from the same sample. The engine connector reads the live token counter of the loaded engine, so the values follow a model switch without per-model settings, and an engine without a counter is measured from the replies the broker relays ([how](docs/ENGINES.md#generation-speed)). Engines that publish per-agent counters provide the agent values directly. For the others the broker splits the engine total by the time each request spent generating in the sample window: the sum is measured, the split between agents that generate at the same time is an estimate. Each rate averages the tokens generated over the elapsed sampling interval, including gaps between turns. Direct inference and cloud agents are outside that sum, so a widget shows `generation_tps` as its main number. `last_turn_tps` remains available for diagnostics.
 
+While a two-card `autonomous-agent` job runs, `display.engines` lists Dory and Glimmer with `current_tps` measured from generation counters on the local vLLM and QEngine metrics ports (18081 and 18083). One shared interval covers both roles. Treat a missing sample as unavailable and show the sum only when both counters are current. Agent and primary-model fields retain their existing scopes.
+
+
 ## Requirements
 
 - Linux with systemd (the broker service is a systemd unit); macOS is not supported for running the broker.

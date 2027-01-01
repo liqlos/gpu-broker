@@ -1,4 +1,5 @@
 import collections
+import math
 import re
 import time
 import typing
@@ -243,3 +244,41 @@ def split_by_lease(rate, weights, agent_leases):
         agent: round(rate * weights.get(lease, 0) / whole / owners[lease]) if whole else 0
         for agent, lease in agent_leases.items()
     }
+
+
+def autonomous_attempt(queue):
+    if queue:
+        for job in queue.running_jobs():
+            if job.get("profile") == "autonomous-agent" and job["gpus_count"] == 2 and job["state"] == "running":
+                return job["id"], job["attempts"], job["unit"]
+    return None
+
+
+class PairMeter:
+    labels = ("Dory", "Glimmer")
+
+    def __init__(self):
+        self.attempt = None
+        self.timestamp = None
+        self.samples = {}
+
+    def sample(self, attempt, counts, now, ttl):
+        if self.attempt != attempt:
+            self.samples.clear()
+        self.attempt = attempt
+        self.timestamp = now
+        for label, value in zip(self.labels, counts, strict=True):
+            previous = self.samples.pop(label, None)
+            if value is None or not math.isfinite(value) or value < 0:
+                continue
+            rate = None
+            if previous and 0 < now - previous[0] <= ttl and value >= previous[1]:
+                rate = (value - previous[1]) / (now - previous[0])
+            self.samples[label] = (now, value, rate)
+
+    def display(self, attempt, now, ttl):
+        fresh = attempt == self.attempt and self.timestamp is not None and 0 <= now - self.timestamp <= ttl
+        return [
+            {"label": label, "current_tps": self.samples[label][2] if fresh and label in self.samples else None}
+            for label in self.labels
+        ]

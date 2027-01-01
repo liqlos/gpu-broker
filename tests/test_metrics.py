@@ -225,5 +225,31 @@ class ConnectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await engines.Engine().read_counters(broker, "m", {}))
 
 
+class PairMeterTests(unittest.TestCase):
+    def test_same_window_no_stale_or_cross_attempt_rate(self):
+        meter = metrics.PairMeter()
+        attempt = ("job", 1, "unit")
+        def values():
+            return [row["current_tps"] for row in meter.display(attempt, 13, 6)]
+        meter.sample(attempt, [1000, 2000], 10, 6)
+        self.assertEqual(values(), [None, None])
+        meter.sample(attempt, [1360, 2600], 13, 6)
+        self.assertEqual(values(), [120, 200])
+        self.assertTrue(all(row["current_tps"] is None for row in meter.display(attempt, 20, 6)))
+        meter.sample(attempt, [1360, None], 16, 6)
+        self.assertEqual([row["current_tps"] for row in meter.display(attempt, 16, 6)], [0, None])
+        meter.sample(attempt, [1, 2750], 19, 6)
+        self.assertEqual([row["current_tps"] for row in meter.display(attempt, 19, 6)], [None, None])
+        self.assertTrue(all(row["current_tps"] is None for row in meter.display(("job", 2, "unit"), 19, 6)))
+
+    def test_only_running_pair_is_exposed(self):
+        job = {"profile":"autonomous-agent","gpus_count":2,"state":"running","id":"a","attempts":1,"unit":"u"}
+        queue = SimpleNamespace(running_jobs=lambda: [job])
+        self.assertEqual(metrics.autonomous_attempt(queue), ("a", 1, "u"))
+        for edit in ({"state":"preempting"}, {"gpus_count":1}, {"profile":"nightly"}):
+            queue.running_jobs = lambda edit=edit: [{**job,**edit}]
+            self.assertIsNone(metrics.autonomous_attempt(queue))
+
+
 if __name__ == "__main__":
     unittest.main()
