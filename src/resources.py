@@ -326,7 +326,7 @@ def would_yield(policy, requester, rows):
 DEFAULT_WEIGHTS = {"w_age": 10.0, "w_fair": 60.0, "w_size": 0.0, "w_manual": 1000.0}
 DEFAULT_FAIR_CAP = 14400
 MAX_RETRIES = 10
-PROFILE_KEYS = ("class", "llm_idle_seconds", "preemptible", "escalate_to", "age_after_seconds", "window", "deadline", "signal_before", "retries")
+PROFILE_KEYS = ("class", "llm_idle_seconds", "preemptible", "always_preemptible", "escalate_to", "age_after_seconds", "window", "deadline", "signal_before", "retries")
 PROFILE_NAME = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 SECTIONS = {
     "limits": {"max_llm_unloads_per_hour": ("int0", 0), "max_preemptions_per_hour": ("int0", 0), "max_preemptions": ("int0", 3), "min_run_seconds": ("num0", 600), "now_ignores_min_run": ("bool", False)},
@@ -385,7 +385,7 @@ def profile_problems(name, profile):
         if key in ("class", "escalate_to"):
             if value not in CLASSES:
                 problems.append(f"{where}.{key}: must be one of {list(CLASSES)}")
-        elif key == "preemptible":
+        elif key in ("preemptible", "always_preemptible"):
             if not isinstance(value, bool):
                 problems.append(f"{where}.{key}: must be true or false")
         elif key == "llm_idle_seconds":
@@ -410,6 +410,10 @@ def profile_problems(name, profile):
                     problems.append(f"{where}.{key}: must be a positive duration")
             except ValueError as exc:
                 problems.append(f"{where}.{key}: {exc}")
+    if profile.get("always_preemptible") and (profile.get("class") != "background" or not profile.get("preemptible")):
+        problems.append(f"{where}.always_preemptible: requires class background and preemptible true")
+    if profile.get("always_preemptible") and (profile.get("deadline") or profile.get("escalate_to", "background") != "background"):
+        problems.append(f"{where}.always_preemptible: cannot escalate")
     if profile.get("class") in CLASSES and profile.get("escalate_to") in CLASSES and CLASSES[profile["escalate_to"]] < CLASSES[profile["class"]]:
         problems.append(f"{where}.escalate_to: lower than the class {profile['class']}")
     return problems

@@ -56,6 +56,12 @@ class = "background"
 deadline = "24h"
 escalate_to = "normal"
 
+[gpu_queue.profiles.autonomous-agent]
+class = "background"
+preemptible = true
+always_preemptible = true
+signal_before = 300
+
 [gpu_sharing]
 use_measured_peak = true
 

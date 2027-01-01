@@ -298,7 +298,8 @@ class Stage3Base(unittest.IsolatedAsyncioTestCase):
 
 
 class ProfileQueueTests(Stage3Base):
-    PROFILES = {"nightly": {"class": "background", "window": "01:00-08:00", "signal_before": 300, "preemptible": True, "retries": 1},
+    PROFILES = {"autonomous-agent": {"class": "background", "preemptible": True, "always_preemptible": True},
+                "nightly": {"class": "background", "window": "01:00-08:00", "signal_before": 300, "preemptible": True, "retries": 1},
                 "quick": {"class": "normal", "llm_idle_seconds": 5},
                 "soft": {"class": "background", "deadline": "24h", "escalate_to": "normal"}}
 
@@ -312,6 +313,36 @@ class ProfileQueueTests(Stage3Base):
         stored = self.queue.job(job["id"])
         self.assertEqual((stored["class"], stored["run_window"], stored["signal_before_seconds"], stored["preemptible"], stored["retries"], stored["profile"]), ("background", "01:00-08:00", 300, 1, 1, "nightly"))
         self.assertEqual(job["profile"], "nightly")
+
+    async def test_always_preemptible_survives_repeated_preemption(self):
+        job = await self.submit(profile="autonomous-agent", gpus=2)
+        for _ in range(4):
+            await self.settle()
+            current = self.queue.job(job["id"])
+            self.assertEqual(current["state"], "running")
+            self.runner.exit_on_term[current["unit"]] = 143
+            self.queue.admission_blocked({"model": "qwen"}, {})
+            await asyncio.sleep(0)
+            await self.settle()
+            self.queue.llm_demand_at = time.monotonic() - 10000
+        current = self.queue.job(job["id"])
+        self.assertEqual((current["preemptions"], current["preemptible"], current["always_preemptible"]), (4, 1, 1))
+        self.assertEqual(self.events("preemption_limit", job["id"]), [])
+
+    async def test_always_preemptible_rejects_class_and_escalation_overrides(self):
+        for options in ({"class": "normal"}, {"preemptible": False}, {"deadline": "1h"}, {"escalate_to": "normal"}):
+            with self.assertRaises(HTTPException):
+                await self.submit(profile="autonomous-agent", **options)
+        job = await self.submit(profile="autonomous-agent")
+        with self.assertRaises(HTTPException):
+            await self.queue.change(job["id"], {"class": "normal"})
+
+    async def test_always_preemptible_dry_run(self):
+        result = await self.submit(profile="autonomous-agent", gpus=2, dry_run=True)
+        self.assertTrue(result["always_preemptible"])
+        self.assertTrue(result["preemptible"])
+        self.assertEqual(result["effective_class"], "background")
+        self.assertFalse(result["created"])
 
     async def test_explicit_options_win(self):
         job = await self.submit(profile="nightly", **{"class": "normal"}, window="02:00-03:00", retries=0, preemptible=False)

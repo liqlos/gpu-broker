@@ -274,6 +274,8 @@ class GpuQueue:
             self.db.execute("ALTER TABLE queue_jobs ADD COLUMN deadline_from REAL")
         if "preemptions" not in columns:
             self.db.execute("ALTER TABLE queue_jobs ADD COLUMN preemptions INTEGER NOT NULL DEFAULT 0")
+        if "always_preemptible" not in columns:
+            self.db.execute("ALTER TABLE queue_jobs ADD COLUMN always_preemptible INTEGER NOT NULL DEFAULT 0")
         for name, ddl in (("signal_before_seconds", "INTEGER"), ("signal_name", "TEXT"), ("total_budget_seconds", "INTEGER"), ("used_seconds", "REAL NOT NULL DEFAULT 0"), ("min_chunk_seconds", "INTEGER"), ("attempt_limit_seconds", "INTEGER"), ("run_window", "TEXT"), ("profile", "TEXT"), ("retries", "INTEGER NOT NULL DEFAULT 0"), ("retry_count", "INTEGER NOT NULL DEFAULT 0"), ("not_before", "REAL"), ("warned", "TEXT")):
             if name not in columns:
                 self.db.execute(f"ALTER TABLE queue_jobs ADD COLUMN {name} {ddl}")
@@ -508,6 +510,13 @@ class GpuQueue:
             raise HTTPException(422, {"code": "invalid_hold", "hold_seconds": hold})
         preemptible = spec.get("preemptible")
         preemptible = cls == "background" if preemptible is None else bool(preemptible)
+        always_preemptible = bool((self.profiles.get(profile_name) or {}).get("always_preemptible"))
+        if always_preemptible and (cls != "background" or not preemptible):
+            raise HTTPException(422, {"code": "invalid_always_preemptible", "message": "requires background class and preemptible true"})
+        if always_preemptible and (spec.get("deadline") or spec.get("escalate_to") not in (None, "background")):
+            raise HTTPException(422, {"code": "invalid_always_preemptible", "message": "cannot escalate"})
+        if always_preemptible:
+            spec["escalate_to"] = "background"
         env = spec.get("env") or {}
         if not isinstance(env, dict) or any(not isinstance(key, str) or not ENV_PATTERN.match(key) or key in BLOCKED_ENV or key.startswith("GPUQ_") or not isinstance(value, str) or "\n" in value for key, value in env.items()):
             raise HTTPException(422, {"code": "invalid_env", "message": "env maps NAME to a one-line string; CUDA_VISIBLE_DEVICES and GPUQ_* are set by the queue"})
@@ -558,7 +567,7 @@ class GpuQueue:
             session_cwd = cwd
         return {"name": name, "project": project, "command": command, "cwd": cwd, "env": json.dumps(env, ensure_ascii=False), "gpus_count": count,
                 "gpu_ids": json.dumps(gpu_ids) if gpu_ids else None, "class": cls, "priority": priority, "max_seconds": max_seconds,
-                "preemptible": int(preemptible), "grace_seconds": grace, "hold_seconds": hold, "after_job": after,
+                "preemptible": int(preemptible), "always_preemptible": int(always_preemptible), "grace_seconds": grace, "hold_seconds": hold, "after_job": after,
                 "session_id": spec.get("session_id") or None, "host_session_id": spec.get("host_session_id") or None,
                 "session_cwd": session_cwd, "wake": wake, "note": (spec.get("note") or None), "vram_mb": vram_mb, "shareable": int(shareable),
                 "share_profile": json.dumps(profile) if profile else None, "deadline": deadline, "escalate_to": escalate_to, "run_window": run_window, "profile": profile_name, "retries": retries, **chunking}
@@ -657,6 +666,7 @@ class GpuQueue:
     def dry_run_report(self, job):
         estimate = self.estimate_for_new(job)
         report = {"dry_run": True, "created": False, "name": job["name"], "project": job["project"], "class": job["class"], "effective_class": self.public_class(job, self.now()), "profile": job["profile"], "gpus": job["gpus_count"], "gpu_ids": json.loads(job["gpu_ids"]) if job["gpu_ids"] else None,
+                  "always_preemptible": bool(job["always_preemptible"]),
                   "max_seconds": job["max_seconds"], "preemptible": bool(job["preemptible"]), "retries": job["retries"], "window": job["run_window"], "due_by": job["deadline"], "escalate_to": job["escalate_to"],
                   "signal_before_seconds": job["signal_before_seconds"], "eta": estimate, "will_miss_deadline": misses_deadline(estimate, job["deadline"])}
         if report["will_miss_deadline"]:
@@ -672,6 +682,7 @@ class GpuQueue:
         item["due_by"] = job.get("deadline")
         item["escalate_to"] = job.get("escalate_to")
         item["preemptions"] = job.get("preemptions", 0)
+        item["always_preemptible"] = bool(job.get("always_preemptible"))
         item["window"] = job.get("run_window")
         item["profile"] = job.get("profile")
         item["retries"] = job.get("retries", 0)
@@ -1483,7 +1494,7 @@ class GpuQueue:
             self.started_class.pop(job_id, None)
             count = job["preemptions"] + 1
             fields = {}
-            limit_reached = self.max_preemptions > 0 and count >= self.max_preemptions and job["preemptible"]
+            limit_reached = self.max_preemptions > 0 and count >= self.max_preemptions and job["preemptible"] and not job["always_preemptible"]
             if limit_reached:
                 fields["preemptible"] = 0
             self.update(job_id, state="queued", reason=None, cards=None, unit=None, reservation_id=None, gpu_seconds=gpu_seconds, used_seconds=used, started=None, preemptions=count, **fields)
@@ -1696,6 +1707,13 @@ class GpuQueue:
     async def change(self, job_id, spec):
         job = self.require(job_id)
         fields = {}
+        if job["always_preemptible"] and (
+            spec.get("class") is not None and str(spec["class"]).lower() != "background"
+            or spec.get("preemptible") is not None and not spec["preemptible"]
+            or spec.get("escalate_to") is not None and spec["escalate_to"] != "background"
+            or spec.get("deadline") is not None and str(spec["deadline"]).lower() != "none"
+        ):
+            raise HTTPException(422, {"code": "always_preemptible_fixed", "message": "this job must remain background without escalation"})
         if spec.get("class") is not None:
             cls = str(spec["class"]).lower()
             if cls not in CLASSES:
